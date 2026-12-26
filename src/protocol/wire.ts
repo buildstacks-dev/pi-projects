@@ -1,0 +1,93 @@
+// Shared wire types. This file is imported by the supervisor, so it must stay free of non-Node imports.
+// (Tool parameter schemas use TypeBox and live beside the tools in extensions/.)
+
+export const PROTOCOL = 1;
+export const VERSION = "0.6.0";
+
+export type ErrorCode =
+  | "BAD_REQUEST" | "NOT_FOUND" | "STALE_REVISION" | "IDEMPOTENCY_CONFLICT" | "CYCLE_DETECTED"
+  | "PEER_LOOP_LIMIT" | "TARGET_RESOLVED" | "DECISION_NOT_PENDING" | "JOBS_RUNNING" | "JOB_LIMIT"
+  | "PATH_DENIED" | "REX_UNAVAILABLE" | "PROTOCOL_MISMATCH" | "NEEDS_GIT" | "NEEDS_CONFIRM" | "INTERNAL_ERROR";
+
+export class WireError extends Error {
+  constructor(readonly code: ErrorCode, message: string, readonly data?: unknown) {
+    super(message);
+    this.name = "WireError";
+  }
+}
+
+export type ThreadState =
+  | "queued" | "running" | "waiting_user" | "idle" | "stopping" | "stopped" | "interrupted" | "failed" | "resolved";
+export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type DeliveryMode = "steer" | "followUp";
+export type DeliveryStatus = "queued" | "accepted" | "applied" | "failed" | "cancelled";
+export type Role = "coordinator" | "viewer" | "worker";
+
+export interface ChecklistItem { status: "done" | "in_progress" | "pending"; text: string }
+export interface Checklist { heading: string; items: ChecklistItem[] }
+
+export interface ProjectView {
+  id: string; name: string; goal: string; workspaceRoot: string; allowedRoots: string[];
+  defaultModel: string | null; defaultThinking: ThinkingLevel; maxConcurrentWorkers: number; dir: string;
+}
+/** planned = made when the thread first runs; unused = removed because the thread changed nothing. */
+export type WorktreeStatus = "planned" | "ready" | "kept" | "merged" | "discarded" | "unused";
+export interface WorktreeView { branch: string; target: string | null; path: string; repo: string; status: WorktreeStatus }
+export interface ThreadView {
+  id: string; title: string; brief: string; state: ThreadState; rev: number; cwd: string;
+  model: string | null; thinkingLevel: ThinkingLevel; checklist: Checklist | null; liveSubtitle: string | null;
+  summary: string | null; lastError: string | null; lastActivityAt: number; createdAt: number;
+  resolvedAt: number | null; dependsOn: string[]; runningJobs: number; costUsd: number; runStartedAt: number | null;
+  worktree: WorktreeView | null;
+}
+export interface DecisionView {
+  id: string; threadId: string; source: "tool" | "rpc_ui" | "worktree"; method: string | null; kind: "question" | "permission";
+  question: string; options: { id: string; label: string; description?: string }[] | null; allowFreeform: boolean;
+  status: string; outcome: string | null; answer: string | null; createdAt: number;
+}
+export interface ArtifactView {
+  id: string; version: number; title: string; path: string | null; sourcePath: string | null; mimeType: string;
+  sizeBytes: number; producerKind: "user" | "worker"; producerThreadId: string | null; pinned: boolean;
+  snippet: string | null; createdAt: number;
+}
+export interface JobView {
+  id: string; threadId: string; description: string; command: string; cwd: string; status: string;
+  exitCode: number | null; startedAt: number; endedAt: number | null; logTruncated: boolean;
+}
+export interface DeliveryView {
+  id: string; threadId: string; origin: string; status: DeliveryStatus; citedMessageIds: string[]; reactions: string[];
+}
+export interface MemoryView { slug: string; title: string; path: string; updatedAt: number }
+export interface Snapshot {
+  seq: number; version: string; project: ProjectView; threads: ThreadView[]; decisions: DecisionView[];
+  artifacts: ArtifactView[]; jobs: JobView[]; deliveries: DeliveryView[]; memory: MemoryView[];
+  rexAvailable: boolean; coordinatorAttached: boolean;
+}
+export interface TimelineItem { at: number; kind: string; id: string; [key: string]: unknown }
+export interface ThreadDetail {
+  thread: ThreadView; timeline: TimelineItem[]; decisions: DecisionView[]; jobs: JobView[]; artifacts: ArtifactView[];
+  notice: string | null;
+}
+
+export interface DurableEvent {
+  type: string; seq: number; threadId: string | null; runId: string | null; at: number; payload: any;
+}
+
+/** Splits a byte stream into JSON records on LF only (U+2028/2029 are valid inside JSON strings). */
+export class LineDecoder {
+  private chunks: Buffer[] = [];
+  constructor(private readonly onLine: (line: string) => void) {}
+  push(chunk: Buffer): void {
+    let start = 0;
+    for (;;) {
+      const end = chunk.indexOf(10, start);
+      if (end < 0) break;
+      this.chunks.push(chunk.subarray(start, end));
+      const line = Buffer.concat(this.chunks).toString("utf8").replace(/\r$/, "");
+      this.chunks = [];
+      start = end + 1;
+      if (line) this.onLine(line);
+    }
+    if (start < chunk.length) this.chunks.push(Buffer.from(chunk.subarray(start)));
+  }
+}

@@ -1,0 +1,621 @@
+import { closeSync, chmodSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
+import { createServer, connect, type Server, type Socket } from "node:net";
+import path from "node:path";
+import { isAgy } from "../config/agy.js";
+import { ensureProjectDirs, projectPaths, type ProjectPaths } from "../config/paths.js";
+import { pidAlive } from "../db/index-db.js";
+import { Store } from "../db/store.js";
+import { formatSystem } from "../protocol/relay.js";
+import { type DurableEvent, LineDecoder, PROTOCOL, type Role, type Snapshot, type ThreadDetail, VERSION, WireError } from "../protocol/wire.js";
+import { RexReconciler } from "../rex/reconciler.js";
+import { createRepo, firstCommitProblem, inspectRepo, previewFirstCommit, type Work } from "../git/worktrees.js";
+import { recoverAgy } from "./agy-worker.js";
+import { checkedPath, stageArtifact } from "./artifacts.js";
+import { allowedRoots, type Core, DEFAULT_TIMINGS, threadRoots, type Timings } from "./core.js";
+import { JobManager } from "./jobs.js";
+import { listMemory, updateMemory } from "./memory.js";
+import { LEVELS, modelName, Router, text } from "./router.js";
+import { Scheduler } from "./scheduler.js";
+import { killGroup, Logger, pidStartedAt, sameProcess } from "./util.js";
+import { WorkerRunner } from "./worker-runner.js";
+import { LogWriter } from "./log-writer.js";
+import { parseAction, WorktreeManager } from "./worktree-manager.js";
+
+type Row = Record<string, any>;
+export interface DaemonOptions {
+  projectsRoot: string; projectId: string; agentDir: string; piBin: string; workerBridge: string; viewerScript: string;
+  hostModules: string; rexBin?: string; timings?: Partial<Timings>;
+}
+interface Client {
+  socket: Socket; role?: Role; scope?: string; threadId?: string; rexBlock?: string; detailed: Set<string>;
+}
+
+const COORDINATOR_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "record_chat_message", "start_task", "route_message", "reply_thread",
+  "answer_decision", "decision_text", "stop_task", "retry_task", "set_thread_model", "resolve_task", "inspect_task", "list_tasks", "list_messages", "stop_job", "job_output",
+  "attach_context", "pin_artifact", "update_memory", "open_rex_view", "close_overview", "ack_events", "set_project", "shutdown", "check_worktree", "init_repo", "finish_worktree", "write_logs"]);
+const WORKER_OPS = new Set(["worker_checklist", "worker_post", "worker_decision", "worker_react", "worker_list_peers", "worker_peer_send",
+  "worker_publish_artifact", "worker_resolve", "worker_no_reply", "worker_close_decision", "worker_update_memory", "worker_start_job", "worker_list_jobs",
+  "worker_job_output", "worker_stop_job", "worker_dialog", "worker_unshowable", "worker_screen", "get_worker_context"]);
+const READ_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "inspect_task", "list_tasks", "list_messages", "job_output", "worker_list_peers",
+  "worker_list_jobs", "worker_job_output", "worker_dialog", "worker_screen", "get_worker_context", "open_rex_view", "close_overview", "ack_events", "shutdown", "check_worktree", "init_repo", "write_logs"]);
+
+interface GitFacts { repo?: string; work?: Work | null }
+
+export class Daemon {
+  private readonly paths: ProjectPaths;
+  private readonly log: Logger;
+  private readonly timings: Timings;
+  private store!: Store;
+  private router!: Router;
+  private runner!: WorkerRunner;
+  private jobs!: JobManager;
+  private scheduler!: Scheduler;
+  private worktrees!: WorktreeManager;
+  private logs!: LogWriter;
+  private rex!: RexReconciler;
+  private server?: Server;
+  private clients = new Set<Client>();
+  private idleSince = Date.now();
+  private restartWhenIdle = false;
+  private idleTimer?: NodeJS.Timeout;
+  private closing?: Promise<void>;
+  onClosed?: () => void;
+
+  constructor(private readonly options: DaemonOptions) {
+    this.paths = projectPaths(options.projectsRoot, options.projectId);
+    this.log = new Logger(this.paths.log);
+    this.timings = { ...DEFAULT_TIMINGS, ...options.timings };
+  }
+
+  // Startup ------------------------------------------------------------------------------------------------------------------------
+  async start(): Promise<void> {
+    ensureProjectDirs(this.paths);
+    this.lock();
+    try {
+      await this.clearStaleSocket();
+      this.store = new Store(this.paths.db, this.options.projectId);
+      this.store.projectRow();
+      const core: Core = {
+        store: this.store, paths: this.paths, log: this.log, timings: this.timings, piBin: this.options.piBin, agentDir: this.options.agentDir,
+        workerBridge: this.options.workerBridge,
+        ephemeral: (threadId, frame) => this.ephemeral(threadId, frame),
+        hasDetailedViewer: (threadId) => [...this.clients].some((c) => c.detailed.has(threadId)),
+        wake: () => this.scheduler?.wake(),
+        prepareFolder: async (threadId) => { await this.worktrees.ready(threadId); return this.worktrees.workerEnv(threadId); },
+        agyContext: (threadId) => {
+          let instructions = "";
+          try { instructions = readFileSync(this.paths.instructions, "utf8").slice(0, 16_384); } catch {}
+          return { instructions, worktree: this.worktrees.describe(threadId, false) };
+        },
+      };
+      this.router = new Router(core);
+      this.runner = new WorkerRunner(core, this.router);
+      this.jobs = new JobManager(core, this.router);
+      this.logs = new LogWriter(this.store, this.paths, (threadId) =>
+        isAgy(this.store.threadRow(threadId)!.model ?? this.store.projectRow().default_model) ? this.router.timeline(threadId, 1000) : undefined);
+      this.worktrees = new WorktreeManager(core, this.router, this.runner);
+      this.router.worktreeChoice = (threadId, answer) => this.worktrees.choose(threadId, parseAction(answer));
+      this.rex = new RexReconciler({
+        node: process.execPath, script: this.options.viewerScript, hostModules: this.options.hostModules,
+        args: ["--project", this.options.projectId, "--projects-root", this.options.projectsRoot],
+      }, (message) => this.log.write(message), {
+        load: () => JSON.parse(this.store.state("rex_views") ?? "{}"),
+        save: (views) => this.store.tx(() => this.store.setState("rex_views", JSON.stringify(views))),
+      });
+      this.store.onEvents = (events) => this.broadcast(events);
+      await this.recover();
+      this.scheduler = new Scheduler(core, this.runner);
+      await this.listen();
+    } catch (error) {
+      this.unlock();
+      throw error;
+    }
+    this.worktrees.resume();
+    this.scheduler.wake();
+    this.idleTimer = setInterval(() => this.checkIdle(), Math.min(5000, Math.max(50, this.timings.idleExitMs / 4)));
+    this.log.write(`supervisor ${VERSION} started, pid ${process.pid}`);
+  }
+
+  private lock(): void {
+    const record = JSON.stringify({ pid: process.pid, pidStartedAt: pidStartedAt(process.pid), startedAt: Date.now(), version: VERSION, protocol: PROTOCOL, socketPath: this.paths.socket });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const fd = openSync(this.paths.lock, "wx", 0o600);
+        writeSync(fd, record);
+        closeSync(fd);
+        return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        let holder: Row = {};
+        try { holder = JSON.parse(readFileSync(this.paths.lock, "utf8")); } catch {
+          // Another process may be between creating and writing the file.
+          if (Date.now() - statSync(this.paths.lock).mtimeMs < 2000) throw new Error("Another supervisor is starting");
+        }
+        if (holder.pidStartedAt ? sameProcess(holder.pid, holder.pidStartedAt) : pidAlive(holder.pid)) throw new Error(`Supervisor already running (pid ${holder.pid})`);
+        rmSync(this.paths.lock, { force: true });
+      }
+    }
+    throw new Error("Could not take the supervisor lock");
+  }
+  private unlock(): void {
+    try { if (JSON.parse(readFileSync(this.paths.lock, "utf8")).pid === process.pid) rmSync(this.paths.lock, { force: true }); } catch {}
+  }
+  private async clearStaleSocket(): Promise<void> {
+    const file = this.paths.socket;
+    const dir = path.dirname(file);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const info = statSync(dir);
+    if (process.getuid && info.uid !== process.getuid()) throw new Error(`${dir} belongs to another user`);
+    chmodSync(dir, 0o700);
+    if (!existsSync(file)) return;
+    const code = await new Promise<string>((resolve) => {
+      const probe = connect(file);
+      const timer = setTimeout(() => { probe.destroy(); resolve("TIMEOUT"); }, 500);
+      probe.once("connect", () => { clearTimeout(timer); probe.destroy(); resolve("ALIVE"); });
+      probe.once("error", (error: NodeJS.ErrnoException) => { clearTimeout(timer); resolve(error.code ?? "UNKNOWN"); });
+    });
+    if (code === "ENOENT") return;
+    if (code !== "ECONNREFUSED") throw new Error(`Another process answers on ${file} (${code})`);
+    rmSync(file, { force: true });
+  }
+  /** Runs before any client can connect. Nothing interrupted is rerun automatically. */
+  private async recover(): Promise<void> {
+    const { store } = this;
+    const live = store.all("SELECT * FROM runs WHERE status IN ('starting','running')");
+    const processes = [...store.all("SELECT pid, pid_started_at FROM worker_processes"), ...live];
+    await Promise.all(processes.filter((p) => sameProcess(p.pid, p.pid_started_at)).map((p) => killGroup(p.pid)));
+    store.tx(() => {
+      store.run("DELETE FROM worker_processes");
+      for (const run of live) {
+        store.run("UPDATE runs SET status='interrupted', ended_at=?, stop_reason='supervisor restarted' WHERE id=?", Date.now(), run.id);
+        if (store.threadRow(run.thread_id)!.state !== "resolved")
+          store.setThreadState(run.thread_id, "interrupted", { error: "The supervisor stopped during this run." });
+      }
+      recoverAgy(store);
+      for (const thread of store.all("SELECT id, state FROM threads WHERE state IN ('running','stopping')"))
+        store.setThreadState(thread.id, thread.state === "stopping" ? "stopped" : "interrupted");
+      for (const d of store.pendingDecisions()) if (d.source === "rpc_ui") {
+        this.router.cancelDecision(d.id);
+        if (store.threadRow(d.thread_id)!.state === "waiting_user") store.setThreadState(d.thread_id, "interrupted");
+      }
+      store.run("UPDATE deliveries SET status='queued' WHERE status='accepted'");
+    });
+    this.jobs.adopt();
+  }
+  private listen(): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const server = createServer((socket) => this.accept(socket));
+      server.once("error", reject);
+      const mask = process.umask(0o177);
+      server.listen(this.paths.socket, () => { chmodSync(this.paths.socket, 0o600); resolve(); });
+      process.umask(mask);
+      this.server = server;
+    });
+  }
+
+  // Clients --------------------------------------------------------------------------------------------------------------------------
+  private accept(socket: Socket): void {
+    const client: Client = { socket, detailed: new Set() };
+    this.clients.add(client);
+    const decoder = new LineDecoder((line) => { void this.receive(client, line); });
+    socket.on("data", (chunk) => decoder.push(chunk as Buffer));
+    socket.on("error", () => {});
+    socket.on("close", () => {
+      this.clients.delete(client);
+      this.idleSince = Date.now();
+      if (client.role === "viewer" && client.scope && ![...this.clients].some((c) => c.role === "viewer" && c.scope === client.scope))
+        this.rex.detached(client.scope, client.rexBlock);
+    });
+  }
+  private async receive(client: Client, line: string): Promise<void> {
+    let request: any;
+    try { request = JSON.parse(line); } catch { return; }
+    const { v, op, reqId, ...body } = request;
+    const reply = (record: Row) => { if (!client.socket.destroyed) client.socket.write(JSON.stringify({ v: PROTOCOL, type: "response", reqId, ...record }) + "\n"); };
+    try {
+      if (typeof reqId !== "string" || typeof op !== "string") throw new WireError("BAD_REQUEST", "op and reqId are required");
+      if (v !== PROTOCOL) throw new WireError("PROTOCOL_MISMATCH", `Supervisor speaks protocol ${PROTOCOL}, client sent ${v}`, { version: VERSION, protocol: PROTOCOL });
+      if (op === "hello") return reply({ ok: true, data: this.hello(client, body) });
+      if (!client.role) throw new WireError("BAD_REQUEST", "Send hello first");
+      if (!(client.role === "worker" ? WORKER_OPS : COORDINATOR_OPS).has(op)) throw new WireError("BAD_REQUEST", `${op} is not available to a ${client.role}`);
+      const git = await this.readGit(client, op, body);
+      const data = READ_OPS.has(op) ? await this.handle(client, op, body) : this.store.idempotent(reqId, op, body, () => this.handle(client, op, body, git));
+      reply({ ok: true, data: data ?? null });
+    } catch (error) {
+      const wire = error instanceof WireError ? error : new WireError("INTERNAL_ERROR", (error as Error).message);
+      if (wire.code === "INTERNAL_ERROR") this.log.write(`${op}: ${(error as Error).stack}`);
+      reply({ ok: false, error: { code: wire.code, message: wire.message, data: wire.data } });
+    }
+  }
+  private hello(client: Client, body: Row): Row {
+    if (!["coordinator", "viewer", "worker"].includes(body.role)) throw new WireError("BAD_REQUEST", "Unknown role");
+    if (body.projectId !== this.options.projectId) throw new WireError("NOT_FOUND", "This supervisor serves another project");
+    if (body.role === "worker") {
+      const threadId = this.runner.threadForToken(String(body.token ?? ""));
+      if (!threadId) throw new WireError("BAD_REQUEST", "Unknown worker token");
+      client.role = "worker";
+      client.threadId = threadId;
+      return { version: VERSION, protocol: PROTOCOL, threadId };
+    }
+    client.role = body.role;
+    client.scope = body.scope ?? "project";
+    client.rexBlock = body.rexBlock || undefined;
+    if (body.detailed && client.scope) client.detailed.add(client.scope);
+    if (body.role === "coordinator") {
+      this.rex.setCoordinator(body.rexBin || this.options.rexBin, body.rexBlock || undefined);
+      this.store.tx(() => this.store.setState("coordinator_trusted", body.projectTrusted ? "1" : "0"));
+      // Not `version`: a client started before an update keeps its old one, and restarting for it would never end.
+      if (body.installed && body.installed !== VERSION) { this.restartWhenIdle = true; setImmediate(() => this.checkIdle()); }
+    } else this.rex.attached(client.scope!, client.rexBlock);
+    const after = body.role === "coordinator" ? Number(body.afterSeq ?? this.store.state("coordinator_seq") ?? 0) : body.afterSeq;
+    return { version: VERSION, protocol: PROTOCOL, snapshot: this.snapshot(), missed: after === undefined ? [] : this.store.eventsAfter(Number(after)) };
+  }
+  private broadcast(events: DurableEvent[]): void {
+    const frames = events.map((event) => JSON.stringify({ v: PROTOCOL, ...event }) + "\n").join("");
+    for (const client of this.clients) if (client.role === "coordinator" || client.role === "viewer") client.socket.write(frames);
+    this.scheduler?.wake();
+  }
+  private ephemeral(threadId: string, frame: Row): void {
+    let line: string | undefined;
+    for (const client of this.clients) {
+      if (!client.detailed.has(threadId) || client.socket.writableLength > 512 * 1024) continue;
+      client.socket.write(line ??= JSON.stringify({ v: PROTOCOL, ephemeral: true, threadId, ...frame }) + "\n");
+    }
+  }
+
+  // Views -----------------------------------------------------------------------------------------------------------------------------
+  private snapshot(): Snapshot {
+    const { store } = this;
+    return {
+      seq: store.seq(), version: VERSION, project: store.project(this.paths.dir), threads: store.threads(),
+      decisions: store.pendingDecisions().map((d) => store.decisionView(d)),
+      artifacts: store.latestArtifacts().map((a) => store.artifactView(a, this.paths.objects)),
+      jobs: this.jobs.running().map((j) => store.jobView(j)), deliveries: store.deliveryViews(), memory: listMemory(this.paths),
+      rexAvailable: this.rex.available, coordinatorAttached: [...this.clients].some((c) => c.role === "coordinator"),
+    };
+  }
+  private detail(threadId: string, limit = 200): ThreadDetail {
+    const { store } = this;
+    return {
+      thread: store.threads(threadId)[0]!, timeline: this.router.timeline(threadId, limit),
+      decisions: store.pendingDecisions(threadId).map((d) => store.decisionView(d)),
+      jobs: store.all("SELECT * FROM jobs WHERE thread_id=? ORDER BY started_at DESC LIMIT 20", threadId).map((j) => store.jobView(j)),
+      artifacts: store.latestArtifacts().filter((a) => a.producer_thread_id === threadId).map((a) => store.artifactView(a, this.paths.objects)),
+      notice: store.state(`notice:${threadId}`) || null,
+    };
+  }
+
+  // Operations --------------------------------------------------------------------------------------------------------------------------
+  /** Git takes a moment, so whatever an operation needs to know from it is read before the operation's transaction starts. */
+  private async readGit(client: Client, op: string, b: Row): Promise<GitFacts> {
+    if (op === "start_task" && b.worktree) {
+      const repo = await inspectRepo(this.taskFolder(b.cwd));
+      if (repo.state !== "ready") throw new WireError("NEEDS_GIT", `${repo.root} ${repo.state === "none" ? "is not a Git repository" : "has no commit yet"}, so a thread cannot get its own worktree there`);
+      return { repo: repo.root };
+    }
+    const id = op === "worker_resolve" ? client.threadId! : op === "resolve_task" && b.resolved !== false ? this.store.requireThread(b.threadId).id : null;
+    return id ? { work: await this.worktrees.work(id) } : {};
+  }
+  private taskFolder(cwd: unknown): string {
+    const root = this.store.projectRow().workspace_root;
+    return checkedPath(String(cwd ?? root), root, allowedRoots(this.store));
+  }
+
+  /** Mutating operations run synchronously inside the idempotency transaction; slow follow-up work is scheduled with store.after. */
+  private handle(client: Client, op: string, b: Row, git: GitFacts = {}): any {
+    if (client.role === "worker") return this.handleWorker(client.threadId!, op, b, git);
+    const { store, router } = this;
+    const role = client.role as "coordinator" | "viewer";
+    switch (op) {
+      case "get_snapshot": return this.snapshot();
+      case "get_thread": return this.detail(store.requireThread(b.threadId).id);
+      case "set_stream_detail": {
+        const id = store.requireThread(b.threadId).id;
+        if (!b.detailed) { client.detailed.delete(id); return { items: [] }; }
+        client.detailed.add(id);
+        void this.runner.sendStats(id);
+        return { items: this.runner.stream(id) };
+      }
+      case "ack_events": {
+        if (role === "coordinator" && Number(b.seq) > Number(store.state("coordinator_seq") ?? 0)) store.tx(() => store.setState("coordinator_seq", String(Number(b.seq))));
+        return {};
+      }
+      case "record_chat_message": {
+        if (!["user", "coordinator"].includes(b.author)) throw new WireError("BAD_REQUEST", "Unknown author");
+        return router.recordMessage({ author: b.author, text: String(b.text ?? ""), images: b.images });
+      }
+      case "start_task": {
+        const noEffort = !!b.thinkingLevel && isAgy(b.model || store.projectRow().default_model);
+        return { ...router.startTask(b, git.repo ? (id, title, cwd) => this.worktrees.plan(id, title, cwd, git.repo!) : undefined), worktree: !!git.repo, ...(noEffort ? { noEffort } : {}) };
+      }
+      case "check_worktree": return inspectRepo(this.taskFolder(b.cwd)).then(async (repo) => {
+        const preview = repo.state === "ready" ? null : await previewFirstCommit(repo.root);
+        return { ...repo, changed: repo.changed.slice(0, 50), changedCount: repo.changed.length, files: preview?.files ?? 0, problem: preview && firstCommitProblem(repo.root, preview) };
+      });
+      case "init_repo": return inspectRepo(this.taskFolder(b.cwd)).then(async (repo) => {
+        if (repo.state === "ready") return {};
+        const problem = firstCommitProblem(repo.root, await previewFirstCommit(repo.root));
+        if (problem) throw new WireError("BAD_REQUEST", problem);
+        await createRepo(repo.root);
+        return {};
+      });
+      case "finish_worktree": {
+        const thread = store.requireThread(b.threadId);
+        const message = router.message(b.userMessageId);
+        if (message.author !== "user") throw new WireError("BAD_REQUEST", "userMessageId must be the user's own message");
+        const action = parseAction(String(b.action));
+        const branch = store.threads(thread.id)[0]!.worktree?.branch;
+        if (action !== "keep") router.requireApproval({ id: "", thread_id: thread.id, question: `${action === "merge" ? "Merge" : "Delete"} branch ${branch} of ${thread.id} · ${thread.title}` }, message, [action, `${action} it`, `please ${action}`], action, b.confirmed);
+        if (this.runner.isBusy(thread.id) && action !== "keep") throw new WireError("BAD_REQUEST", `${thread.id} is still working. Wait until it is done, or stop it first`);
+        this.worktrees.choose(thread.id, action, true);
+        return { threadId: thread.id, title: thread.title, action };
+      }
+      case "route_message": return router.routeMessage(b);
+      case "reply_thread": return router.replyThread(b);
+      case "answer_decision": return router.answerDecision(b, role, (decision, response) => this.runner.answerDialog(decision, response));
+      case "decision_text": return router.textForDialog(b);
+      case "stop_task": {
+        const thread = store.requireThread(b.threadId);
+        if (thread.state === "resolved") throw new WireError("TARGET_RESOLVED", `${thread.id} is already resolved`);
+        const jobs = this.jobs.running(thread.id).map((j) => j.id);
+        store.after(() => {
+          void this.runner.stop(thread.id, "stopped");
+          if (b.jobs) for (const id of jobs) void this.jobs.stop(id);
+        });
+        return { threadId: thread.id, title: thread.title, runningJobs: b.jobs ? [] : jobs };
+      }
+      case "retry_task": {
+        const thread = store.requireThread(b.threadId);
+        if (this.runner.isBusy(thread.id)) throw new WireError("BAD_REQUEST", `${thread.id} is already running`);
+        if (b.model) store.run("UPDATE threads SET model=?, rev=rev+1 WHERE id=?", modelName(b.model), thread.id);
+        this.retry(thread);
+        return { threadId: thread.id, title: thread.title };
+      }
+      case "set_thread_model": {
+        const thread = store.requireThread(b.threadId);
+        if (router.message(b.userMessageId).author !== "user") throw new WireError("BAD_REQUEST", "userMessageId must be the user's own message");
+        if (!b.model && !b.thinkingLevel) throw new WireError("BAD_REQUEST", "Give a model, a thinkingLevel, or both");
+        const model = b.model ? (b.model === "default" ? null : modelName(b.model)) : thread.model;
+        const level = b.thinkingLevel ?? thread.thinking_level;
+        if (!LEVELS.includes(level)) throw new WireError("BAD_REQUEST", `Unknown thinking level ${level}`);
+        const busy = this.runner.isBusy(thread.id);
+        const fallback = store.projectRow().default_model;
+        const agy = isAgy(model ?? fallback);
+        if (agy && b.thinkingLevel && !b.model) throw new WireError("BAD_REQUEST", `${thread.id} runs on AGY, which has no separate effort setting. Choose another agy/ model instead`);
+        if (busy && ((thread.model ?? fallback)?.startsWith("agy/") || (model ?? fallback)?.startsWith("agy/")))
+          throw new WireError("BAD_REQUEST", "Stop the thread before changing to or from an AGY session");
+        store.run("UPDATE threads SET model=?, thinking_level=?, rev=rev+1 WHERE id=?", model, level, thread.id);
+        const again = !busy && b.retry === true && ["failed", "interrupted", "stopped"].includes(thread.state);
+        if (again) this.retry(thread);
+        store.emit("thread_model_changed", thread.id, { model, thinkingLevel: level });
+        store.after(() => this.runner.reconfigure(thread.id));
+        return {
+          threadId: thread.id, title: thread.title, model: model ?? store.projectRow().default_model ?? "Pi's default", thinkingLevel: agy ? "AGY has no separate effort setting" : level,
+          applies: again ? "now, and the thread is running again" : busy ? "from its next step" : "the next time it runs",
+        };
+      }
+      case "resolve_task": return this.resolve(store.requireThread(b.threadId), b.resolved !== false, b.summary ?? null, false, git.work);
+      case "inspect_task": {
+        const id = store.requireThread(b.threadId).id;
+        const { timeline, ...rest } = this.detail(id, Math.min(Math.max(b.maxItems ?? 10, 1), 50));
+        return b.includeRecentUpdates === false ? rest : { ...rest, recent: timeline };
+      }
+      case "list_tasks": return store.threads().filter((t) => !b.states?.length || b.states.includes(t.state)).map(({ brief, checklist, ...t }) => ({
+        ...t, progress: checklist ? `${checklist.items.filter((i) => i.status === "done").length}/${checklist.items.length}` : null, waitingFor: this.scheduler.blockedBy(t.id),
+      }));
+      case "list_messages": return router.listMessages(b);
+      case "stop_job": { const job = this.jobs.job(b.jobId); store.after(() => { void this.jobs.stop(job.id); }); return { jobId: job.id }; }
+      case "job_output": return this.jobOutput(b);
+      case "attach_context": return this.attach(b);
+      case "pin_artifact": {
+        const id = String(b.artifactId ?? "").toUpperCase();
+        const row = store.get("SELECT MAX(pinned) AS p FROM artifacts WHERE id=?", id);
+        if (row?.p === null || row?.p === undefined) throw new WireError("NOT_FOUND", `No artifact ${id}`);
+        const pinned = b.pinned ?? !row.p;
+        store.run("UPDATE artifacts SET pinned=? WHERE id=?", pinned ? 1 : 0, id);
+        store.emit("artifact_pinned", null, { id, pinned });
+        return { id, pinned };
+      }
+      case "update_memory": return this.memory(b, "coordinator");
+      case "set_project": {
+        if (b.goal !== undefined) store.run("UPDATE projects SET goal=?, updated_at=? WHERE id=?", String(b.goal).slice(0, 2000), Date.now(), store.projectId);
+        if (b.maxConcurrentWorkers !== undefined) {
+          const n = Number(b.maxConcurrentWorkers);
+          if (!Number.isInteger(n) || n < 1 || n > 16) throw new WireError("BAD_REQUEST", "maxConcurrentWorkers must be 1 to 16");
+          store.run("UPDATE projects SET max_concurrent_workers=? WHERE id=?", n, store.projectId);
+        }
+        if (b.defaultModel !== undefined) this.setDefaultModel(b.defaultModel);
+        store.emit("project_updated", null, {});
+        return { defaultModel: store.projectRow().default_model };
+      }
+      case "open_rex_view": {
+        if (b.scope === "overview") return this.rex.open("overview", store.projectRow().name, b.focus !== false).then(() => ({}));
+        const thread = store.requireThread(b.scope);
+        return this.rex.visit(thread.id, `${thread.id} · ${thread.title}`, client.rexBlock).then((problem) => ({ problem }));
+      }
+      case "write_logs": return (b.threadId ? this.logs.thread(store.requireThread(b.threadId).id) : this.logs.all()).then((file) => ({ path: file }));
+      case "close_overview": this.closeViewers((c) => c.scope === "overview"); return {};
+      case "shutdown": {
+        const running = this.jobs.running();
+        if (running.length && !b.stopJobs) throw new WireError("JOBS_RUNNING", `${running.length} background job(s) are still running`, running.map((j) => ({ id: j.id, description: j.description, threadId: j.thread_id })));
+        return Promise.all(running.map((j) => this.jobs.stop(j.id))).then(() => {
+          // Viewers have nothing left to show once the user closes the project, so their panes close too.
+          this.closeViewers(); setTimeout(() => void this.close("closed by the user"), 50); return {}; });
+      }
+      default: throw new WireError("BAD_REQUEST", `Unknown operation ${op}`);
+    }
+  }
+
+  /** The model of threads that name none. Null leaves AGY and goes back to the Pi model used before. */
+  private setDefaultModel(value: unknown): void {
+    const { store } = this;
+    const old: string | null = store.projectRow().default_model;
+    const next = value === null ? (isAgy(old) ? store.state("pi_default_model") || null : old) : modelName(value);
+    if (next === old) return;
+    // A thread cannot move between Pi and AGY without losing its conversation, so existing threads keep what they have.
+    if (isAgy(old) !== isAgy(next)) {
+      if (old) store.run("UPDATE threads SET model=?, rev=rev+1 WHERE model IS NULL", old);
+      else if (store.get("SELECT 1 AS x FROM threads WHERE model IS NULL"))
+        throw new WireError("BAD_REQUEST", "This project has no recorded Pi model for its existing threads, so its default cannot change to AGY. Choose AGY for each thread instead");
+      if (isAgy(next)) store.setState("pi_default_model", old ?? "");
+    }
+    store.run("UPDATE projects SET default_model=?, updated_at=? WHERE id=?", next, Date.now(), store.projectId);
+  }
+
+  private closeViewers(which: (client: Client) => boolean = () => true): void {
+    for (const c of this.clients) if (c.role === "viewer" && which(c)) c.socket.write(JSON.stringify({ v: PROTOCOL, ephemeral: true, type: "project_closed" }) + "\n");
+  }
+
+  private handleWorker(threadId: string, op: string, b: Row, git: GitFacts): any {
+    const { store, router, runner } = this;
+    const act = (progress = false) => runner.countChannelAction(threadId, progress);
+    switch (op) {
+      case "worker_checklist": {
+        const items = Array.isArray(b.items) ? b.items.slice(0, 20).map((i: Row) => ({ status: i.status, text: String(i.text).slice(0, 180) })) : [];
+        if (!items.length) throw new WireError("BAD_REQUEST", "items is required");
+        const checklist = { heading: text(b.heading, "heading", 80), items };
+        const subtitle = b.liveSubtitle ?? items.find((i: Row) => i.status === "in_progress")?.text ?? null;
+        store.run("UPDATE threads SET checklist_json=?, live_subtitle=?, last_activity_at=?, rev=rev+1 WHERE id=?", JSON.stringify(checklist), subtitle?.slice(0, 90) ?? null, Date.now(), threadId);
+        store.emit("checklist_updated", threadId, { checklist, liveSubtitle: subtitle });
+        // Progress is visible, but it is not an answer, so it does not satisfy the settle guard.
+        runner.touch(threadId);
+        return {};
+      }
+      case "worker_post": {
+        const artifactIds = (b.artifactIds ?? []).filter((id: string) => store.get("SELECT 1 AS x FROM artifacts WHERE id=?", id));
+        const id = runner.postUpdate(threadId, runner.runId(threadId), { text: text(b.text, "text", 6000), notifyProjectChat: b.notifyProjectChat !== false, artifactIds });
+        act(true);
+        return { updateId: id };
+      }
+      case "worker_decision": act(); return router.requestDecision(threadId, runner.runId(threadId), b);
+      case "worker_close_decision": act(); return router.closeDecision(threadId, b);
+      case "worker_react": act(); return router.react(threadId, b);
+      case "worker_no_reply": act(); return {};
+      case "worker_list_peers": return router.listPeers(threadId);
+      case "worker_peer_send": act(); return router.sendPeer(threadId, b);
+      case "worker_publish_artifact": {
+        const thread = store.threadRow(threadId)!;
+        const file = checkedPath(text(b.path, "path", 4096), thread.cwd, threadRoots(store, thread));
+        return stageArtifact(store, this.paths.objects, { file, title: text(b.title, "title", 80), producer: "worker", threadId, pinned: !!b.pinToProject });
+      }
+      case "worker_resolve": act(); return this.resolve(store.threadRow(threadId)!, true, text(b.summary, "summary", 400), true, git.work);
+      case "worker_update_memory": return this.memory(b, threadId);
+      case "worker_start_job": return this.jobs.start(threadId, b);
+      case "worker_list_jobs": return store.all("SELECT * FROM jobs WHERE thread_id=? ORDER BY started_at DESC LIMIT 50", threadId).map((j) => store.jobView(j));
+      case "worker_job_output": this.jobs.job(b.jobId, threadId); return this.jobOutput(b);
+      case "worker_stop_job": { const job = this.jobs.job(b.jobId, threadId); store.after(() => { void this.jobs.stop(job.id); }); return { jobId: job.id }; }
+      case "worker_dialog": return runner.startupDialog(threadId, b);
+      case "worker_unshowable": runner.unshowable(threadId, String(b.tool ?? "").slice(0, 80)); return {};
+      case "worker_screen": return runner.useScreen(threadId);
+      case "get_worker_context": {
+        let instructions = "";
+        try { instructions = readFileSync(this.paths.instructions, "utf8"); } catch {}
+        const attached = new Set(store.all("SELECT artifact_ids_json AS a FROM deliveries WHERE thread_id=?", threadId).flatMap((r) => JSON.parse(r.a)));
+        return {
+          instructions, instructionsPath: this.paths.instructions, memoryDir: this.paths.memory,
+          memoryIndex: existsSync(this.paths.memoryIndex) ? readFileSync(this.paths.memoryIndex, "utf8") : "",
+          files: store.latestArtifacts().filter((a) => a.pinned || attached.has(a.id)).map((a) => store.artifactView(a, this.paths.objects)).map((a) => ({ id: a.id, title: a.title, path: a.path })),
+          worktree: this.worktrees.describe(threadId),
+          pendingDecisions: store.pendingDecisions(threadId).map((d) => ({ id: d.id, question: d.question })), project: store.project(this.paths.dir),
+        };
+      }
+      default: throw new WireError("BAD_REQUEST", `Unknown operation ${op}`);
+    }
+  }
+
+  private jobOutput(b: Row): Row {
+    const job = this.jobs.job(b.jobId);
+    return { ...this.store.jobView(job), output: this.jobs.tail(job.id, Math.min(Math.max(b.tailLines ?? 100, 1), 500)) };
+  }
+  private memory(b: Row, source: string): Row {
+    const result = updateMemory(this.paths, b as any, source);
+    this.store.emit("memory_updated", source === "coordinator" ? null : source, { slug: result.slug });
+    return result;
+  }
+  private resolve(thread: Row, resolved: boolean, summary: string | null, self = false, work: Work | null = null): Row {
+    const { store } = this;
+    if (!resolved) {
+      if (thread.state === "resolved") store.setThreadState(thread.id, "idle");
+      return { threadId: thread.id, title: thread.title, state: store.threadRow(thread.id)!.state };
+    }
+    const jobs = this.jobs.running(thread.id);
+    if (jobs.length) throw new WireError("JOBS_RUNNING", `${thread.id} still has running jobs: ${jobs.map((j) => `${j.id} ${j.description}`).join(", ")}. Stop them first, or leave the thread open.`);
+    if (work) {
+      const problem = this.worktrees.problem(thread.id, work);
+      if (problem) throw new WireError("BAD_REQUEST", problem);
+      if (work.commits && !self && this.runner.isBusy(thread.id)) throw new WireError("BAD_REQUEST", `${thread.id} is still working. Wait until it is done, or stop it first`);
+    }
+    if (summary) store.run("UPDATE threads SET summary=? WHERE id=?", summary.slice(0, 400), thread.id);
+    if (work?.commits) {
+      const decisionId = this.worktrees.ask(thread.id, work);
+      return { threadId: thread.id, title: thread.title, state: "waiting_user", decisionId };
+    }
+    if (work) store.after(() => this.worktrees.dropUnused(thread.id));
+    for (const d of store.pendingDecisions(thread.id)) this.router.cancelDecision(d.id);
+    store.setThreadState(thread.id, "resolved");
+    store.emit("thread_resolved", thread.id, { title: thread.title, summary, by: self ? "worker" : "coordinator" });
+    // A worker that resolved itself finishes its turn first; settling then ends the process.
+    if (!self) store.after(() => { void this.runner.stop(thread.id, "resolved"); });
+    return { threadId: thread.id, title: thread.title, state: "resolved" };
+  }
+  /**
+   * A path the user typed may be anywhere, because naming it is the permission. A path a model chose must already be inside the project.
+   * Secrets are refused either way.
+   */
+  private attach(b: Row): Row {
+    const { store } = this;
+    const root = store.projectRow().workspace_root;
+    const target = checkedPath(text(b.path, "path", 4096), root, b.userInitiated === true ? null : allowedRoots(store));
+    if (statSync(target).isDirectory()) {
+      if (target === "/") throw new WireError("PATH_DENIED", "The whole disk cannot be linked");
+      const roots: string[] = JSON.parse(store.projectRow().allowed_roots_json);
+      if (target !== root && !roots.includes(target)) {
+        store.run("UPDATE projects SET allowed_roots_json=?, updated_at=? WHERE id=?", JSON.stringify([...roots, target]), Date.now(), store.projectId);
+        store.emit("allowed_roots_updated", null, { added: target });
+      }
+      return { kind: "folder", path: target };
+    }
+    const title = (typeof b.title === "string" && b.title.trim() ? b.title.trim() : path.basename(target)).slice(0, 80);
+    return { kind: "file", path: target, title, ...stageArtifact(store, this.paths.objects, { file: target, title, producer: "user", threadId: null, pinned: !!b.pinToProject }) };
+  }
+
+  private retry(thread: Row): void {
+    const { store, router } = this;
+    if (thread.state === "resolved") store.setThreadState(thread.id, "idle");
+    const queued = store.all("SELECT origin FROM deliveries WHERE thread_id=? AND status='queued'", thread.id).map((d) => d.origin);
+    // News that arrived meanwhile, such as a lost job, does not tell the worker to go on with its task.
+    const unfinished = ["interrupted", "failed", "stopped"].includes(thread.state);
+    if (queued.length && !(unfinished && queued.every((origin) => origin === "job_finished" || origin === "peer"))) router.requeue(thread.id, "user");
+    else router.createDelivery({
+      threadId: thread.id, origin: "system", reason: "retry",
+      payload: formatSystem("{{delivery}}", "retry", "Your previous run did not finish. Check what is already done, then continue the task from there."),
+    });
+  }
+
+  // Shutdown ------------------------------------------------------------------------------------------------------------------------------
+  private checkIdle(): void {
+    if (this.closing || this.runner.activeCount() > 0 || this.worktrees.busy) { this.idleSince = Date.now(); return; }
+    if (this.restartWhenIdle) { void this.close("restarting for a new version"); return; }
+    const queued = this.store.get("SELECT 1 AS x FROM threads t WHERE state='queued' AND EXISTS (SELECT 1 FROM deliveries d WHERE d.thread_id=t.id AND d.status='queued')");
+    if (this.clients.size || queued || this.jobs.running().length) { this.idleSince = Date.now(); return; }
+    if (Date.now() - this.idleSince >= this.timings.idleExitMs) void this.close("idle");
+  }
+  /** Ends workers and leaves background jobs running for the next supervisor to adopt. */
+  close(reason: string): Promise<void> {
+    return this.closing ??= (async () => {
+      this.log.write(`supervisor stopping: ${reason}`);
+      clearInterval(this.idleTimer);
+      this.scheduler.dispose();
+      this.jobs.dispose();
+      await this.runner.shutdown();
+      await this.worktrees.settled();
+      this.rex.dispose();
+      for (const client of this.clients) client.socket.end();
+      await new Promise<void>((resolve) => { this.server?.close(() => resolve()); setTimeout(() => { for (const c of this.clients) c.socket.destroy(); resolve(); }, 300); });
+      rmSync(this.paths.socket, { force: true });
+      this.store.close();
+      this.unlock();
+      this.onClosed?.();
+    })();
+  }
+}

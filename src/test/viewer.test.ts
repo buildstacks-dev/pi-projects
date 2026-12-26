@@ -1,0 +1,201 @@
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { describe, test } from "node:test";
+import { stripVTControlCharacters } from "node:util";
+import type { Terminal } from "@earendil-works/pi-tui";
+import type { BaseApp } from "../viewer/base-app.js";
+import { OverviewApp } from "../viewer/overview-app.js";
+import { throttle } from "../viewer/render-throttle.js";
+import { ThreadApp } from "../viewer/thread-app.js";
+import { type Say, sleep, until, type World, world } from "./helpers.js";
+
+const done: Say = { text: "ok" };
+const call = (name: string, args: unknown = {}): Say => ({ tools: [{ name, args }] });
+const ENTER = "\r", ESC = "\u001b", DOWN = "\u001b[B", TAB = "\t";
+
+class FakeTerminal implements Terminal {
+  status: any; private onInput?: (data: string) => void; private onResize?: () => void;
+  kittyProtocolActive = false;
+  constructor(public columns = 60, public rows = 40) {}
+  start(onInput: (data: string) => void, onResize: () => void): void { this.onInput = onInput; this.onResize = onResize; }
+  stop(): void {} async drainInput(): Promise<void> {} write(): void {} moveBy(): void {} hideCursor(): void {} showCursor(): void {}
+  clearLine(): void {} clearFromCursor(): void {} clearScreen(): void {} setTitle(): void {} setProgress(): void {}
+  setProgramStatus(status: any): void { this.status = status; }
+  type(...keys: string[]): void { for (const key of keys) this.onInput!(key); }
+  resize(columns: number): void { this.columns = columns; this.onResize!(); }
+}
+function open(w: World, threadId?: string, columns = 60) {
+  const terminal = new FakeTerminal(columns);
+  let exited: number | undefined;
+  const options = { projectId: w.projectId, projectsRoot: w.projectsRoot, threadId, terminal, onExit: (code: number) => { exited = code; } };
+  const app: BaseApp = threadId ? new ThreadApp(options) : new OverviewApp(options);
+  app.start();
+  const screen = () => app.tui.getScreenLines().map((l) => stripVTControlCharacters(l)).join("\n");
+  return { app, terminal, screen, exited: () => exited, shows: async (pattern: RegExp) => { try { await until(String(pattern), () => pattern.test(screen()), 6000); } catch (e) { throw new Error(`${(e as Error).message}\n${screen()}`); } } };
+}
+
+describe("viewer", { concurrency: 4 }, () => {
+test("overview: groups, answering, replying, stopping, filtering and context", async () => {
+  const w = await world((ask) => {
+    if (ask.last.includes("<decision-answer")) return call("post_update", { text: "Migrated" });
+    if (ask.last.includes("<direct-message")) return call("react_to_message", { messageId: /id="(M\d+)"/.exec(ask.last)![1], emoji: "+1" });
+    if (ask.lastRole === "tool" && !ask.last.includes("Checklist")) return done;
+    if (ask.thread === "T01") return call("request_decision", { question: "Run the data migration?", options: [{ id: "a", label: "Run it" }, { id: "b", label: "Skip" }] });
+    if (ask.last.includes("Checklist")) return call("bash", { command: "sleep 20" });
+    if (ask.thread === "T02") return call("update_checklist", { heading: "Work", liveSubtitle: "Testing the \u001b[31msandbox", items: [{ status: "done", text: "a" }, { status: "in_progress", text: "b" }] });
+    return call("post_update", { text: "Done" });
+  });
+  const v = open(w);
+  try {
+    await v.shows(/No threads yet/);
+    await w.start("Design workflow"); await w.start("Add harnesses");
+    await v.shows(/NEEDS YOU \(1\)\n❯ ! T01 {2}Design workflow *\n +Run the data migration\?/);
+    await v.shows(/WORKING \(1\)\n {2}● T02 {2}Add harnesses +1\/2\n +Testing the sandbox/);
+    assert.deepEqual([v.terminal.status.state, v.terminal.status.kind], ["blocked", "question"]);
+    v.terminal.type("a");
+    await v.shows(/1 Run it\n.*2 Skip\n.*3 Answer in your own words/);
+    v.terminal.type("1");
+    await w.state("T01", "idle");
+    await v.shows(/IDLE \(1\)\n❯ ○ T01/);
+    assert.equal(v.terminal.status.state, "clear");
+    // The selection stays on T01 although it moved below T02. Drafts survive Escape.
+    v.terminal.type("r", "h", "e", "y", ESC, "r");
+    await v.shows(/Reply directly to T01 · Design workflow[\s\S]*hey/);
+    v.terminal.type("!", ENTER);
+    await until("the reply", () => w.asks.some((a) => a.thread === "T01" && a.last.includes("hey!")));
+    v.terminal.type("k", "x");
+    await v.shows(/Stop T02 · Add harnesses\? y\/N/);
+    v.terminal.type("n"); await sleep(150);
+    assert.equal((await w.thread("T02")).thread.state, "running");
+    v.terminal.type("x", "y");
+    await w.state("T02", "stopped");
+    v.terminal.type("/", "h", "a", "r", "n");
+    await v.shows(/1 match\n❯ ■ T02/);
+    v.terminal.type(ESC, "+", ..."Fix the login page", ENTER);
+    await v.shows(/T03 {2}Fix the login page/);
+    writeFileSync(path.join(w.workspace, "notes.md"), "# Notes for you");
+    v.terminal.type("c");
+    await v.shows(/project-instructions\.md[\s\S]*Folders[\s\S]*work/);
+    v.terminal.type("+", ..."notes.md", ENTER);
+    await v.shows(/notes\.md +You · 15 B · now\n +Notes for you/);
+    v.terminal.type(DOWN, DOWN, "p");
+    await v.shows(/Pinned \(1\)\n❯ 📄 ★ notes\.md/);
+    v.terminal.type(TAB);
+    await v.shows(/Notes \(0\)/);
+    v.terminal.type("q");
+    assert.equal(v.exited(), 0);
+  } finally { v.app.quit(); await w.close(); }
+});
+
+test("overview: files in the Threads view can be selected and opened", async () => {
+  const w = await world((ask) => (ask.lastRole === "tool" ? done : call("post_update", { text: "Done" })));
+  const v = open(w);
+  const opened: string[] = [];
+  (v.app as any).openFile = (file: string) => opened.push(file);
+  try {
+    for (const name of ["one", "two"]) {
+      writeFileSync(path.join(w.workspace, `${name}.md`), name);
+      await w.client.request("attach_context", { path: path.join(w.workspace, `${name}.md`), userInitiated: true });
+      await sleep(5);
+    }
+    // With no threads, the newest file is selected.
+    await v.shows(/Artifacts \(2\) +\[c\] all\n❯ 📄 two\.md[\s\S]*No threads yet[\s\S]*\[Enter\] open {2}\[p\] pin {2}\[c\] all files/);
+    const id = await w.start("Say hi");
+    await w.state(id, "idle");
+    await v.shows(/IDLE \(1\)\n❯ ○ T01[\s\S]*\[Enter\] tab {2}\[a\] answer/);
+    v.terminal.type("k");
+    await v.shows(/📄 two\.md.*\n❯ 📄 one\.md[\s\S]*\[Enter\] open/);
+    // Thread keys do nothing on a file.
+    v.terminal.type("a", "x", "r", ENTER);
+    await until("the file to open", () => opened.length === 1);
+    assert.equal(readFileSync(opened[0]!, "utf8"), "one");
+    const y = v.screen().split("\n").findIndex((l) => l.includes("two.md")) + 1;
+    v.terminal.type(`\u001b[<0;8;${y}M`, `\u001b[<0;8;${y}m`);
+    await v.shows(/❯ 📄 two\.md/);
+    v.terminal.type(ENTER);
+    await until("the clicked file to open", () => opened.length === 2);
+    assert.equal(readFileSync(opened[1]!, "utf8"), "two");
+    assert.equal((await w.thread(id)).thread.state, "idle");
+  } finally { v.app.quit(); await w.close(); }
+});
+
+test("worker tab: timeline, dialogs in any wording, live detail, jobs and reconnecting", async () => {
+  const w = await world((ask) => {
+    if (ask.lastRole !== "tool") return ask.last.includes("<task") ? call("start_job", { command: "echo serving; sleep 60", description: "Dev server" }) : call("bash", { command: "echo live-$((40+2)); sleep 1" });
+    if (ask.last.includes("Started J")) return call("post_update", { text: "## Result\n\n**Bold** move" });
+    return ask.last.includes("live-42") ? call("no_reply_needed", { reason: "x" }) : done;
+  });
+  const id = await w.start("Serve it");
+  const v = open(w, id);
+  try {
+    await v.shows(/T01 · Serve it +○ idle\n.*fake\/script · medium|T01 · Serve it +○ idle/);
+    await v.shows(/New thread from project chat · M001[\s\S]*│ Please do: Serve it[\s\S]*Brief for Serve it[\s\S]*Result[\s\S]*Bold move/);
+    await v.shows(/⚙ Dev server/);
+    v.terminal.type("J", "1");
+    await v.shows(/\$ echo serving[\s\S]*serving/);
+    v.terminal.type("x", "y");
+    await v.shows(/killed|stopped|exited/);
+    v.terminal.type(ESC, "v", "r", ..."go", ENTER);
+    await v.shows(/▶ bash|✓ bash/);
+    await v.shows(/live-42/);
+    v.terminal.resize(130);
+    await v.shows(/Serve it[\s\S]*live-42/);
+    // Rex answers the dark/light query even when it has no exact background to report.
+    v.terminal.type("\u001b[?997;1n");
+    await until("the shaded column", () => v.app.tui.getScreenLines().some((l) => l.includes("48;5;235") && l.includes("live-42")));
+    // 40% of 130 columns, then one step wider, then dragged to column 60.
+    const divider = () => v.screen().split("\n").find((l) => l.includes("live-42"))?.lastIndexOf("│");
+    await until("the divider", () => divider() === 77);
+    v.terminal.type("<");
+    await until("the wider column", () => divider() === 73);
+    v.terminal.type("\u001b[<0;74;8M", "\u001b[<32;61;8M", "\u001b[<0;61;8m");
+    await until("the dragged divider", () => divider() === 60);
+    assert.ok(Math.abs(JSON.parse(readFileSync(path.join(w.projectsRoot, "viewer.json"), "utf8")).liveShare - 69 / 130) < 0.001);
+    await w.state(id, "idle");
+    v.terminal.type("v");
+    process.kill(w.supervisorPid(), "SIGKILL");
+    await v.shows(/not running|Reconnecting|Cannot reach/);
+    await w.reconnect();
+    await v.shows(/You · M002/);
+    await until("reconnection", () => !/not running|Reconnecting|Cannot reach/.test(v.screen()));
+    await w.client.request("resolve_task", { threadId: id, resolved: true });
+    await v.shows(/✓ resolved[\s\S]*\[R\] reopen/);
+    await w.client.request("shutdown", { stopJobs: true });
+    await until("the tab to close with the project", () => v.exited() === 0);
+  } finally { v.app.quit(); await w.reconnect().catch(() => {}); await w.close(); }
+});
+
+test("a yes/no dialog can be answered with a key or left to the coordinator", async () => {
+  const w = await world((ask) => (ask.last.includes("Posted") ? done : ask.lastRole === "tool" ? call("post_update", { text: ask.last }) : ask.turn === 0 ? call("bash", { command: "echo hi" }) : done), {
+    trusted: true,
+    setup: ({ workspace }) => {
+      mkdirSync(path.join(workspace, ".pi", "extensions"), { recursive: true });
+      writeFileSync(path.join(workspace, ".pi", "extensions", "gate.js"), `export default (pi) => pi.on("tool_call", async (e, ctx) => e.toolName === "bash" && !(await ctx.ui.confirm("Allow bash?", "echo hi")) ? { block: true, reason: "no" } : undefined);`);
+    },
+  });
+  const id = await w.start("Gate");
+  const v = open(w, id);
+  try {
+    await v.shows(/\? Permission · Allow bash\?/);
+    assert.equal(v.terminal.status.kind, "permission");
+    v.terminal.type("a");
+    await v.shows(/1 Yes\n.*2 No\n.*3 Answer in your own words/);
+    v.terminal.type("3", ..."sure why not", ENTER);
+    await until("the event for the coordinator", () => w.events.some((e) => e.type === "decision_text_reply" && e.payload.text === "sure why not"));
+    assert.equal((await w.snapshot()).decisions.length, 1, "words are never read as approval by the program itself");
+    v.terminal.type("a", "1");
+    await w.state(id, "idle");
+  } finally { v.app.quit(); await w.close(); }
+});
+
+test("rendering is limited to 15 frames a second", async () => {
+  let frames = 0;
+  const t = throttle(() => { frames++; });
+  const end = Date.now() + 500;
+  while (Date.now() < end) { t.request(); await sleep(2); }
+  await sleep(80);
+  assert.ok(frames >= 5 && frames <= 10, `${frames} frames in half a second`);
+  t.dispose();
+});
+});

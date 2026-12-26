@@ -1,0 +1,209 @@
+import assert from "node:assert/strict";
+import { cpSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { test } from "node:test";
+import { usesScreen } from "../../extensions/worker-bridge.js";
+import { dialogResponse } from "../supervisor/router.js";
+import { pidStartedAt } from "../supervisor/util.js";
+import { isPermission } from "../supervisor/worker-runner.js";
+import { execFileSync } from "node:child_process";
+import { sleep, until, world } from "./helpers.js";
+const call = (name, args) => ({ tools: [{ name, args }] });
+const done = { text: "done" };
+const withExtension = (code, file = "gate.js") => ({ setup: ({ agentDir }) => { mkdirSync(path.join(agentDir, "extensions"), { recursive: true }); writeFileSync(path.join(agentDir, "extensions", file), code); } });
+const gate = (body) => withExtension(`export default (pi) => pi.on("tool_call", async (e, ctx) => { if (e.toolName !== "bash") return; ${body} });`);
+/** Runs one command, then reports what the tool said. */
+const runs = (command) => (ask) => ask.lastRole === "user" ? call("bash", { command }) : ask.lastRole === "tool" && !ask.last.startsWith("Posted") ? call("post_update", { text: `saw: ${ask.last}` }) : done;
+const ran = (w, file = "ran.txt") => existsSync(path.join(w.workspace, file));
+const updates = async (w, id) => (await w.thread(id)).timeline.filter((i) => i.kind === "update").map((i) => String(i.text));
+const answer = async (w, outcome, text) => {
+    const decision = await until("a question", async () => (await w.snapshot()).decisions[0]);
+    await w.client.request("answer_decision", { decisionId: decision.id, userMessageId: await w.ask("yes"), confirmed: true, outcome, answer: text });
+    return decision;
+};
+for (const [name, body] of [["reads silence as yes", `if ((await ctx.ui.custom(() => ({}))) === "deny") return { block: true };`], ["reads silence as no", `if ((await ctx.ui.custom(() => ({}))) !== true) return { block: true };`]])
+    test(`an extension that draws its own screen and ${name} cannot let the step run`, async () => {
+        const w = await world(runs("touch ran.txt"), gate(body));
+        try {
+            const id = await w.start("Custom screen");
+            await w.state(id, "idle");
+            assert.equal(ran(w), false);
+            const said = await updates(w, id);
+            assert.equal(said.filter((t) => t.startsWith("An extension wanted to show its own screen before running bash")).length, 1);
+            assert.ok(said.some((t) => t.includes("needs its own screen")), "the worker learns why");
+        }
+        finally {
+            await w.close();
+        }
+    });
+test("a question asked while Pi starts reaches the user, and the thread carries on", async () => {
+    for (const [outcome, expected] of [["approved", "START:true"], ["declined", "START:false"]]) {
+        const w = await world((ask) => (ask.lastRole === "user" ? call("post_update", { text: /START:\w+/.exec(ask.system)?.[0] ?? "nothing" }) : done), withExtension(`let ok; export default (pi) => { pi.on("session_start", async (_e, ctx) => { ok = await ctx.ui.confirm("Allow access?", "startup"); }); pi.on("before_agent_start", (e) => { e.systemPromptOptions.sections.start = "START:" + ok; }); };`));
+        try {
+            const id = await w.start("Starting");
+            await w.state(id, "waiting_user");
+            await sleep(500);
+            const d = await answer(w, outcome, outcome);
+            assert.deepEqual([d.kind, d.question], ["permission", "Allow access?\nstartup"]);
+            await w.state(id, "idle");
+            assert.deepEqual(await updates(w, id), [expected]);
+        }
+        finally {
+            await w.close();
+        }
+    }
+});
+const numbered = ["1. Allow once [allow once]", "2. Reject once [reject once]"];
+const select = (kind, labels) => ({
+    rpc_method: "select", kind, options_json: JSON.stringify(labels.map((label, i) => ({ id: String(i + 1), label }))),
+});
+test("permission selects recognise numbered, decorated and plain allow/reject pairs", () => {
+    for (const options of [numbered, ["(1) ✓ Approve", "2) ✗ Refuse"], ["Proceed [allow_once]", "Stop [reject once]"], ["Allow once", "Deny"]]) {
+        assert.equal(isPermission({ method: "select", options }), true, options.join(" | "));
+    }
+});
+test("ordinary selects still accept exact answers and need both sides to count as permissions", () => {
+    const options = ["1. Red", "2. Blue"];
+    assert.equal(isPermission({ method: "select", options }), false);
+    assert.equal(isPermission({ method: "select", options: ["Allow once", "More information"] }), false);
+    assert.deepEqual(dialogResponse(select("question", options), "answered", "2. blue"), { value: "2. Blue" });
+});
+test("declining or dismissing a select cannot submit an allow label", () => {
+    const decision = select("permission", numbered);
+    for (const outcome of ["declined", "dismissed"]) {
+        assert.deepEqual(dialogResponse(decision, outcome, numbered[0]), { cancelled: true });
+    }
+    assert.deepEqual(dialogResponse(select("question", numbered), "declined", numbered[0]), { cancelled: true });
+});
+test("permission approvals must match an allow option, not a reject or an unrelated choice", () => {
+    const others = [numbered[1], "More information", "Allow once [reject once]", "Reject once [allow once]"];
+    const decision = select("permission", [numbered[0], ...others]);
+    assert.deepEqual(dialogResponse(decision, "approved", numbered[0]), { value: numbered[0] });
+    for (const label of others) {
+        assert.throws(() => dialogResponse(decision, "approved", label), { code: "BAD_REQUEST" });
+    }
+});
+test("threads waiting for an answer leave room for others, and choices to allow or deny are permissions", async () => {
+    const w = await world((ask) => (ask.all.includes("Brief for Free") ? (ask.lastRole === "user" ? call("post_update", { text: "free ran" }) : done) : runs("true")(ask)), gate(`if ((await ctx.ui.select("Run it?", ["Allow once", "Deny"])) !== "Allow once") return { block: true, reason: "no" };`));
+    try {
+        const first = await w.start("Asks one"), second = await w.start("Asks two");
+        await w.state(first, "waiting_user");
+        await w.state(second, "waiting_user");
+        assert.ok((await w.snapshot()).decisions.every((d) => d.kind === "permission"));
+        await w.state(await w.start("Free"), "idle");
+        await answer(w, "answered", "Allow once");
+        await answer(w, "answered", "Deny");
+        await w.state(first, "idle");
+        await w.state(second, "idle");
+    }
+    finally {
+        await w.close();
+    }
+});
+test("one thread at a time uses the screen", async () => {
+    const w = await world((ask) => ask.lastRole === "user" ? call(ask.all.includes("Brief for Plain") ? "bash" : "act_ui", { command: "true" }) : ask.lastRole === "tool" && !ask.last.startsWith("Posted") ? call("post_update", { text: "finished" }) : done, withExtension(`import { appendFileSync } from "node:fs";
+      export default (pi) => pi.registerTool({ name: "act_ui", label: "x", description: "x", parameters: { type: "object", properties: { command: { type: "string" } } },
+        async execute() { const id = process.env.PI_THREAD_ID ?? process.pid; appendFileSync("log.txt", "in " + id + "\\n"); await new Promise((r) => setTimeout(r, 1500)); appendFileSync("log.txt", "out " + id + "\\n"); return { content: [{ type: "text", text: "clicked" }] }; } });`, "computer-use.js"));
+    try {
+        const a = await w.start("Screen one"), b = await w.start("Screen two");
+        const waiting = await until("one to wait", async () => (await w.snapshot()).threads.find((t) => t.liveSubtitle?.startsWith("Waiting: T")));
+        await w.state(await w.start("Plain"), "idle");
+        assert.ok([a, b].includes(waiting.id));
+        await w.state(a, "idle");
+        await w.state(b, "idle");
+        const { readFileSync } = await import("node:fs");
+        const log = readFileSync(path.join(w.workspace, "log.txt"), "utf8").trim().split("\n");
+        assert.deepEqual(log.map((l) => l.split(" ")[0]), ["in", "out", "in", "out"]);
+        assert.equal(log[0].slice(3), log[1].slice(4));
+        await until("the lock to go", () => !existsSync(path.join(w.projectsRoot, "screen.lock")));
+    }
+    finally {
+        await w.close();
+    }
+});
+test("stopping the thread that has the screen passes it on", async () => {
+    const w = await world((ask) => (ask.lastRole === "user" ? call("browser_open", {}) : done), withExtension(`export default (pi) => pi.registerTool({ name: "browser_open", label: "x", description: "x", parameters: { type: "object", properties: {} }, async execute() { if (process.cwd().length) await new Promise((r) => setTimeout(r, 60000)); return { content: [] }; } });`));
+    try {
+        const ids = [await w.start("Holds it"), await w.start("Wants it")];
+        const waiting = await until("one to wait", async () => (await w.snapshot()).threads.find((t) => t.liveSubtitle?.startsWith("Waiting: T")));
+        await w.client.request("stop_task", { threadId: ids.find((id) => id !== waiting.id) });
+        await until("the other to go on", async () => !(await w.thread(waiting.id)).thread.liveSubtitle);
+    }
+    finally {
+        await w.close();
+    }
+});
+test("screen tools are recognised by name or by the package they come from", () => {
+    const npm = (source) => ({ source, path: "/Users/someone/browser-work/x/index.ts" });
+    assert.ok(usesScreen("mcp__chrome__click"));
+    assert.ok(usesScreen("act_ui", npm("npm:@injaneity/pi-computer-use")));
+    assert.ok(!usesScreen("search", npm("npm:pi-web-search")), "a folder name does not count");
+    assert.ok(!usesScreen("bash", { source: "builtin", path: "builtin:bash" }));
+});
+if (process.env.PI_KIT_PERMISSIONS)
+    test("@pi-kit/permissions: allow for this session lasts for the thread, survives its process, and is not shared", async () => {
+        const w = await world((ask) => runs("git push origin x || true")(ask), {
+            timings: {}, setup: ({ agentDir }) => { cpSync(process.env.PI_KIT_PERMISSIONS, path.join(agentDir, "extensions", "pi-kit"), { recursive: true }); },
+        });
+        try {
+            const a = await w.start("Kit one");
+            const d = await answer(w, "answered", "Allow for this session");
+            assert.equal(d.kind, "permission");
+            console.log(d.question, d.options?.map((o) => o.label));
+            await w.state(a, "idle");
+            await w.client.request("shutdown", { stopJobs: true });
+            await until("exit", () => !w.supervisorPid());
+            await w.reconnect();
+            await w.client.request("reply_thread", { threadId: a, text: "once more" });
+            await until("a second report", async () => (await updates(w, a)).length === 2);
+            const b = await w.start("Kit two");
+            await w.state(b, "waiting_user");
+        }
+        finally {
+            await w.close();
+        }
+    });
+test("a thread waits while another project uses the screen, and a crashed holder does not block it", async () => {
+    const w = await world((ask) => (ask.lastRole === "user" ? call("browser_open", {}) : done), withExtension(`export default (pi) => pi.registerTool({ name: "browser_open", label: "x", description: "x", parameters: { type: "object", properties: {} }, async execute() { return { content: [{ type: "text", text: "ok" }] }; } });`));
+    const file = path.join(w.projectsRoot, "screen.lock");
+    const hold = (pid, startedAt) => writeFileSync(file, JSON.stringify({ pid, pidStartedAt: startedAt, projectId: "P-other", threadId: "T09" }));
+    try {
+        hold(process.pid, pidStartedAt(process.pid));
+        const id = await w.start("Other project");
+        await until("the wait to show", async () => (await w.thread(id)).thread.liveSubtitle?.includes("another project"));
+        await sleep(500);
+        assert.equal((await w.thread(id)).thread.state, "running");
+        hold(process.pid, "Mon Jan  1 00:00:00 2001");
+        await w.state(id, "idle");
+    }
+    finally {
+        await w.close();
+    }
+});
+test("threads in worktrees share the same screen queue and give up their slot while they wait", async () => {
+    const w = await world((ask) => ask.lastRole === "user" ? call(ask.all.includes("Brief for Plain") ? "bash" : "browser_open", { command: "true" }) : ask.lastRole === "tool" && !ask.last.startsWith("Posted") ? call("post_update", { text: ask.last }) : done, {
+        setup: ({ workspace, agentDir }) => {
+            const git = (...args) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], { cwd: workspace, stdio: "ignore" });
+            git("init", "-q", "-b", "main");
+            writeFileSync(path.join(workspace, "a.txt"), "one\n");
+            git("add", "-A");
+            git("commit", "-qm", "start");
+            withExtension(`export default (pi) => { pi.registerTool({ name: "browser_open", label: "x", description: "x", parameters: { type: "object", properties: {} }, async execute() { await new Promise((r) => setTimeout(r, 1500)); return { content: [{ type: "text", text: "opened in " + process.cwd() }] }; } });
+        pi.on("session_start", async (_e, ctx) => { if (process.cwd().includes("worktrees")) await ctx.ui.confirm("Allow access?", "startup"); }); };`).setup({ agentDir });
+        },
+    });
+    try {
+        const a = await w.start("Tree one", { worktree: true }), b = await w.start("Tree two", { worktree: true });
+        await w.state(a, "waiting_user");
+        await w.state(b, "waiting_user");
+        await answer(w, "approved", "yes");
+        await answer(w, "approved", "yes");
+        await until("one to wait", async () => (await w.snapshot()).threads.find((t) => t.liveSubtitle?.startsWith("Waiting: T")));
+        await w.state(await w.start("Plain"), "idle");
+        for (const id of [a, b])
+            await until("the page", async () => (await updates(w, id)).some((t) => t.includes(`worktrees/${id}`)));
+    }
+    finally {
+        await w.close();
+    }
+});

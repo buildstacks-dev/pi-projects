@@ -1,0 +1,500 @@
+import type { Decision as AcpDecision } from "#agy-client";
+import { readFileSync, statSync } from "node:fs";
+import path from "node:path";
+import {
+  type Cited, formatDecisionAnswer, formatDirect, formatPeer, formatRelay, formatTask,
+} from "../protocol/relay.js";
+import { type DeliveryMode, type TimelineItem, WireError } from "../protocol/wire.js";
+import { checkedPath, storeBlob } from "./artifacts.js";
+import { allowedRoots, type Core, scratchIdentity } from "./core.js";
+
+type Row = Record<string, any>;
+export const LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+export const PEER_LIMIT = 6;
+export const PEER_WINDOW_MS = 10 * 60_000;
+
+export function text(value: unknown, name: string, max: number, min = 1): string {
+  if (typeof value !== "string" || value.trim().length < min) throw new WireError("BAD_REQUEST", `${name} is required`);
+  if (value.length > max) throw new WireError("BAD_REQUEST", `${name} is longer than ${max} characters`);
+  return value;
+}
+function strings(value: unknown, name: string): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.some((v) => typeof v !== "string")) throw new WireError("BAD_REQUEST", `${name} must be a list of strings`);
+  return [...new Set(value as string[])];
+}
+
+const YES = ["y", "yes", "yes please", "yep", "yeah", "ok", "okay", "sure", "approve", "approved", "approve it", "allow", "allow it", "go ahead", "do it"];
+
+export interface DeliveryInput {
+  threadId: string; origin: string; cited?: string[]; sourceRef?: string | null; note?: string | null; artifactIds?: string[];
+  mode?: DeliveryMode; reason?: string | null; payload?: string | null; wakes?: boolean;
+  /** user = the person or coordinator acted on the thread, so it also revives stopped and failed threads. */
+  wakeFrom?: "user" | "background";
+}
+
+/** Validates targets and turns every kind of message into a durable delivery. The scheduler sends them. */
+export function modelName(value: unknown): string {
+  if (typeof value !== "string" || !/^[^/]+\/.+/.test(value)) throw new WireError("BAD_REQUEST", "model must look like provider/model");
+  return value;
+}
+
+export class Router {
+  /** Set by the daemon. Carries out the user's choice about a thread's worktree. */
+  worktreeChoice: (threadId: string, answer: string) => void = () => {};
+  constructor(private readonly core: Core) {}
+  private get store() { return this.core.store; }
+
+  // Ledger ------------------------------------------------------------------------------------------------------------
+  message(id: unknown): Row {
+    const match = /^m0*(\d+)$/i.exec(String(id ?? "").trim());
+    const row = match && this.store.get("SELECT * FROM chat_messages WHERE id = ?", "M" + match[1]!.padStart(3, "0"));
+    if (!row) throw new WireError("NOT_FOUND", `No message ${String(id)} in this project`);
+    return row;
+  }
+  recordMessage(input: { author: "user" | "coordinator"; text: string; images?: any[]; threadId?: string | null }): { messageId: string; previousCoordinatorId: string | null } {
+    const images = (input.images ?? []).filter((i) => typeof i?.data === "string").map((image) => ({
+      artifactId: `sha256:${storeBlob(this.core.paths.objects, Buffer.from(image.data, "base64"))}`, mimeType: String(image.mimeType),
+    }));
+    const previous = this.store.get("SELECT id FROM chat_messages WHERE author='coordinator' AND thread_id IS NULL ORDER BY created_at DESC, id DESC LIMIT 1");
+    const id = this.store.nextId("M");
+    this.store.run("INSERT INTO chat_messages (id,project_id,thread_id,author,body,images_json,created_at) VALUES (?,?,?,?,?,?,?)",
+      id, this.store.projectId, input.threadId ?? null, input.author, input.text, JSON.stringify(images), Date.now());
+    this.store.emit("chat_message_recorded", input.threadId ?? null, { id, author: input.author });
+    return { messageId: id, previousCoordinatorId: previous?.id ?? null };
+  }
+  listMessages(input: { query?: string; threadId?: string; limit?: number }): Row[] {
+    const thread = input.threadId ? this.store.requireThread(input.threadId).id : null;
+    const like = `%${(input.query ?? "").replace(/[\\%_]/g, "\\$&")}%`;
+    return this.store.all(`SELECT id, author, thread_id, body, created_at FROM chat_messages
+      WHERE body LIKE ? ESCAPE '\\' AND (? IS NULL OR thread_id = ?) ORDER BY created_at DESC, id DESC LIMIT ?`,
+      like, thread, thread, Math.min(Math.max(input.limit ?? 20, 1), 50))
+      .reverse().map((r) => ({ id: r.id, author: r.author, threadId: r.thread_id, text: r.body, at: new Date(r.created_at).toISOString() }));
+  }
+
+  // Deliveries ----------------------------------------------------------------------------------------------------------
+  createDelivery(input: DeliveryInput): string {
+    const id = this.store.nextId("DLV");
+    const wakes = input.wakes !== false;
+    this.store.run(`INSERT INTO deliveries (id,project_id,thread_id,origin,cited_message_ids_json,source_ref,coordinator_note,artifact_ids_json,
+      delivery_mode,routing_reason,status,created_at,payload_text,wakes) VALUES (?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)`,
+      id, this.store.projectId, input.threadId, input.origin, JSON.stringify(input.cited ?? []), input.sourceRef ?? null, input.note ?? null,
+      JSON.stringify(input.artifactIds ?? []), input.mode ?? "steer", input.reason ?? null, Date.now(), input.payload ?? null, wakes ? 1 : 0);
+    this.store.emit("delivery_queued", input.threadId, { id, origin: input.origin, citedMessageIds: input.cited ?? [], reason: input.reason ?? null });
+    if (wakes) this.requeue(input.threadId, input.wakeFrom ?? "user");
+    return id;
+  }
+  /** Moves a resting thread to queued. Threads with a live run or a paused dialog keep their state. */
+  requeue(threadId: string, from: "user" | "background"): void {
+    const thread = this.store.threadRow(threadId)!;
+    const live = this.store.get("SELECT 1 AS x FROM runs WHERE thread_id=? AND status IN ('starting','running')", threadId);
+    const states = from === "user" ? ["idle", "waiting_user", "stopped", "failed", "interrupted"] : ["idle", "waiting_user"];
+    if (!live && states.includes(thread.state)) this.store.setThreadState(threadId, "queued");
+    this.core.wake();
+  }
+  private cited(ids: string[]): Cited[] {
+    return ids.map((id) => this.message(id)).sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id, undefined, { numeric: true }))
+      .map((m) => ({ id: m.id, author: m.author, at: m.created_at, body: m.body, images: JSON.parse(m.images_json).length }));
+  }
+  private files(ids: string[]): { title: string; path: string }[] {
+    const latest = this.store.latestArtifacts();
+    return ids.flatMap((id) => latest.filter((a) => a.id === id)).map((a) => {
+      const view = this.store.artifactView(a, this.core.paths.objects);
+      return { title: `${view.id} ${view.title}`, path: view.path ?? "" };
+    });
+  }
+  /** Builds the wrapped text and images for one delivery, always from the ledger. */
+  compose(d: Row): { message: string; images: { type: "image"; data: string; mimeType: string }[] } {
+    const ids: string[] = JSON.parse(d.cited_message_ids_json);
+    const files = this.files(JSON.parse(d.artifact_ids_json));
+    const images = ids.flatMap((id) => JSON.parse(this.message(id).images_json)).map((image: any) => ({
+      type: "image" as const, mimeType: image.mimeType,
+      data: readFileSync(path.join(this.core.paths.objects, String(image.artifactId).replace("sha256:", ""))).toString("base64"),
+    }));
+    const thread = this.store.threadRow(d.thread_id)!;
+    switch (d.origin) {
+      case "task":
+        return { images, message: formatTask({ delivery: d.id, threadId: thread.id, title: thread.title, brief: thread.brief, cited: this.cited(ids), files }) };
+      case "project_relay":
+        return { images, message: formatRelay({ delivery: d.id, projectId: d.project_id, at: d.created_at, reason: d.routing_reason ?? "", cited: this.cited(ids), note: d.coordinator_note, files }) };
+      case "direct_thread": {
+        const message = this.message(ids[0]);
+        return { images, message: formatDirect({ delivery: d.id, id: message.id, body: message.body }) };
+      }
+      case "decision_answer": {
+        const decision = this.store.get("SELECT * FROM decisions WHERE id=?", d.source_ref)!;
+        return { images, message: formatDecisionAnswer({
+          delivery: d.id, decisionId: decision.id, question: decision.question, outcome: decision.outcome, interpretedBy: decision.interpreted_by,
+          answer: JSON.parse(decision.answer_json), cited: this.cited(ids)[0],
+        }) };
+      }
+      case "peer": {
+        const peer = this.store.get("SELECT * FROM peer_messages WHERE id=?", d.source_ref)!;
+        const from = this.store.threadRow(peer.from_thread_id)!;
+        return { images, message: formatPeer({ delivery: d.id, from: from.id, title: from.title, summary: peer.summary, body: peer.body }) };
+      }
+      default: // job_finished and system carry preformatted text with the delivery ID left as a placeholder
+        return { images, message: String(d.payload_text).replaceAll("{{delivery}}", d.id) };
+    }
+  }
+
+  /**
+   * The thread's own messages so far, for a worker that has no record of them. Used when a run is repeated, so that "continue the
+   * task" names a task. Agent output is not included, and neither are old answers to questions: they approved only what was asked then.
+   */
+  earlier(threadId: string, retry: boolean): string {
+    const rows = this.store.all("SELECT * FROM deliveries WHERE thread_id=? AND origin IN ('task','project_relay','direct_thread') ORDER BY created_at, id", threadId)
+      .filter((d) => d.status === "applied" || (retry && d.origin === "task"));
+    const texts = rows.map((d) => this.compose(d).message.replace(` delivery="${d.id}"`, ""));
+    let room = 60_000 - (texts[0]?.length ?? 0);
+    const kept = texts.filter((_t, i) => i === 0);
+    const later: string[] = [];
+    for (const text of texts.slice(1).reverse()) { if ((room -= text.length) < 0) break; later.unshift(text); }
+    const dropped = texts.length - kept.length - later.length;
+    return texts.length ? ["<earlier-messages>\nThese were already sent to this thread. Some or all of the work may be done.",
+      ...kept, ...(dropped > 0 ? [`(${dropped} older message(s) left out)`] : []), ...later, "</earlier-messages>"].join("\n") : "";
+  }
+
+  // Tasks ---------------------------------------------------------------------------------------------------------------
+  startTask(b: Row, plan?: (threadId: string, title: string, cwd: string) => void): Row {
+    const title = text(b.title, "title", 80, 3).trim();
+    const brief = text(b.brief, "brief", 20_000);
+    const cited = strings(b.citedMessageIds, "citedMessageIds").map((id) => this.message(id).id as string);
+    if (!cited.length) throw new WireError("BAD_REQUEST", "citedMessageIds needs at least one message ID");
+    const project = this.store.projectRow();
+    const scratch = b.scratch === true;
+    if (scratch && (b.worktree || !path.isAbsolute(text(b.cwd, "cwd", 4096))))
+      throw new WireError("BAD_REQUEST", "Scratch requires an absolute cwd and cannot be combined with a worktree.");
+    const cwd = checkedPath(b.cwd ?? project.workspace_root, project.workspace_root, scratch ? null : allowedRoots(this.store));
+    if (!statSync(cwd).isDirectory()) throw new WireError("BAD_REQUEST", `${cwd} is not a folder`);
+    const level = b.thinkingLevel ?? project.default_thinking;
+    if (!LEVELS.includes(level)) throw new WireError("BAD_REQUEST", `Unknown thinking level ${level}`);
+    if (b.model) modelName(b.model);
+    const artifactIds = this.artifactIds(b.artifactIds);
+    const dependsOn = strings(b.dependsOn, "dependsOn").map((id) => this.store.requireThread(id).id as string);
+    // Ask only after validating the task. A second request must still point to exactly the directory shown.
+    const identity = scratch ? scratchIdentity(cwd) : undefined;
+    if (identity && b.confirmed !== identity) {
+      if (b.confirmed !== undefined) throw new WireError("PATH_DENIED", "The scratch folder changed before the thread could start.");
+      throw new WireError("NEEDS_CONFIRM", "Confirm this thread's scratch folder", { cwd, identity });
+    }
+    const id = this.store.nextId("T");
+    const now = Date.now();
+    this.store.run(`INSERT INTO threads (id,project_id,title,brief,state,cwd,session_file,model,thinking_level,last_activity_at,created_at)
+      VALUES (?,?,?,?,'queued',?,?,?,?,?,?)`, id, this.store.projectId, title, brief, cwd, path.join(this.core.paths.sessions, `${id}.jsonl`),
+      b.model ?? null, level, now, now);
+    if (identity) this.store.setState(`scratch:${id}`, identity);
+    for (const dependency of dependsOn) this.addDependency(id, dependency);
+    plan?.(id, title, cwd);
+    this.store.emit("thread_created", id, { title, dependsOn });
+    const deliveryId = this.createDelivery({ threadId: id, origin: "task", cited, artifactIds, mode: "followUp", reason: "new task" });
+    return { threadId: id, title, deliveryId, citedMessageIds: cited, state: "queued", waitingFor: dependsOn.filter((d) => this.store.threadRow(d)!.state !== "resolved") };
+  }
+  addDependency(threadId: string, dependsOn: string): void {
+    const seen = new Set<string>();
+    const stack = [dependsOn];
+    while (stack.length) {
+      const current = stack.pop()!;
+      if (current === threadId) throw new WireError("CYCLE_DETECTED", `${threadId} and ${dependsOn} would wait for each other`);
+      if (seen.has(current)) continue;
+      seen.add(current);
+      stack.push(...this.store.all("SELECT depends_on_thread_id AS d FROM thread_dependencies WHERE thread_id=?", current).map((r) => r.d));
+    }
+    this.store.run("INSERT OR IGNORE INTO thread_dependencies (thread_id,depends_on_thread_id) VALUES (?,?)", threadId, dependsOn);
+  }
+  private artifactIds(value: unknown): string[] {
+    return strings(value, "artifactIds").map((id) => {
+      const row = this.store.get("SELECT id FROM artifacts WHERE id = ?", id.toUpperCase());
+      if (!row) throw new WireError("NOT_FOUND", `No artifact ${id}`);
+      return row.id;
+    });
+  }
+  private openThread(id: unknown, reopen: boolean): Row {
+    const thread = this.store.requireThread(id);
+    if (thread.state === "stopping") throw new WireError("BAD_REQUEST", `${thread.id} is stopping; try again in a moment`);
+    if (thread.state === "resolved") {
+      if (!reopen) throw new WireError("TARGET_RESOLVED", `${thread.id} · ${thread.title} is resolved. Reopen it first.`);
+      this.store.setThreadState(thread.id, "idle");
+    }
+    return thread;
+  }
+
+  routeMessage(b: Row): Row {
+    const thread = this.openThread(b.threadId, b.reopen === true);
+    const cited = strings(b.citedMessageIds, "citedMessageIds").map((id) => this.message(id));
+    if (!cited.length) throw new WireError("BAD_REQUEST", "citedMessageIds needs at least one message ID");
+    const ids = cited.map((m) => m.id as string);
+    const userIds = cited.filter((m) => m.author === "user").map((m) => m.id);
+    // Some models call answer_decision and route_message for the same reply; the worker must see it once.
+    const answered = new Set(this.store.all("SELECT cited_message_ids_json AS c FROM deliveries WHERE thread_id=? AND origin='decision_answer' AND status<>'cancelled'", thread.id)
+      .flatMap((r) => JSON.parse(r.c)));
+    for (const r of this.store.all("SELECT answer_message_id AS id FROM decisions WHERE thread_id=? AND source='worktree' AND answer_message_id IS NOT NULL", thread.id)) answered.add(r.id);
+    if (userIds.length && userIds.every((id) => answered.has(id)))
+      return { delivered: false, duplicate: true, threadId: thread.id, title: thread.title, note: "answer_decision already handled this message" };
+    const deliveryId = this.createDelivery({
+      threadId: thread.id, origin: "project_relay", cited: ids, note: b.coordinatorNote ? text(b.coordinatorNote, "coordinatorNote", 1000) : null,
+      artifactIds: this.artifactIds(b.artifactIds), mode: b.delivery === "followUp" ? "followUp" : "steer", reason: text(b.reason ?? "routed", "reason", 120),
+    });
+    return { threadId: thread.id, title: thread.title, deliveryId, citedMessageIds: ids };
+  }
+  replyThread(b: Row): Row {
+    const thread = this.openThread(b.threadId, b.reopen === true);
+    const { messageId } = this.recordMessage({ author: "user", text: text(b.text, "text", 100_000), images: b.images, threadId: thread.id });
+    const deliveryId = this.createDelivery({ threadId: thread.id, origin: "direct_thread", cited: [messageId], reason: "direct reply" });
+    return { threadId: thread.id, title: thread.title, deliveryId, messageId, citedMessageIds: [messageId] };
+  }
+
+  // Decisions -------------------------------------------------------------------------------------------------------------
+  private pending(id: unknown): Row {
+    const match = /^dec0*(\d+)$/i.exec(String(id ?? "").trim());
+    const row = match && this.store.get("SELECT * FROM decisions WHERE id=?", "DEC" + match[1]!.padStart(3, "0"));
+    if (!row) throw new WireError("NOT_FOUND", `No decision ${String(id)}`);
+    if (row.status !== "pending") throw new WireError("DECISION_NOT_PENDING", `${row.id} is already ${row.status}`);
+    return row;
+  }
+  private userReplyAfter(decision: Row, messageId: unknown): Row {
+    const message = this.message(messageId);
+    if (message.author !== "user") throw new WireError("BAD_REQUEST", `${message.id} was not written by the user, so it cannot answer a question`);
+    if (message.created_at < decision.created_at) throw new WireError("BAD_REQUEST", `${message.id} was written before ${decision.id} was asked`);
+    return message;
+  }
+  /**
+   * True when the message, taken word for word, says one of these things about this very question. A bare "yes" in project chat may
+   * be meant for something else, so there the message must also name the thread or the question. Deliberately strict: when this
+   * says no, the user is asked to press a key, so nothing here has to guess what loose wording means.
+   */
+  plainlySays(decision: Row, message: Row, wanted: string[]): boolean {
+    let bound = this.store.state(`answers:${message.id}`) === decision.id;
+    let words = String(message.body).toLowerCase().replace(/\s+/g, " ").trim().replace(/[\s.!]+$/, "");
+    const id = "(t0*\\d+|dec0*\\d+)";
+    const named = new RegExp(`^${id}[ :,]+(.+)$`).exec(words) ?? new RegExp(`^(.+?),? (?:to |for |on )?${id}$`).exec(words)?.map((part, i, all) => all[[0, 2, 1][i]!]!);
+    if (named) {
+      const name = named[1]!.replace(/^([a-z]+)0*/, "$1");
+      const same = (value: string) => value.toLowerCase().replace(/^([a-z]+)0*/, "$1") === name;
+      if (!same(decision.id) && !(same(decision.thread_id) && this.store.pendingDecisions(decision.thread_id).length <= 1)) return false;
+      bound = true;
+      words = named[2]!.trim();
+    }
+    return bound && wanted.some((w) => w.toLowerCase() === words);
+  }
+  /** The gate for everything that acts on a user's yes. A model may read a message, but it cannot vouch for one. */
+  requireApproval(decision: Row, message: Row, wanted: string[], what: string, confirmed: unknown): void {
+    if (confirmed === true || this.plainlySays(decision, message, wanted)) return;
+    throw new WireError("NEEDS_CONFIRM", `${message.id} does not plainly answer this question, so the user has to confirm it`, {
+      title: `${decision.thread_id}: ${what}?`, question: decision.question, words: message.body,
+    });
+  }
+  requestDecision(threadId: string, runId: string | null, b: Row): Row {
+    const question = text(b.question, "question", 500);
+    const options = Array.isArray(b.options) && b.options.length ? b.options : null;
+    return { decisionId: this.insertDecision({ threadId, runId, source: "tool", kind: "question", question, options, freeform: b.allowFreeform !== false }) };
+  }
+  insertDecision(d: { threadId: string; runId: string | null; source: "tool" | "rpc_ui" | "worktree"; kind: string; question: string; options: any[] | null; freeform: boolean; requestId?: string; method?: string }): string {
+    const id = this.store.nextId("DEC");
+    this.store.run(`INSERT INTO decisions (id,project_id,thread_id,run_id,source,rpc_request_id,rpc_method,kind,question,options_json,allow_freeform,status,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?)`, id, this.store.projectId, d.threadId, d.runId, d.source, d.requestId ?? null, d.method ?? null, d.kind, d.question,
+      d.options ? JSON.stringify(d.options) : null, d.freeform ? 1 : 0, Date.now());
+    this.store.setThreadState(d.threadId, "waiting_user");
+    const view = this.store.decisionView(this.store.get("SELECT * FROM decisions WHERE id=?", id)!);
+    this.store.emit("decision_requested", d.threadId, { ...view, title: this.store.threadRow(d.threadId)!.title }, d.runId);
+    return id;
+  }
+  settleDecision(decision: Row, outcome: string, answer: string, by: string, messageId: string | null): void {
+    this.store.run("UPDATE decisions SET status='answered', outcome=?, answer_json=?, interpreted_by=?, answer_message_id=?, answered_at=? WHERE id=?",
+      outcome, JSON.stringify(answer), by, messageId, Date.now(), decision.id);
+    this.store.emit("decision_answered", decision.thread_id, { id: decision.id, outcome, answer, by });
+  }
+  cancelDecision(id: string): void {
+    if (this.store.run("UPDATE decisions SET status='cancelled', answered_at=? WHERE id=? AND status='pending'", Date.now(), id))
+      this.store.emit("decision_answered", this.store.get("SELECT thread_id FROM decisions WHERE id=?", id)!.thread_id, { id, outcome: "cancelled" });
+  }
+
+  /**
+   * Records what the user decided. It checks who wrote the answer and when, never what the words mean: that judgment belongs to the
+   * agent that read them. Viewers pass `direct` instead of a message when the user picked an option with a key.
+   */
+  answerDecision(b: Row, role: "coordinator" | "viewer", answerDialog: (decision: Row, response: Row) => void): Row {
+    const decision = this.pending(b.decisionId);
+    const acp = decision.source === "rpc_ui" && decision.rpc_method === "acp_permission";
+    const outcome = b.outcome;
+    if (!["approved", "declined", "answered"].includes(outcome) && !(acp && outcome === "dismissed"))
+      throw new WireError("BAD_REQUEST", "outcome must be approved, declined or answered");
+    const answer = text(b.answer, "answer", decision.source === "rpc_ui" ? 100_000 : 1000);
+    const direct = role === "viewer";
+    const message = direct ? null : this.userReplyAfter(decision, b.userMessageId);
+    const by = direct || b.confirmed === true ? "user" : "coordinator";
+    if (message) {
+      // Saying no is always safe. Everything a paused dialog accepts, and every yes, needs the user's own clear word or a key press.
+      const { source, rpc_method: method } = decision;
+      const options = source === "tool" ? [] : (JSON.parse(decision.options_json ?? "[]") as { label: string }[]).map((o) => o.label);
+      if (source === "worktree") {
+        if (!/^\s*(merge|keep|discard)\b/i.test(answer)) throw new WireError("BAD_REQUEST", "answer must be Merge, Keep or Discard. If the user wants more work first, send their message to the thread with route_message instead");
+        if (!/^\s*keep\b/i.test(answer)) this.requireApproval(decision, message, worktreeWords(answer), answer, b.confirmed);
+      }
+      else if (acp) {
+        dialogResponse(decision, outcome, answer);
+        if (outcome === "approved") this.requireApproval(decision, message, [...YES, "allow once", "allow_once"], "allow this AGY action once", b.confirmed);
+      }
+      else if (source === "rpc_ui" ? outcome !== "declined" : outcome === "approved") {
+        if (source === "rpc_ui" && method !== "confirm") dialogResponse(decision, outcome, answer); // Refuse an unusable answer before asking.
+        this.requireApproval(decision, message, source === "rpc_ui" && method !== "confirm" ? (options.length ? options.filter((o) => o.toLowerCase() === answer.trim().toLowerCase()) : [answer]) : YES,
+          method === "select" || method === "input" || method === "editor" ? `answer "${answer.slice(0, 80)}"` : "approve", b.confirmed);
+      }
+    }
+    if (decision.source === "rpc_ui") {
+      const response = dialogResponse(decision, outcome, answer);
+      this.settleDecision(decision, outcome, answer, by, message?.id ?? null);
+      this.store.setThreadState(decision.thread_id, "running");
+      this.store.after(() => answerDialog(decision, response));
+      return { decisionId: decision.id, threadId: decision.thread_id, outcome };
+    }
+    if (decision.source === "worktree") this.worktreeChoice(decision.thread_id, answer);
+    this.settleDecision(decision, outcome, answer, by, message?.id ?? null);
+    if (decision.source === "worktree") return { decisionId: decision.id, threadId: decision.thread_id, outcome, note: "The result follows as a report" };
+    if (message) {
+      const relays = this.store.all("SELECT * FROM deliveries WHERE thread_id=? AND origin='project_relay' AND status<>'cancelled'", decision.thread_id)
+        .filter((d) => JSON.parse(d.cited_message_ids_json).includes(message.id));
+      for (const relay of relays.filter((d) => d.status === "queued")) {
+        this.store.run("UPDATE deliveries SET status='cancelled' WHERE id=?", relay.id);
+        this.store.emit("delivery_failed", decision.thread_id, { id: relay.id, status: "cancelled" });
+      }
+      // The worker may act on an approval only when told that it is one, so that is sent even if it already has the words.
+      if (outcome !== "approved" && relays.some((d) => d.status === "accepted" || d.status === "applied"))
+        return { decisionId: decision.id, threadId: decision.thread_id, outcome, note: "The worker already received this message" };
+    }
+    const deliveryId = this.createDelivery({ threadId: decision.thread_id, origin: "decision_answer", sourceRef: decision.id, cited: message ? [message.id] : [], reason: "answer" });
+    return { decisionId: decision.id, threadId: decision.thread_id, title: this.store.threadRow(decision.thread_id)!.title, outcome, deliveryId, citedMessageIds: message ? [message.id] : [] };
+  }
+  /** Free text typed at a paused yes/no or choice dialog: recorded, then left for the coordinator to interpret. */
+  textForDialog(b: Row): Row {
+    const decision = this.pending(b.decisionId);
+    const { messageId } = this.recordMessage({ author: "user", text: text(b.text, "text", 100_000), threadId: decision.thread_id });
+    this.store.setState(`answers:${messageId}`, decision.id); // Typed at this question, so it needs no name.
+    this.store.emit("decision_text_reply", decision.thread_id, { id: decision.id, messageId, text: b.text, question: decision.question, title: this.store.threadRow(decision.thread_id)!.title });
+    return { messageId, decisionId: decision.id };
+  }
+  closeDecision(threadId: string, b: Row): Row {
+    const decision = this.pending(b.decisionId);
+    if (decision.thread_id !== threadId) throw new WireError("BAD_REQUEST", `${decision.id} belongs to another thread`);
+    if (!["approved", "declined", "answered", "withdrawn"].includes(b.outcome)) throw new WireError("BAD_REQUEST", "Unknown outcome");
+    const message = b.outcome === "withdrawn" && !b.userMessageId ? null : this.userReplyAfter(decision, b.userMessageId);
+    if (message && (b.outcome === "approved" || (decision.source === "worktree" && !/^\s*keep\b/i.test(String(b.answer))))) {
+      // A worker cannot ask for a key press here, so only the user's plain words to this thread count.
+      if (message.thread_id === threadId && this.store.pendingDecisions(threadId).length === 1) this.store.setState(`answers:${message.id}`, decision.id);
+      if (!this.plainlySays(decision, message, decision.source === "worktree" ? worktreeWords(String(b.answer)) : YES))
+        throw new WireError("BAD_REQUEST", decision.source === "worktree" ? `${message.id} does not plainly say that. Ask the user to pick an option in the question`
+          : `${message.id} is not a plain yes to ${decision.id}. Record it as answered with what the user said, or ask again`);
+    }
+    const chosen = decision.source === "worktree" && message !== null;
+    if (chosen) this.worktreeChoice(threadId, String(b.answer));
+    this.settleDecision(decision, b.outcome, text(b.answer, "answer", 1000), "worker", message?.id ?? null);
+    return { decisionId: decision.id, outcome: b.outcome, worktree: chosen };
+  }
+
+  // Peers ----------------------------------------------------------------------------------------------------------------
+  listPeers(threadId: string): Row[] {
+    return this.store.threads().filter((t) => t.id !== threadId)
+      .map((t) => ({ threadId: t.id, title: t.title, state: t.state, cwd: t.cwd, liveSubtitle: t.liveSubtitle }));
+  }
+  sendPeer(fromId: string, b: Row): Row {
+    const target = this.store.requireThread(b.toThreadId);
+    if (target.id === fromId) throw new WireError("BAD_REQUEST", "A thread cannot message itself");
+    const summary = text(b.summary, "summary", 100);
+    const body = text(b.message, "message", 4000);
+    if (target.state === "resolved") return { delivered: false, reason: "TARGET_RESOLVED" };
+    const lastUser = this.store.get(`SELECT MAX(created_at) AS at FROM deliveries WHERE thread_id IN (?,?)
+      AND origin IN ('task','project_relay','direct_thread','decision_answer')`, fromId, target.id)?.at ?? 0;
+    const since = Math.max(Date.now() - PEER_WINDOW_MS, lastUser);
+    const count = this.store.get("SELECT COUNT(*) AS n FROM peer_messages WHERE from_thread_id=? AND to_thread_id=? AND created_at>? AND status<>'rejected'", fromId, target.id, since)!.n;
+    if (count >= PEER_LIMIT)
+      throw new WireError("PEER_LOOP_LIMIT", `${PEER_LIMIT} messages already went to ${target.id} in 10 minutes without the user stepping in. Use request_decision to involve the user.`);
+    const id = this.store.nextId("P");
+    this.store.run("INSERT INTO peer_messages VALUES (?,?,?,?,?,?,'queued',?)", id, this.store.projectId, fromId, target.id, summary, body, Date.now());
+    this.store.emit("peer_message", target.id, { id, from: fromId, to: target.id, summary, fromTitle: this.store.threadRow(fromId)!.title, toTitle: target.title });
+    this.createDelivery({ threadId: target.id, origin: "peer", sourceRef: id, reason: summary, wakes: b.wakeIfIdle !== false, wakeFrom: "background" });
+    return { delivered: true, threadId: target.id, state: target.state };
+  }
+
+  react(threadId: string, b: Row): Row {
+    const message = this.message(b.messageId);
+    if (!["+1", "eyes", "check", "heart"].includes(b.emoji)) throw new WireError("BAD_REQUEST", "Unknown emoji");
+    const reactions: Row[] = JSON.parse(message.reactions_json);
+    if (!reactions.some((r) => r.threadId === threadId && r.emoji === b.emoji)) {
+      reactions.push({ threadId, emoji: b.emoji, at: Date.now() });
+      this.store.run("UPDATE chat_messages SET reactions_json=? WHERE id=?", JSON.stringify(reactions), message.id);
+      this.store.emit("message_reaction", threadId, { messageId: message.id, emoji: b.emoji });
+    }
+    return { messageId: message.id };
+  }
+
+  // Thread history for viewers and inspect_task ----------------------------------------------------------------------------
+  timeline(threadId: string, limit = 200): TimelineItem[] {
+    const items: TimelineItem[] = [];
+    for (const d of this.store.all("SELECT * FROM deliveries WHERE thread_id=? ORDER BY created_at DESC LIMIT ?", threadId, limit)) {
+      const ids: string[] = JSON.parse(d.cited_message_ids_json);
+      const messages = ids.map((id) => this.message(id)).map((m) => ({
+        id: m.id, author: m.author, text: m.body, images: JSON.parse(m.images_json).length,
+        reactions: JSON.parse(m.reactions_json).filter((r: Row) => r.threadId === threadId).map((r: Row) => r.emoji),
+      }));
+      const base = { at: d.created_at, id: d.id, status: d.status, messages, note: d.coordinator_note, reason: d.routing_reason };
+      if (d.origin === "peer") {
+        const peer = this.store.get("SELECT * FROM peer_messages WHERE id=?", d.source_ref)!;
+        items.push({ ...base, kind: "peer_in", peer: peer.from_thread_id, summary: peer.summary, text: peer.body });
+      } else if (d.origin === "job_finished" || d.origin === "system") {
+        if (d.origin === "job_finished") items.push({ ...base, kind: "job", text: d.routing_reason });
+      } else items.push({ ...base, kind: d.origin });
+    }
+    for (const u of this.store.all("SELECT * FROM worker_updates WHERE thread_id=? ORDER BY created_at DESC LIMIT ?", threadId, limit))
+      items.push({ at: u.created_at, id: u.id, kind: "update", text: u.body, artifactIds: JSON.parse(u.artifact_ids_json), fallback: !!u.is_fallback });
+    for (const p of this.store.all("SELECT * FROM peer_messages WHERE from_thread_id=? ORDER BY created_at DESC LIMIT ?", threadId, limit))
+      items.push({ at: p.created_at, id: p.id, kind: "peer_out", peer: p.to_thread_id, summary: p.summary, text: p.body });
+    for (const d of this.store.all("SELECT * FROM decisions WHERE thread_id=? ORDER BY created_at DESC LIMIT ?", threadId, limit))
+      items.push({ ...this.store.decisionView(d), kind: "decision", decisionKind: d.kind, at: d.created_at });
+    return items.sort((a, b) => a.at - b.at || a.id.localeCompare(b.id)).slice(-limit);
+  }
+}
+
+/** The ways to say Merge or Discard in so many words. */
+function worktreeWords(answer: string): string[] {
+  const action = /^\s*(\w+)/.exec(answer)?.[1]?.toLowerCase() ?? "";
+  return [action, `${action} it`, `yes, ${action}`, `yes, ${action} it`, `please ${action}`, `please ${action} it`, answer.trim()];
+}
+/** Only a leading action (after numbering/decorations) or an explicit bracketed kind signals permission. */
+export function permissionChoice(label: string): "allow" | "reject" | "conflict" | undefined {
+  const allow = /^[\W\d_]*(allow|approve|yes)\b/i.test(label) || /\[allow(?:[ _-](once|always))?\]/i.test(label);
+  const reject = /^[\W\d_]*(deny|block|reject|refuse|no)\b/i.test(label) || /\[reject(?:[ _-](once|always))?\]/i.test(label);
+  if (allow && reject) return "conflict";
+  if (allow) return "allow";
+  if (reject) return "reject";
+}
+
+/** Translates an interpreted answer into the exact value a paused Pi dialog accepts. */
+export function dialogResponse(decision: Row, outcome: string, answer: string): Row {
+  if (decision.rpc_method === "acp_permission") {
+    // Only exact outcome/choice pairs are valid. Neither labels nor the option order carry authority.
+    let acp: AcpDecision;
+    if (outcome === "approved" && answer === "allow_once") acp = { outcome, choice: answer };
+    else if (outcome === "declined" && answer === "reject_once") acp = { outcome, choice: answer };
+    else if (outcome === "dismissed" && answer === "dismissed") acp = { outcome };
+    else throw new WireError("BAD_REQUEST", "Use approved/allow_once, declined/reject_once or dismissed/dismissed for AGY permissions");
+    return { acp };
+  }
+  if (decision.rpc_method === "confirm") {
+    if (outcome === "answered") throw new WireError("BAD_REQUEST", "This is a yes/no dialog: use outcome approved or declined");
+    return { confirmed: outcome === "approved" };
+  }
+  if (decision.rpc_method === "select") {
+    // Declines bypass the approval gate, so never submit a choice for them, even on older, misclassified dialogs.
+    if (outcome !== "approved" && outcome !== "answered") return { cancelled: true };
+    const options: { id: string; label: string }[] = JSON.parse(decision.options_json ?? "[]");
+    const picked = options.find((o) => o.label.trim().toLowerCase() === answer.trim().toLowerCase());
+    if (!picked) throw new WireError("BAD_REQUEST", `answer must be one of: ${options.map((o) => o.label).join(" | ")}`);
+    if (decision.kind === "permission") {
+      const choice = permissionChoice(picked.label);
+      if (choice === "conflict") throw new WireError("BAD_REQUEST", "This option has conflicting permission labels");
+      if (outcome === "approved" && choice !== "allow") throw new WireError("BAD_REQUEST", "A permission approval must select an allow option");
+    }
+    return { value: picked.label };
+  }
+  return outcome === "declined" ? { cancelled: true } : { value: answer };
+}

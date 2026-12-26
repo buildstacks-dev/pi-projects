@@ -1,0 +1,229 @@
+import type { DatabaseSync } from "node:sqlite";
+
+export const SCHEMA_VERSION = 2;
+
+const V1 = `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version INTEGER PRIMARY KEY,
+  applied_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  goal TEXT NOT NULL DEFAULT '',
+  workspace_root TEXT NOT NULL,
+  allowed_roots_json TEXT NOT NULL DEFAULT '[]',
+  coordinator_session_file TEXT,
+  default_model TEXT,
+  default_thinking TEXT NOT NULL DEFAULT 'medium',
+  max_concurrent_workers INTEGER NOT NULL DEFAULT 2,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS threads (
+  id TEXT PRIMARY KEY,                          -- T01, T02, ...
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  title TEXT NOT NULL,
+  brief TEXT NOT NULL,
+  state TEXT NOT NULL,                          -- queued|running|waiting_user|idle|stopping|stopped|interrupted|failed|resolved
+  rev INTEGER NOT NULL DEFAULT 1,               -- Optimistic concurrency revision
+  cwd TEXT NOT NULL,
+  session_file TEXT NOT NULL,
+  model TEXT,                                   -- NULL => inherit projects.default_model
+  thinking_level TEXT NOT NULL DEFAULT 'medium',
+  checklist_json TEXT,
+  live_subtitle TEXT,                           -- 1-line Overview pane subtitle
+  summary TEXT,
+  last_error TEXT,
+  last_activity_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER,
+  worktree_json TEXT                            -- NULL = works in the project folder (added in version 2)
+);
+CREATE INDEX IF NOT EXISTS idx_threads_project_state ON threads(project_id, state, last_activity_at DESC);
+
+CREATE TABLE IF NOT EXISTS runs (
+  id TEXT PRIMARY KEY,                          -- R0001, R0002, ...
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  generation INTEGER NOT NULL,
+  pid INTEGER,
+  pid_started_at TEXT,                          -- Process start time; guards against PID reuse
+  status TEXT NOT NULL,                         -- starting|running|settled|aborted|failed|interrupted
+  channel_actions INTEGER NOT NULL DEFAULT 0,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER,
+  stop_reason TEXT,
+  tokens_in INTEGER DEFAULT 0,
+  tokens_out INTEGER DEFAULT 0,
+  cache_read INTEGER DEFAULT 0,
+  cache_write INTEGER DEFAULT 0,
+  cost_usd REAL DEFAULT 0,
+  UNIQUE(thread_id, generation)
+);
+CREATE INDEX IF NOT EXISTS idx_runs_thread ON runs(thread_id, generation DESC);
+
+CREATE TABLE IF NOT EXISTS thread_dependencies (
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  depends_on_thread_id TEXT NOT NULL REFERENCES threads(id),
+  required_state TEXT NOT NULL DEFAULT 'resolved',
+  PRIMARY KEY (thread_id, depends_on_thread_id),
+  CHECK (thread_id != depends_on_thread_id)
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id TEXT PRIMARY KEY,                          -- M001, M002, ... (body is immutable)
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  thread_id TEXT REFERENCES threads(id),        -- NULL = project chat; set = direct reply in that Worker tab
+  author TEXT NOT NULL,                         -- user|coordinator
+  body TEXT NOT NULL,                           -- Original text, without the [Mxx] tag
+  images_json TEXT NOT NULL DEFAULT '[]',       -- Array of { artifactId, mimeType }
+  reactions_json TEXT NOT NULL DEFAULT '[]',    -- Array of { threadId, emoji, at }
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS deliveries (
+  id TEXT PRIMARY KEY,                          -- DLV001, ...
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  origin TEXT NOT NULL,                         -- task|project_relay|direct_thread|decision_answer|peer|job_finished
+  cited_message_ids_json TEXT NOT NULL DEFAULT '[]',
+  source_ref TEXT,                              -- decision, peer message or job ID, when applicable
+  coordinator_note TEXT,
+  artifact_ids_json TEXT NOT NULL DEFAULT '[]',
+  delivery_mode TEXT NOT NULL,                  -- steer|followUp (streamingBehavior)
+  routing_reason TEXT,
+  status TEXT NOT NULL,                         -- queued|accepted|applied|failed|cancelled
+  created_at INTEGER NOT NULL,
+  applied_at INTEGER,
+  payload_text TEXT,                            -- Body for origins that have no ledger row (peer, job_finished, system)
+  wakes INTEGER NOT NULL DEFAULT 1              -- 0 = wait for the thread's next run instead of starting one
+);
+CREATE INDEX IF NOT EXISTS idx_deliveries_thread ON deliveries(thread_id, created_at);
+
+CREATE TABLE IF NOT EXISTS worker_updates (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  run_id TEXT REFERENCES runs(id),
+  body TEXT NOT NULL,
+  artifact_ids_json TEXT NOT NULL DEFAULT '[]',
+  notified_chat INTEGER NOT NULL DEFAULT 1,
+  is_fallback INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_worker_updates_thread ON worker_updates(thread_id, created_at);
+
+CREATE TABLE IF NOT EXISTS decisions (
+  id TEXT PRIMARY KEY,                          -- DEC001, ...
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  run_id TEXT REFERENCES runs(id),
+  source TEXT NOT NULL DEFAULT 'tool',          -- tool (request_decision) | rpc_ui (extension_ui_request) | worktree (merge, keep or discard)
+  rpc_request_id TEXT,                          -- Non-null when source = 'rpc_ui'
+  rpc_method TEXT,                              -- confirm|select|input|editor
+  kind TEXT NOT NULL DEFAULT 'question',        -- question|permission
+  question TEXT NOT NULL,
+  options_json TEXT,
+  allow_freeform INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL,                         -- pending|answered|cancelled
+  outcome TEXT,                                 -- approved|declined|answered|withdrawn
+  answer_json TEXT,
+  answer_message_id TEXT REFERENCES chat_messages(id), -- The user's own words; NULL only for a direct key press
+  interpreted_by TEXT,                          -- coordinator|worker|user (user = chose an option directly)
+  created_at INTEGER NOT NULL,
+  answered_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_decisions_pending ON decisions(project_id, status);
+
+CREATE TABLE IF NOT EXISTS peer_messages (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  from_thread_id TEXT NOT NULL REFERENCES threads(id),
+  to_thread_id TEXT NOT NULL REFERENCES threads(id),
+  summary TEXT NOT NULL,
+  body TEXT NOT NULL,
+  status TEXT NOT NULL,                         -- queued|delivered|rejected
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_peer_pair_window ON peer_messages(from_thread_id, to_thread_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY,                          -- J001, ...
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  description TEXT NOT NULL,
+  command TEXT NOT NULL,
+  cwd TEXT NOT NULL,
+  pid INTEGER,
+  pid_started_at TEXT,                          -- Process start time; guards against PID reuse
+  status TEXT NOT NULL,                         -- running|exited|stopped|lost
+  exit_code INTEGER,
+  wake_on_exit INTEGER NOT NULL DEFAULT 1,
+  log_truncated INTEGER NOT NULL DEFAULT 0,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_thread ON jobs(thread_id, status);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+  id TEXT NOT NULL,                             -- A001, ... (same ID for every version)
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  version INTEGER NOT NULL DEFAULT 1,
+  title TEXT NOT NULL,
+  source_path TEXT,
+  object_digest TEXT,                           -- NULL when file > 25 MiB (referenced by source_path)
+  mime_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  producer_kind TEXT NOT NULL,                  -- user|worker
+  producer_thread_id TEXT REFERENCES threads(id),
+  pinned INTEGER NOT NULL DEFAULT 0,
+  snippet TEXT,                                 -- First ~160 chars for Markdown/text preview in Context
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (id, version)
+);
+
+CREATE TABLE IF NOT EXISTS events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  thread_id TEXT,
+  run_id TEXT,
+  type TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_project_seq ON events(project_id, seq);
+
+CREATE TABLE IF NOT EXISTS request_idempotency (
+  request_id TEXT PRIMARY KEY,
+  op TEXT NOT NULL,
+  body_hash TEXT NOT NULL,
+  response_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+-- Additions to the v0.4 schema --------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+-- Warm worker processes, including idle ones that have no active run, so a crash cannot leave a second transcript writer.
+CREATE TABLE IF NOT EXISTS worker_processes (
+  thread_id TEXT PRIMARY KEY REFERENCES threads(id),
+  pid INTEGER NOT NULL,
+  pid_started_at TEXT
+);
+-- Small per-project values: the last event the coordinator handled, coordinator trust, supervisor bookkeeping.
+CREATE TABLE IF NOT EXISTS project_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+`;
+
+export function migrate(db: DatabaseSync): void {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec(V1);
+    if (!db.prepare("PRAGMA table_info(threads)").all().some((column) => column.name === "worktree_json")) db.exec("ALTER TABLE threads ADD COLUMN worktree_json TEXT");
+    db.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(SCHEMA_VERSION, Date.now());
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}

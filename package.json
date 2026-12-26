@@ -1,0 +1,42 @@
+{
+  "name": "@local/pi-projects",
+  "version": "0.6.0",
+  "description": "Claude Code Projects-inspired multi-thread coordinator for Pi + Rex on macOS and Linux",
+  "type": "module",
+  "os": ["darwin", "linux"],
+  "engines": { "node": ">=22.19.0" },
+  "keywords": ["pi-package"],
+  "imports": {
+    "#agy-client": "./vendor/pi-agy-session-client/dist/adapter.js",
+    "#agy-policy": "./vendor/pi-agy-session-client/dist/policy.js",
+    "#agy-commands": "./vendor/pi-agy-session-client/dist/extension.js"
+  },
+  "files": ["dist/**/*", "!dist/src/test/**", "skills/**/*", "scripts/**/*", "vendor/pi-agy-session-client/dist/*.js"],
+  "scripts": {
+    "preinstall": "node ./scripts/check-platform.mjs",
+    "link-host": "node ./scripts/link-host.mjs",
+    "build": "node ./scripts/link-host.mjs && node ./scripts/clean.mjs && tsc -p tsconfig.json",
+    "prepublishOnly": "npm run build && npm test",
+    "test": "node --test --test-concurrency=4 \"dist/src/test/**/*.test.js\""
+  },
+  "bin": {
+    "pi-project-supervisor": "./dist/bin/pi-project-supervisor.js",
+    "pi-project-view": "./dist/bin/pi-project-view.js"
+  },
+  "pi": {
+    "extensions": ["./dist/extensions/projects.js"],
+    "skills": ["./skills"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "typescript": "^5.8.0"
+  }
+}

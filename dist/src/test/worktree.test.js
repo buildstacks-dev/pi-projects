@@ -1,0 +1,280 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { describe, test } from "node:test";
+import { copyIgnored, createRepo, firstCommitProblem, inspectRepo, previewFirstCommit } from "../git/worktrees.js";
+import { coordinator, register, until, world } from "./helpers.js";
+const done = { text: "ok" };
+const call = (name, args = {}) => ({ tools: [{ name, args }] });
+const tagOf = (text) => /\[(M\d+)[^\]]*\]\s*$/.exec(text)?.[1];
+const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+const put = (file, text) => { mkdirSync(path.dirname(file), { recursive: true }); writeFileSync(file, text); };
+const read = (...parts) => readFileSync(path.join(...parts), "utf8");
+/** A repository with one commit, an ignored .env, an uncommitted edit and dependencies. */
+function repo(dir) {
+    git(dir, "init", "-q", "-b", "main");
+    git(dir, "config", "user.name", "Test");
+    git(dir, "config", "user.email", "test@example.com");
+    put(path.join(dir, "a.txt"), "one\n");
+    put(path.join(dir, "b.txt"), "one\n");
+    put(path.join(dir, ".gitignore"), ".env\nnode_modules/\ndist/\nlocal.json\n");
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "start");
+    put(path.join(dir, ".env"), "KEY=1\n");
+    put(path.join(dir, "node_modules", "pkg", "index.js"), "1\n");
+    put(path.join(dir, "dist", "out.js"), "1\n");
+}
+/** A worker that runs one shell command and then says it is done. */
+const works = (command) => (ask) => (ask.lastRole === "user" ? call("bash", { command }) : ask.last.includes("Asked") || ask.last.includes("being asked") || ask.last.includes("resolved.") ? done : call("resolve_self", { summary: "Changed a." }));
+const branches = (dir) => git(dir, "branch", "--format=%(refname:short)").split("\n");
+const view = async (w, id) => (await w.thread(id)).thread.worktree;
+const question = async (w, id) => { await w.state(id, "waiting_user"); return until("the question", async () => (await w.snapshot()).decisions.find((d) => d.threadId === id)); };
+const choose = async (w, id, action) => w.client.request("finish_worktree", { threadId: id, action, userMessageId: await w.ask(`${action} ${id}`) });
+describe("worktrees", { concurrency: 5 }, () => {
+    test("a thread works on its own branch, and nothing changes in the folder until the user merges", async () => {
+        const w = await world(works("pwd > where.txt; cat .env > seen.txt; echo two > a.txt; git add -A; git commit -qm change"), { setup: ({ workspace }) => { repo(workspace); put(path.join(workspace, "b.txt"), "mine\n"); } });
+        try {
+            const id = await w.start("Change A", { worktree: true });
+            const q = await question(w, id);
+            const { branch, path: folder } = await view(w, id);
+            assert.equal(branch, "pi-t01-change-a");
+            assert.equal(realpathSync(folder), realpathSync(path.join(w.projectsRoot, w.projectId, "worktrees", "T01")));
+            assert.equal(read(folder, "where.txt").trim(), folder);
+            assert.equal(read(folder, "seen.txt"), "KEY=1\n", ".env came along");
+            assert.equal(read(folder, "b.txt"), "one\n", "uncommitted changes did not");
+            assert.match(w.asks[0].system, /your own Git worktree/);
+            assert.match(w.asks[0].system, /Copied from the user's folder because Git ignores them: .*\.env/);
+            assert.match(w.asks[0].system, /not here: .*dist\//);
+            assert.equal(read(w.workspace, "a.txt"), "one\n");
+            assert.deepEqual([q.source, q.options.map((o) => o.label)], ["worktree", ["Merge into main", "Keep for later", "Discard"]]);
+            assert.match(q.question, /branch pi-t01-change-a: 1 commit, 3 files changed \(\+3 −1\)\. Changed a\./);
+            const answer = async (text, value) => w.client.request("answer_decision", { decisionId: q.id, userMessageId: await w.ask(text), outcome: "answered", answer: value });
+            await assert.rejects(answer("looks nice", "Merge into main"), { code: "NEEDS_CONFIRM" });
+            await assert.rejects(answer("looks nice", "Discard"), { code: "NEEDS_CONFIRM" });
+            await assert.rejects(answer("rename it first", "rename it"), /Merge, Keep or Discard/);
+            assert.equal(read(w.workspace, "a.txt"), "one\n");
+            await answer("merge T01", "Merge into main");
+            await w.state(id, "resolved");
+            assert.equal(read(w.workspace, "a.txt"), "two\n");
+            assert.equal(read(w.workspace, "b.txt"), "mine\n", "the user's uncommitted edit is untouched");
+            assert.equal((await view(w, id)).status, "merged");
+            assert.ok(!existsSync(folder));
+            assert.deepEqual(branches(w.workspace), ["main"]);
+            assert.ok(w.events.some((e) => e.type === "worktree_finished" && /Merged into main.*Nothing was pushed/.test(e.payload.summary)));
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("a conflict goes back to the thread, and the user is asked again", async () => {
+        const w = await world((ask) => {
+            if (ask.last.includes("merge-needs-work"))
+                return call("bash", { command: "git merge main; echo both > a.txt; git add -A; git commit -qm resolved" });
+            return works("echo theirs > a.txt; git commit -qam theirs")(ask);
+        }, { setup: ({ workspace }) => repo(workspace) });
+        try {
+            const id = await w.start("Conflict", { worktree: true });
+            const first = await question(w, id);
+            await until("rest", async () => !(await w.thread(id)).thread.runStartedAt);
+            put(path.join(w.workspace, "a.txt"), "ours\n");
+            git(w.workspace, "commit", "-qam", "ours");
+            await choose(w, id, "merge");
+            const second = await until("the second question", async () => (await w.snapshot()).decisions.find((d) => d.id !== first.id));
+            assert.equal(read(w.workspace, "a.txt"), "ours\n");
+            assert.equal(git(w.workspace, "status", "--porcelain"), "", "no conflict in the user's folder");
+            assert.ok(w.asks.some((a) => /both sides edited: a\.txt/.test(a.last)));
+            assert.match(second.question, /2 commits/);
+            await until("rest", async () => !(await w.thread(id)).thread.runStartedAt);
+            await choose(w, id, "merge");
+            await w.state(id, "resolved");
+            assert.equal(read(w.workspace, "a.txt"), "both\n");
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("a merge that would overwrite uncommitted work, or land on another branch, is refused", async () => {
+        const w = await world(works("echo two > a.txt; git commit -qam two"), { setup: ({ workspace }) => repo(workspace) });
+        try {
+            const id = await w.start("Overlap", { worktree: true });
+            const q = await question(w, id);
+            await until("rest", async () => !(await w.thread(id)).thread.runStartedAt);
+            put(path.join(w.workspace, "a.txt"), "unsaved\n");
+            await choose(w, id, "merge");
+            const again = await until("the reason", async () => (await w.snapshot()).decisions.find((d) => d.id !== q.id));
+            assert.match(again.question, /Not merged\..*not committed.*a\.txt/);
+            assert.equal(read(w.workspace, "a.txt"), "unsaved\n");
+            git(w.workspace, "checkout", "-q", "a.txt");
+            git(w.workspace, "checkout", "-q", "-b", "other");
+            await choose(w, id, "merge");
+            await until("the branch reason", async () => (await w.snapshot()).decisions.some((d) => /on branch other now, not on main/.test(d.question)));
+            git(w.workspace, "checkout", "-q", "main");
+            await choose(w, id, "merge");
+            await w.state(id, "resolved");
+            assert.equal(read(w.workspace, "a.txt"), "two\n");
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("keep leaves the branch for later, discard can be undone by commit ID, and published files survive", async () => {
+        const w = await world((ask) => {
+            if (ask.lastRole === "user")
+                return call("bash", { command: "echo two > a.txt; echo '# Report' > report.md; git add -A; git commit -qm two" });
+            if (ask.turn === 1)
+                return call("publish_artifact", { path: "report.md", title: "Report" });
+            return ask.turn === 2 ? call("resolve_self", { summary: "Done." }) : done;
+        }, { setup: ({ workspace }) => repo(workspace) });
+        try {
+            const id = await w.start("Keep", { worktree: true });
+            await question(w, id);
+            await until("rest", async () => !(await w.thread(id)).thread.runStartedAt);
+            await choose(w, id, "keep");
+            await w.state(id, "resolved");
+            const kept = await view(w, id);
+            assert.equal(kept.status, "kept");
+            assert.ok(existsSync(kept.path) && branches(w.workspace).includes(kept.branch));
+            await choose(w, id, "discard");
+            await until("the discard", async () => (await view(w, id)).status === "discarded");
+            assert.ok(!existsSync(kept.path));
+            assert.deepEqual(branches(w.workspace), ["main"]);
+            assert.equal(read(w.workspace, "a.txt"), "one\n");
+            const summary = w.events.findLast((e) => e.type === "worktree_finished").payload.summary;
+            git(w.workspace, "branch", "back", /git branch \S+ (\w+)/.exec(summary)[1]);
+            assert.equal(git(w.workspace, "show", "back:a.txt"), "two");
+            const [report] = (await w.snapshot()).artifacts;
+            assert.equal(path.basename(report.path), "report.md");
+            assert.equal(read(report.path), "# Report\n");
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("uncommitted work must be committed first, and a thread that changed nothing leaves nothing", async () => {
+        const w = await world((ask) => {
+            if (ask.all.includes("Brief for Nothing"))
+                return ask.lastRole === "user" ? call("resolve_self", { summary: "Nothing to do." }) : done;
+            if (ask.lastRole === "user")
+                return call("bash", { command: "echo two > a.txt" });
+            if (/not committed: a\.txt/.test(ask.last))
+                return call("bash", { command: "git commit -qam two" });
+            return ask.last.includes("being asked") ? done : call("resolve_self", { summary: "Done." });
+        }, { setup: ({ workspace }) => repo(workspace) });
+        try {
+            const dirty = await w.start("Dirty", { worktree: true }), nothing = await w.start("Nothing", { worktree: true });
+            assert.match((await question(w, dirty)).question, /1 commit/);
+            await w.state(nothing, "resolved");
+            await until("the cleanup", async () => (await view(w, nothing)).status === "unused");
+            assert.deepEqual(branches(w.workspace), ["main", "pi-t01-dirty"]);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("a restart keeps the question, and finishes a merge the user already chose", async () => {
+        const w = await world(works("echo two > a.txt; git commit -qam two"), { setup: ({ workspace }) => repo(workspace) });
+        try {
+            const id = await w.start("Crash", { worktree: true });
+            await question(w, id);
+            await until("rest", async () => !(await w.thread(id)).thread.runStartedAt);
+            process.kill(w.supervisorPid(), "SIGKILL");
+            await until("the crash", () => { try {
+                process.kill(w.supervisorPid(), 0);
+                return false;
+            }
+            catch {
+                return true;
+            } });
+            // As if it had crashed right after the user chose.
+            w.store((s) => { const t = JSON.parse(s.threadRow(id).worktree_json); s.tx(() => s.run("UPDATE threads SET worktree_json=? WHERE id=?", JSON.stringify({ ...t, finishing: "merge" }), id)); });
+            await w.reconnect();
+            await w.state(id, "resolved");
+            assert.equal(read(w.workspace, "a.txt"), "two\n");
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("asking in chat: uncommitted files are named, Git is set up only with a yes, and secrets stay out of the commit", async () => {
+        const w = await world((ask) => {
+            if (ask.thread !== "coordinator")
+                return works("echo two > a.txt; git add -A; git commit -qm two")(ask);
+            return ask.last.includes("worktree please") ? call("start_task", { title: "Change A", brief: "Change it", citedMessageIds: [tagOf(ask.last)], worktree: true }) : done;
+        }, { setup: ({ workspace }) => { put(path.join(workspace, "a.txt"), "one\n"); put(path.join(workspace, ".env"), "KEY=1\n"); put(path.join(workspace, "node_modules", "p.js"), "1\n"); } });
+        register(w);
+        let yes = false;
+        const host = await coordinator(w, { answer: (d) => (d.method === "select" ? (yes ? "Yes" : "No") : yes) });
+        try {
+            await host.send("/project open");
+            await host.say("worktree please");
+            assert.match(host.dialogs.at(-1).title, /^Set up Git in this folder\?/);
+            assert.match(host.dialogs.at(-1).title, /runs git init and saves 1 file as the first commit/);
+            assert.ok(!existsSync(path.join(w.workspace, ".git")));
+            assert.equal((await w.snapshot()).threads.length, 0);
+            yes = true;
+            await host.say("worktree please, again: worktree please");
+            assert.equal(git(w.workspace, "ls-files"), "a.txt");
+            await question(w, "T01");
+            assert.equal(read((await view(w, "T01")).path, ".env"), "KEY=1\n");
+            put(path.join(w.workspace, "new.txt"), "x");
+            yes = false;
+            await host.say("one more worktree please");
+            assert.match(host.dialogs.at(-1).message, /will not contain these uncommitted changes:\n\nnew\.txt/);
+            assert.equal((await w.snapshot()).threads.length, 1);
+            yes = true;
+            await host.send("/worktree T01 merge");
+            await w.state("T01", "resolved");
+            assert.equal(read(w.workspace, "a.txt"), "two\n");
+            await until("the report", async () => (await host.entries("pi-projects-report")).some((e) => /is resolved\nMerged into main/.test(e.content)));
+        }
+        finally {
+            await host.close();
+            await w.close();
+        }
+    });
+});
+test("what is copied into a worktree, and what is never committed", async () => {
+    const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "pi-projects-copy-")));
+    try {
+        const root = path.join(dir, "repo"), folder = path.join(dir, "tree");
+        mkdirSync(root);
+        repo(root);
+        put(path.join(root, "app", ".env.local"), "L=1\n");
+        put(path.join(root, ".gitignore"), ".env*\nnode_modules/\ndist/\nlocal.json\nsecret/\n");
+        git(root, "add", "-A");
+        git(root, "commit", "-qm", "x");
+        put(path.join(root, "local.json"), "{}");
+        put(path.join(root, "loose.txt"), "not ignored");
+        put(path.join(root, ".worktreeinclude"), "local.json\nloose.txt\ndist/out.js\n");
+        symlinkSync("pkg", path.join(root, "node_modules", "link"));
+        mkdirSync(folder);
+        const { copied, left } = await copyIgnored(root, folder);
+        assert.equal(read(folder, ".env"), "KEY=1\n");
+        assert.equal(read(folder, "app", ".env.local"), "L=1\n");
+        assert.equal(read(folder, "local.json"), "{}");
+        assert.equal(read(folder, "dist", "out.js"), "1\n");
+        assert.ok(!existsSync(path.join(folder, "loose.txt")), "only ignored files are copied");
+        if (process.platform === "darwin") { // APFS clones; other disks leave it to the thread.
+            assert.equal(read(folder, "node_modules", "link", "index.js"), "1\n");
+            writeFileSync(path.join(folder, "node_modules", "pkg", "index.js"), "changed");
+            assert.equal(read(root, "node_modules", "pkg", "index.js"), "1\n", "a clone, not a link");
+        }
+        else
+            assert.ok([...copied, ...left].includes("node_modules/"));
+        const plain = path.join(dir, "plain");
+        put(path.join(plain, "code.js"), "1");
+        put(path.join(plain, "server.pem"), "k");
+        put(path.join(plain, "node_modules", "x.js"), "1");
+        assert.deepEqual(await previewFirstCommit(plain), { files: 1, nested: [] });
+        assert.equal((await inspectRepo(plain)).state, "none", "a preview changes nothing");
+        await createRepo(plain);
+        assert.equal(git(plain, "ls-files"), "code.js");
+        assert.equal((await inspectRepo(plain)).state, "ready");
+        assert.match(firstCommitProblem(dir, await previewFirstCommit(dir)), /contains other Git repositories \(plain\/, repo\/\)/);
+    }
+    finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});

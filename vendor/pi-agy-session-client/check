@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+root=$(pwd -P)
+lab=$(mktemp -d "$root/.lab.XXXXXX")
+trap 'rm -rf "$lab"' EXIT
+mkdir "$lab/home" "$lab/tmp"
+modules=${PI_MODULES:-"$root/node_modules"}
+clean() {
+  env -i HOME="$lab/home" TMPDIR="$lab/tmp" PATH="$root/node_modules/.bin:$(dirname "$(command -v node)"):$(dirname "$(command -v tsc)"):/usr/bin:/bin" PI_MODULES="$modules" PI_OFFLINE=1 "$@"
+}
+clean node build.mjs
+clean node --test --test-timeout=15000 test/*.test.mjs
