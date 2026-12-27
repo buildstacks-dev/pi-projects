@@ -22,6 +22,7 @@ class Worker {
   readonly token = randomBytes(24).toString("hex");
   proc!: RpcWorkerProcess;
   model: string | null = null;
+  modelApi?: string;
   thinking: string | null = null;
   /** Holds a concurrency slot: a run is starting, running, or paused on a dialog. */
   active = false;
@@ -164,12 +165,15 @@ export class WorkerRunner {
       const model: string | null = thread.model ?? this.store.projectRow().default_model;
       if (model && model !== w.model) {
         const slash = model.indexOf("/");
-        await w.proc.send({ type: "set_model", provider: model.slice(0, slash), modelId: model.slice(slash + 1) }).catch((error: Error) => {
+        const selected = await w.proc.send({ type: "set_model", provider: model.slice(0, slash), modelId: model.slice(slash + 1) }).catch((error: Error) => {
           if (w.proc.exited) throw error;
           throw new Error(`Model ${model} is not available (${error.message}). Use /retry ${w.threadId} --model <provider/id>${thread.model ? "" : ", or /project model <provider/id> to change the project's default"}.`);
         });
         w.model = model;
+        w.modelApi = selected.api;
         w.thinking = null;
+      } else if (!model && w.modelApi === undefined) {
+        w.modelApi = (await w.proc.send({ type: "get_state" })).model?.api ?? "";
       } else if (thread.thinking_level !== w.thinking) {
         await w.proc.send({ type: "set_thinking_level", level: thread.thinking_level });
         w.thinking = thread.thinking_level;
@@ -565,6 +569,8 @@ export class WorkerRunner {
   /** One nudge per silent stretch, only while the worker is actually working. */
   watchdog(): void {
     for (const w of this.workers.values()) {
+      // Like the bridge's settle guard, never ask an outside agent for Pi tools.
+      if (w.configuring || w.modelApi?.endsWith("-acp")) continue;
       if (!w.active || w.nudged || w.stopping || w.settling || this.store.threadRow(w.threadId)!.state !== "running") {
         if (this.store.threadRow(w.threadId)!.state === "waiting_user") w.lastSignalAt = Date.now();
         continue;
