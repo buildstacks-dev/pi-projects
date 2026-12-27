@@ -61,6 +61,35 @@ describe("workers", { concurrency: 6 }, () => {
             await w.close();
         }
     });
+    test("an agent behind an ACP provider is not reminded about tools it cannot see", async () => {
+        const w = await world(() => done, { setup: ({ agentDir }) => {
+                mkdirSync(path.join(agentDir, "extensions"), { recursive: true });
+                writeFileSync(path.join(agentDir, "extensions", "outside.ts"), `
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+let turns = 0;
+export default (pi) => pi.registerProvider("outside", { name: "Outside", api: "outside-acp", baseUrl: "acp://local", apiKey: "none",
+  models: [{ id: "agent", name: "Agent", input: ["text"], reasoning: false, contextWindow: 100000, maxTokens: 1000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+  streamSimple(model) {
+    const stream = createAssistantMessageEventStream();
+    const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+    const message = { role: "assistant", provider: model.provider, model: model.id, api: model.api, timestamp: Date.now(), stopReason: "stop", usage, content: [{ type: "text", text: "Turn " + ++turns }] };
+    stream.push({ type: "start", partial: message });
+    stream.push({ type: "done", reason: "stop", message });
+    stream.end();
+    return stream;
+  } });
+`);
+            } });
+        try {
+            const id = await w.start("Outside", { model: "outside/agent" });
+            await w.state(id, "idle");
+            const updates = (await w.thread(id)).timeline.filter((i) => i.kind === "update");
+            assert.deepEqual(updates.map((u) => [u.text, u.fallback]), [["Turn 1", true]]);
+        }
+        finally {
+            await w.close();
+        }
+    });
     test("the first message waits until the thread's model and effort are set", async () => {
         const w = await world(() => done);
         try {

@@ -1,30 +1,25 @@
 # Pi Projects
 
+> **Beta.** Threads run as you, without a sandbox, and can change files and run commands. Pi does not ask before each action unless you add an extension that does. See [Permission prompts](#permission-prompts).
+
 Run several Pi agents from one conversation. You talk to a coordinator; it starts worker threads, passes your messages on word for word, and brings back reports and questions. In [Rex](https://www.superlogical.com/rex), an Overview pane and a tab per thread show the work as it happens.
 
-Needs macOS or Linux, Pi 1.11, and Node 22.19 or later. Rex is optional but recommended. On Linux, everything except Rex itself has been tested.
+![A coordinator and its Overview](https://raw.githubusercontent.com/buildstacks-dev/pi-projects/main/docs/screenshot.png)
+*Demo data: the coordinator on the left, the Overview on the right.*
 
-## Try it
+Needs macOS or Linux, Pi 1.11 or later, and Node 22.19 or later. Rex is optional but recommended. On Linux, everything except Rex itself has been tested.
 
-```bash
-npm install
-npm run build
-npm test
-```
-
-Load it for one Pi session, with project data kept apart from your normal Pi folder:
+## Install
 
 ```bash
-PI_PROJECTS_ROOT=/tmp/pi-projects-try pi -e ./dist/extensions/projects.js
+pi install git:github.com/buildstacks-dev/pi-projects
 ```
 
-Or install it into Pi:
+Quit Pi and start it again. To try it once without installing, and with project data kept apart from your normal Pi folder:
 
 ```bash
-pi install /path/to/pi-projects-plugin
+PI_PROJECTS_ROOT=/tmp/pi-projects-try pi -e git:github.com/buildstacks-dev/pi-projects
 ```
-
-Pi then loads it from that folder every time. After an update, quit Pi and start it again.
 
 Then type `/project init` and say what you want done. `/project help` lists every command.
 
@@ -94,7 +89,22 @@ Pi asks before running things only if an extension makes it ask. Pi worker threa
 - Some extensions draw their own screen. A thread cannot show that, so the step is stopped and you are told.
 - One thread at a time uses the screen or a browser, even across projects. The others wait. This is recognised by the tool's or package's name, and does not cover your main Pi chat.
 - macOS asks for its own permissions separately, in its own window.
+- **To work without constant prompts,** use an auto-mode extension, which lets a small model allow or block risky actions instead of asking you. [`@czottmann/pi-automode`](https://github.com/czottmann/pi-automode) 1.18.0 was tested in threads. Give it a fixed, fast classifier model, and add the Projects tools to its `permissions.allow` list, but not `start_job`, which runs shell commands. An extension that asks about every edit outside the folder will pause threads that work across repositories.
 
-## Tests
+## Threads on AGY
+
+With [pi-agy](https://github.com/buildstacks-dev/pi-agy) installed, a thread can use Google's Antigravity CLI: name a model such as `agy/cli`. AGY runs its own tools, so Pi's permission extensions do not cover it, and in its Auto mode it can change files outside the project without asking. It gets the task and your messages, and reads `AGENTS.md` itself, but not the project's instructions, memory or worktree notes, which Projects sends through Pi's system prompt.
+
+## Develop
+
+```bash
+npm install
+npm run build
+npm test
+```
+
+The built files in `dist/` are committed, because Pi installs from git without build tools. Run the build before you commit.
 
 `npm test` runs real Pi processes against a scripted local model in temporary folders. It needs Pi installed, uses no paid model, and does not touch your Pi settings.
+
+MIT licensed. See the [changelog](CHANGELOG.md).

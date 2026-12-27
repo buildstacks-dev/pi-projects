@@ -88,6 +88,10 @@ describe("viewer", { concurrency: 4 }, () => {
             await v.shows(/Reply directly to T01 · Design workflow[\s\S]*hey/);
             v.terminal.type("!", ENTER);
             await until("the reply", () => w.asks.some((a) => a.thread === "T01" && a.last.includes("hey!")));
+            // While T01 answers, it is above T02 again. Wait until it is back below.
+            await w.state("T01", "idle");
+            await sleep(150);
+            await v.shows(/IDLE \(1\)\n❯ ○ T01/);
             v.terminal.type("k", "x");
             await v.shows(/Stop T02 · Add harnesses\? y\/N/);
             v.terminal.type("n");
@@ -232,13 +236,15 @@ describe("viewer", { concurrency: 4 }, () => {
     test("rendering is limited to 15 frames a second", async () => {
         let frames = 0;
         const t = throttle(() => { frames++; });
-        const end = Date.now() + 500;
-        while (Date.now() < end) {
+        const start = Date.now();
+        while (Date.now() < start + 500) {
             t.request();
             await sleep(2);
         }
         await sleep(80);
-        assert.ok(frames >= 5 && frames <= 10, `${frames} frames in half a second`);
+        // A busy machine can take longer than asked, so compare with the time that really passed.
+        const elapsed = Date.now() - start;
+        assert.ok(frames >= 5 && frames <= elapsed * 15 / 1000 + 1, `${frames} frames in ${elapsed} ms`);
         t.dispose();
     });
 });

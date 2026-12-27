@@ -124,7 +124,11 @@ export default function workerBridge(pi) {
             await call("worker_screen", {}, FOREVER);
         return undefined;
     });
-    pi.on("agent_before_settle", (event) => {
+    pi.on("agent_before_settle", (event, ctx) => {
+        // An outside agent behind an ACP provider, such as AGY, cannot see these tools. A reminder would only make it work twice;
+        // the supervisor publishes its last answer.
+        if (ctx.model?.api.endsWith("-acp"))
+            return undefined;
         if (event.outcome !== "completed" || !mustReply || channelActionCount > 0 || settleNudgeSent)
             return undefined;
         settleNudgeSent = true;

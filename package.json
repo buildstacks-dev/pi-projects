@@ -1,12 +1,42 @@
 {
-  "name": "@local/pi-projects",
-  "version": "0.7.0",
-  "description": "Claude Code Projects-inspired multi-thread coordinator for Pi + Rex on macOS and Linux",
+  "name": "@buildstacks-dev/pi-projects",
+  "version": "0.8.0-beta.1",
+  "description": "Run several Pi agents from one conversation: a coordinator, worker threads, worktrees and background jobs",
   "type": "module",
-  "os": ["darwin", "linux"],
-  "engines": { "node": ">=22.19.0" },
-  "keywords": ["pi-package"],
-  "files": ["dist/**/*", "!dist/src/test/**", "skills/**/*", "scripts/**/*"],
+  "license": "MIT",
+  "author": "Bikram Gupta",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/buildstacks-dev/pi-projects.git"
+  },
+  "homepage": "https://github.com/buildstacks-dev/pi-projects#readme",
+  "bugs": "https://github.com/buildstacks-dev/pi-projects/issues",
+  "publishConfig": {
+    "access": "public",
+    "tag": "beta"
+  },
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "agents",
+    "coordinator",
+    "threads",
+    "worktree"
+  ],
+  "files": [
+    "dist/**/*",
+    "!dist/src/test/**",
+    "skills/**/*",
+    "scripts/**/*",
+    "CHANGELOG.md"
+  ],
   "scripts": {
     "preinstall": "node ./scripts/check-platform.mjs",
     "link-host": "node ./scripts/link-host.mjs",
@@ -19,8 +49,14 @@
     "pi-project-view": "./dist/bin/pi-project-view.js"
   },
   "pi": {
-    "extensions": ["./dist/extensions/projects.js"],
-    "skills": ["./skills"]
+    "extensions": [
+      "./dist/extensions/projects.js"
+    ],
+    "skills": [
+      "./skills"
+    ],
+    "changelogPath": "./CHANGELOG.md",
+    "image": "https://raw.githubusercontent.com/buildstacks-dev/pi-projects/main/docs/screenshot.png"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

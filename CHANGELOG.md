@@ -1,0 +1,11 @@
+# Changelog
+
+## [0.8.0-beta.1] - 2026-12-27
+
+First public beta.
+
+- A coordinator in your Pi conversation starts worker threads, passes on your messages and brings back reports and questions.
+- Threads can work in the project folder, in their own git worktree, or in a private scratch folder.
+- Background jobs keep running while a thread is idle, and after you close Pi.
+- Overview and thread tabs in Rex. Without Rex, use `/project status`.
+- Threads on an outside agent, such as AGY, no longer do each message twice.
