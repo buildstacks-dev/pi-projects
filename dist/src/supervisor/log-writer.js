@@ -69,19 +69,6 @@ export function entryToMarkdown(e) {
     const text = body.filter(Boolean).join("\n\n");
     return text && `## ${at} · Agent\n\n${text}`;
 }
-/** One thing that happened in a thread, from the project's own records. An AGY thread has no Pi session to read. */
-function itemToMarkdown(i) {
-    const at = when(i.at);
-    if (i.kind === "update")
-        return `## ${at} · Agent\n\n${plain(i.text).trim()}`;
-    if (i.kind === "decision")
-        return `### ${at} · Asked the user · ${i.outcome ?? i.status}\n\n${fence(i.question)}`;
-    if (i.kind === "peer_in")
-        return `## ${at} · From ${i.peer}\n\n${plain(i.text).trim()}`;
-    if (!i.messages?.length)
-        return "";
-    return `## ${at} · To the agent${i.status === "applied" ? "" : ` · ${i.status}`}\n\n${i.messages.map((m) => `**${m.author === "user" ? "You" : "Coordinator"} · ${m.id}**\n\n${plain(m.text).trim()}`).join("\n\n")}${i.note ? `\n\n*Coordinator:* ${plain(i.note).trim()}` : ""}`;
-}
 const fileName = (id, title, end) => `${id} ${title.replace(/[\u0000-\u001f\u007f/\\:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 60).replace(/[ .]+$/, "")}`.trim() + end;
 const modified = (file) => { try {
     return statSync(file).mtimeMs;
@@ -93,14 +80,11 @@ catch {
 export class LogWriter {
     store;
     paths;
-    recorded;
     dir;
     writing = new Map();
-    /** `recorded` gives an AGY thread's history from the project's own records, and nothing for a Pi thread. */
-    constructor(store, paths, recorded = () => undefined) {
+    constructor(store, paths) {
         this.store = store;
         this.paths = paths;
-        this.recorded = recorded;
         this.dir = path.join(paths.dir, "logs");
     }
     thread(id) {
@@ -128,8 +112,7 @@ export class LogWriter {
         const file = path.join(this.dir, fileName(t.id, t.title, ".md"));
         const saved = modified(t.session_file);
         // Written after the last change to the session: nothing to add.
-        const agy = this.recorded(t.id);
-        if (saved && !agy && modified(file) > saved)
+        if (saved && modified(file) > saved)
             return file;
         const temporary = `${file}.${process.pid}.tmp`;
         const out = createWriteStream(temporary, { mode: 0o600 });
@@ -139,14 +122,9 @@ export class LogWriter {
             await Promise.race([once(out, "drain"), failed]); };
         try {
             await put(`# ${t.id} · ${plain(t.title)}`);
-            await put([`- Folder: ${t.cwd}`, `- Started: ${when(t.created_at)}`, `- Copied: ${when(Date.now())}. This is a copy; open the log again to update it.`, agy ? "- AGY keeps its own session. This log has the messages, replies and questions that passed through Projects." : `- Full session: ${t.session_file}`].join("\n"));
-            if (agy)
-                for (const item of agy)
-                    await put(itemToMarkdown(item));
-            if (!saved) {
-                if (!agy)
-                    await put("*This thread has not run yet.*");
-            }
+            await put([`- Folder: ${t.cwd}`, `- Started: ${when(t.created_at)}`, `- Copied: ${when(Date.now())}. This is a copy; open the log again to update it.`, `- Full session: ${t.session_file}`].join("\n"));
+            if (!saved)
+                await put("*This thread has no saved session.*");
             else
                 for await (const line of createInterface({ input: createReadStream(t.session_file, "utf8"), crlfDelay: Infinity })) {
                     // The last line of a running session can be half written.

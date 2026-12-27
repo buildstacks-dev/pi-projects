@@ -1,7 +1,6 @@
 import { closeSync, chmodSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
 import { createServer, connect } from "node:net";
 import path from "node:path";
-import { isAgy } from "../config/agy.js";
 import { ensureProjectDirs, projectPaths } from "../config/paths.js";
 import { pidAlive } from "../db/index-db.js";
 import { Store } from "../db/store.js";
@@ -9,7 +8,6 @@ import { formatSystem } from "../protocol/relay.js";
 import { LineDecoder, PROTOCOL, VERSION, WireError } from "../protocol/wire.js";
 import { RexReconciler } from "../rex/reconciler.js";
 import { createRepo, firstCommitProblem, inspectRepo, previewFirstCommit } from "../git/worktrees.js";
-import { recoverAgy } from "./agy-worker.js";
 import { checkedPath, stageArtifact } from "./artifacts.js";
 import { allowedRoots, DEFAULT_TIMINGS, threadRoots } from "./core.js";
 import { JobManager } from "./jobs.js";
@@ -69,19 +67,11 @@ export class Daemon {
                 hasDetailedViewer: (threadId) => [...this.clients].some((c) => c.detailed.has(threadId)),
                 wake: () => this.scheduler?.wake(),
                 prepareFolder: async (threadId) => { await this.worktrees.ready(threadId); return this.worktrees.workerEnv(threadId); },
-                agyContext: (threadId) => {
-                    let instructions = "";
-                    try {
-                        instructions = readFileSync(this.paths.instructions, "utf8").slice(0, 16_384);
-                    }
-                    catch { }
-                    return { instructions, worktree: this.worktrees.describe(threadId, false) };
-                },
             };
             this.router = new Router(core);
             this.runner = new WorkerRunner(core, this.router);
             this.jobs = new JobManager(core, this.router);
-            this.logs = new LogWriter(this.store, this.paths, (threadId) => isAgy(this.store.threadRow(threadId).model ?? this.store.projectRow().default_model) ? this.router.timeline(threadId, 1000) : undefined);
+            this.logs = new LogWriter(this.store, this.paths);
             this.worktrees = new WorktreeManager(core, this.router, this.runner);
             this.router.worktreeChoice = (threadId, answer) => this.worktrees.choose(threadId, parseAction(answer));
             this.rex = new RexReconciler({
@@ -175,7 +165,6 @@ export class Daemon {
                 if (store.threadRow(run.thread_id).state !== "resolved")
                     store.setThreadState(run.thread_id, "interrupted", { error: "The supervisor stopped during this run." });
             }
-            recoverAgy(store);
             for (const thread of store.all("SELECT id, state FROM threads WHERE state IN ('running','stopping')"))
                 store.setThreadState(thread.id, thread.state === "stopping" ? "stopped" : "interrupted");
             for (const d of store.pendingDecisions())
@@ -359,8 +348,7 @@ export class Daemon {
                 return router.recordMessage({ author: b.author, text: String(b.text ?? ""), images: b.images });
             }
             case "start_task": {
-                const noEffort = !!b.thinkingLevel && isAgy(b.model || store.projectRow().default_model);
-                return { ...router.startTask(b, git.repo ? (id, title, cwd) => this.worktrees.plan(id, title, cwd, git.repo) : undefined), worktree: !!git.repo, ...(noEffort ? { noEffort } : {}) };
+                return { ...router.startTask(b, git.repo ? (id, title, cwd) => this.worktrees.plan(id, title, cwd, git.repo) : undefined), worktree: !!git.repo };
             }
             case "check_worktree": return inspectRepo(this.taskFolder(b.cwd)).then(async (repo) => {
                 const preview = repo.state === "ready" ? null : await previewFirstCommit(repo.root);
@@ -426,12 +414,6 @@ export class Daemon {
                 if (!LEVELS.includes(level))
                     throw new WireError("BAD_REQUEST", `Unknown thinking level ${level}`);
                 const busy = this.runner.isBusy(thread.id);
-                const fallback = store.projectRow().default_model;
-                const agy = isAgy(model ?? fallback);
-                if (agy && b.thinkingLevel && !b.model)
-                    throw new WireError("BAD_REQUEST", `${thread.id} runs on AGY, which has no separate effort setting. Choose another agy/ model instead`);
-                if (busy && ((thread.model ?? fallback)?.startsWith("agy/") || (model ?? fallback)?.startsWith("agy/")))
-                    throw new WireError("BAD_REQUEST", "Stop the thread before changing to or from an AGY session");
                 store.run("UPDATE threads SET model=?, thinking_level=?, rev=rev+1 WHERE id=?", model, level, thread.id);
                 const again = !busy && b.retry === true && ["failed", "interrupted", "stopped"].includes(thread.state);
                 if (again)
@@ -439,7 +421,7 @@ export class Daemon {
                 store.emit("thread_model_changed", thread.id, { model, thinkingLevel: level });
                 store.after(() => this.runner.reconfigure(thread.id));
                 return {
-                    threadId: thread.id, title: thread.title, model: model ?? store.projectRow().default_model ?? "Pi's default", thinkingLevel: agy ? "AGY has no separate effort setting" : level,
+                    threadId: thread.id, title: thread.title, model: model ?? store.projectRow().default_model ?? "Pi's default", thinkingLevel: level,
                     applies: again ? "now, and the thread is running again" : busy ? "from its next step" : "the next time it runs",
                 };
             }
@@ -481,7 +463,7 @@ export class Daemon {
                     store.run("UPDATE projects SET max_concurrent_workers=? WHERE id=?", n, store.projectId);
                 }
                 if (b.defaultModel !== undefined)
-                    this.setDefaultModel(b.defaultModel);
+                    store.run("UPDATE projects SET default_model=?, updated_at=? WHERE id=?", modelName(b.defaultModel), Date.now(), store.projectId);
                 store.emit("project_updated", null, {});
                 return { defaultModel: store.projectRow().default_model };
             }
@@ -508,24 +490,6 @@ export class Daemon {
             }
             default: throw new WireError("BAD_REQUEST", `Unknown operation ${op}`);
         }
-    }
-    /** The model of threads that name none. Null leaves AGY and goes back to the Pi model used before. */
-    setDefaultModel(value) {
-        const { store } = this;
-        const old = store.projectRow().default_model;
-        const next = value === null ? (isAgy(old) ? store.state("pi_default_model") || null : old) : modelName(value);
-        if (next === old)
-            return;
-        // A thread cannot move between Pi and AGY without losing its conversation, so existing threads keep what they have.
-        if (isAgy(old) !== isAgy(next)) {
-            if (old)
-                store.run("UPDATE threads SET model=?, rev=rev+1 WHERE model IS NULL", old);
-            else if (store.get("SELECT 1 AS x FROM threads WHERE model IS NULL"))
-                throw new WireError("BAD_REQUEST", "This project has no recorded Pi model for its existing threads, so its default cannot change to AGY. Choose AGY for each thread instead");
-            if (isAgy(next))
-                store.setState("pi_default_model", old ?? "");
-        }
-        store.run("UPDATE projects SET default_model=?, updated_at=? WHERE id=?", next, Date.now(), store.projectId);
     }
     closeViewers(which = () => true) {
         for (const c of this.clients)

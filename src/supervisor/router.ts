@@ -1,4 +1,3 @@
-import type { Decision as AcpDecision } from "#agy-client";
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import {
@@ -315,9 +314,8 @@ export class Router {
    */
   answerDecision(b: Row, role: "coordinator" | "viewer", answerDialog: (decision: Row, response: Row) => void): Row {
     const decision = this.pending(b.decisionId);
-    const acp = decision.source === "rpc_ui" && decision.rpc_method === "acp_permission";
     const outcome = b.outcome;
-    if (!["approved", "declined", "answered"].includes(outcome) && !(acp && outcome === "dismissed"))
+    if (!["approved", "declined", "answered"].includes(outcome))
       throw new WireError("BAD_REQUEST", "outcome must be approved, declined or answered");
     const answer = text(b.answer, "answer", decision.source === "rpc_ui" ? 100_000 : 1000);
     const direct = role === "viewer";
@@ -330,10 +328,6 @@ export class Router {
       if (source === "worktree") {
         if (!/^\s*(merge|keep|discard)\b/i.test(answer)) throw new WireError("BAD_REQUEST", "answer must be Merge, Keep or Discard. If the user wants more work first, send their message to the thread with route_message instead");
         if (!/^\s*keep\b/i.test(answer)) this.requireApproval(decision, message, worktreeWords(answer), answer, b.confirmed);
-      }
-      else if (acp) {
-        dialogResponse(decision, outcome, answer);
-        if (outcome === "approved") this.requireApproval(decision, message, [...YES, "allow once", "allow_once"], "allow this AGY action once", b.confirmed);
       }
       else if (source === "rpc_ui" ? outcome !== "declined" : outcome === "approved") {
         if (source === "rpc_ui" && method !== "confirm") dialogResponse(decision, outcome, answer); // Refuse an unusable answer before asking.
@@ -470,15 +464,6 @@ export function permissionChoice(label: string): "allow" | "reject" | "conflict"
 
 /** Translates an interpreted answer into the exact value a paused Pi dialog accepts. */
 export function dialogResponse(decision: Row, outcome: string, answer: string): Row {
-  if (decision.rpc_method === "acp_permission") {
-    // Only exact outcome/choice pairs are valid. Neither labels nor the option order carry authority.
-    let acp: AcpDecision;
-    if (outcome === "approved" && answer === "allow_once") acp = { outcome, choice: answer };
-    else if (outcome === "declined" && answer === "reject_once") acp = { outcome, choice: answer };
-    else if (outcome === "dismissed" && answer === "dismissed") acp = { outcome };
-    else throw new WireError("BAD_REQUEST", "Use approved/allow_once, declined/reject_once or dismissed/dismissed for AGY permissions");
-    return { acp };
-  }
   if (decision.rpc_method === "confirm") {
     if (outcome === "answered") throw new WireError("BAD_REQUEST", "This is a yes/no dialog: use outcome approved or declined");
     return { confirmed: outcome === "approved" };

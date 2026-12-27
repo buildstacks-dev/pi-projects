@@ -1,16 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { isAgy } from "../config/agy.js";
 import { isInside, realOrSelf } from "../config/paths.js";
 import { formatSystem } from "../protocol/relay.js";
-import { AgyWorker, agyKey, introduction, unconfirmed } from "./agy-worker.js";
 import { type Core, validateScratch } from "./core.js";
 import { permissionChoice, type Router } from "./router.js";
 import { ScreenLock } from "./screen-lock.js";
 import { RpcWorkerProcess } from "./rpc-process.js";
 import { workerEnv } from "./util.js";
-import { worktreeOf } from "./worktree-manager.js";
 
 type Row = Record<string, any>;
 const DIALOGS = ["confirm", "select", "input", "editor"];
@@ -24,8 +21,6 @@ export interface StreamItem { kind: "text" | "thinking" | "tool" | "status"; id:
 class Worker {
   readonly token = randomBytes(24).toString("hex");
   proc!: RpcWorkerProcess;
-  agy?: AgyWorker;
-  retiring?: Promise<void>;
   model: string | null = null;
   thinking: string | null = null;
   /** Holds a concurrency slot: a run is starting, running, or paused on a dialog. */
@@ -81,7 +76,7 @@ export class WorkerRunner {
     const paused = active.filter((w) => this.paused(w)).length;
     return active.length - Math.min(paused, cap);
   }
-  processCount(): number { return [...this.workers.values()].filter((w) => !w.retiring).length; }
+  processCount(): number { return this.workers.size; }
   isActive(threadId: string): boolean { return !!this.workers.get(threadId)?.active; }
   canAccept(threadId: string): boolean { const w = this.workers.get(threadId); return !!w?.active && !w.configuring && !w.settling && !w.stopping && !!w.proc; }
   isBusy(threadId: string): boolean { const w = this.workers.get(threadId); return !!w && (w.active || w.settling || w.stopping); }
@@ -90,14 +85,12 @@ export class WorkerRunner {
   /** Frees a slot by ending the process that has been idle longest. Its session file and jobs are untouched. */
   evictIdle(except: string): boolean {
     const idle = [...this.workers.values()].filter((w) => !w.active && !w.settling && !w.stopping && w.threadId !== except)
-      // An AGY session cannot be restored later, so it goes last.
-      .sort((a, b) => Number(!!a.agy) - Number(!!b.agy) || a.idleSince - b.idleSince)[0];
+      .sort((a, b) => a.idleSince - b.idleSince)[0];
     if (!idle) return false;
     void this.end(idle);
     return true;
   }
   private end(w: Worker): Promise<void> {
-    if (w.agy) return this.retireAgy(w, "release");
     w.dying = true;
     if (this.workers.get(w.threadId) === w) this.workers.delete(w.threadId);
     this.store.run("DELETE FROM worker_processes WHERE thread_id=?", w.threadId);
@@ -112,17 +105,12 @@ export class WorkerRunner {
   async release(threadId: string): Promise<void> {
     const w = this.workers.get(threadId);
     if (w) await this.end(w);
-    if (this.store.state(agyKey(threadId))) throw new Error(unconfirmed);
   }
 
   // Starting and sending ----------------------------------------------------------------------------------------------------
   /** Begins a run for a resting thread. The scheduler has already checked for a free slot. */
   launch(threadId: string): void {
     let w = this.workers.get(threadId);
-    const model: string | null = this.store.threadRow(threadId)!.model ?? this.store.projectRow().default_model;
-    const agy = isAgy(model);
-    // Never reconfigure Pi into AGY, or reuse an ACP session for a different model.
-    if (w && (w.agy ? w.agy.model !== model : agy)) { void this.end(w); return; }
     const fresh = !w;
     if (!w) this.workers.set(threadId, w = new Worker(threadId));
     w.active = true;
@@ -132,22 +120,6 @@ export class WorkerRunner {
       this.beginRun(worker, "starting");
       this.store.setThreadState(threadId, "running");
     });
-    if (fresh && this.store.state(agyKey(threadId))) { this.fail(worker, unconfirmed); return; }
-    if (agy && model) {
-      worker.agy ??= new AgyWorker(this.core, this.router, threadId, model, (item, append) => {
-        if (worker.stopping) return;
-        this.live(worker, item, append);
-        const type = item.kind === "text" ? "stream_text_delta" : item.kind === "thinking" ? "stream_thinking_delta" : item.done ? "stream_tool_end" : "stream_tool_update";
-        this.core.ephemeral(threadId, { type, item, append });
-      }, (text) => this.postUpdate(threadId, worker.runId, { text, notifyProjectChat: true }));
-      void this.runAgy(worker, fresh).catch((error: Error) => {
-        if (worker.stopping) return;
-        const partial = worker.agy!.takeReply();
-        if (partial) this.postUpdate(threadId, worker.runId, { text: `${partial}\n\n*(AGY stopped before it finished this reply.)*`, notifyProjectChat: true });
-        void this.retireAgy(worker, "failure", error.message);
-      });
-      return;
-    }
     void (async () => {
       if (fresh) await this.boot(worker);
       else validateScratch(this.store, this.store.threadRow(threadId)!); // Revalidate before reusing an idle process.
@@ -159,47 +131,6 @@ export class WorkerRunner {
       const detail = worker.proc?.stderrTail.trim();
       this.fail(worker, detail && !error.message.includes(detail) ? `${error.message}\n${detail.slice(-800)}` : error.message);
     });
-  }
-
-  /** ACP prompts are serial. Leave later deliveries queued; the scheduler sends them after end_turn. */
-  private async runAgy(w: Worker, fresh: boolean): Promise<void> {
-    const { threadId, agy } = w;
-    if (fresh) {
-      await this.exiting.get(threadId);
-      if (w.stopping) return;
-      await this.core.prepareFolder(threadId); // Never forward worker environment, tokens or the socket.
-      if (w.stopping) return;
-    }
-    const thread = this.store.threadRow(threadId)!;
-    validateScratch(this.store, thread);
-    const row = this.store.get("SELECT * FROM deliveries WHERE thread_id=? AND status='queued' ORDER BY created_at,id LIMIT 1", threadId);
-    if (!row) throw new Error("No queued AGY prompt");
-    const { message, images } = this.router.compose(row);
-    let prompt = message;
-    if (fresh) {
-      const earlier = !!this.store.get("SELECT 1 AS x FROM deliveries WHERE thread_id=? AND status='applied'", threadId);
-      const retry = row.origin === "system" && row.routing_reason === "retry";
-      const history = retry ? this.router.earlier(threadId, true) : "";
-      this.store.setState(`notice:${threadId}`, !earlier ? "" : retry ? "New AGY session. It was sent this thread's earlier messages, not AGY's replies."
-        : "New AGY session. AGY does not remember this thread's earlier messages.");
-      prompt = [introduction({ earlier, ...this.core.agyContext(threadId) }), history, message].filter(Boolean).join("\n\n");
-      const wt = worktreeOf(thread);
-      const worktree = wt && (wt.status === "ready" || wt.status === "kept") ? { root: wt.path, repo: wt.repo } : undefined;
-      await agy!.start(w.runId!, thread.cwd, worktree);
-    }
-    if (images.length) {
-      prompt += `\n\n(${images.length} attached image(s) could not be sent to you. Say so if you need them.)`;
-      this.postUpdate(threadId, w.runId, { text: `AGY threads take text only, so ${images.length} attached image(s) were not sent to it.`, notifyProjectChat: true });
-    }
-    if (w.stopping) return;
-    if (agy!.task.status().phase !== "ready") throw new Error("AGY session ended; restart with a new task description");
-    w.configuring = false;
-    this.store.tx(() => {
-      this.store.run("UPDATE runs SET status='running' WHERE id=?", w.runId);
-      this.applied(w, message);
-    });
-    w.lastText = await agy!.prompt(w.runId!, prompt) || "AGY finished without a written reply.";
-    if (!w.stopping) await this.settle(w, false);
   }
 
   private async boot(w: Worker): Promise<void> {
@@ -231,10 +162,12 @@ export class WorkerRunner {
     for (;;) {
       const thread = this.store.threadRow(w.threadId)!;
       const model: string | null = thread.model ?? this.store.projectRow().default_model;
-      if (isAgy(model)) throw new Error("AGY requires a separate ACP session");
       if (model && model !== w.model) {
         const slash = model.indexOf("/");
-        await w.proc.send({ type: "set_model", provider: model.slice(0, slash), modelId: model.slice(slash + 1) });
+        await w.proc.send({ type: "set_model", provider: model.slice(0, slash), modelId: model.slice(slash + 1) }).catch((error: Error) => {
+          if (w.proc.exited) throw error;
+          throw new Error(`Model ${model} is not available (${error.message}). Use /retry ${w.threadId} --model <provider/id>${thread.model ? "" : ", or /project model <provider/id> to change the project's default"}.`);
+        });
         w.model = model;
         w.thinking = null;
       } else if (thread.thinking_level !== w.thinking) {
@@ -246,7 +179,7 @@ export class WorkerRunner {
   /** Applies a changed model or effort to a running worker. Pi uses it from the next model call. Resting threads get it when they start. */
   reconfigure(threadId: string): void {
     const w = this.workers.get(threadId);
-    if (!w?.active || w.agy || w.configuring || w.dying || w.stopping) return;
+    if (!w?.active || w.configuring || w.dying || w.stopping) return;
     w.sendChain = w.sendChain.then(() => this.configure(w)).catch((error: Error) => {
       this.core.log.write(`${threadId}: model change: ${error.message}`);
       if (!w.dying && !w.stopping && !w.proc.exited) this.fail(w, `Could not change the model: ${error.message}`);
@@ -287,7 +220,7 @@ export class WorkerRunner {
   private async deliver(w: Worker, row: Row): Promise<void> {
     if (w.dying || w.stopping || this.store.get("SELECT status FROM deliveries WHERE id=?", row.id)?.status !== "queued") return;
     const { message: text, images } = this.router.compose(row);
-    // No session yet, although the thread has worked before: it was an AGY thread, or it stopped before Pi saved anything.
+    // No session yet, although the thread has worked before: it stopped before Pi saved anything, or ran without Pi in an older version.
     const history = !w.greeted && row.origin !== "task" && !existsSync(this.store.threadRow(w.threadId)!.session_file)
       ? this.router.earlier(w.threadId, row.origin === "system" && row.routing_reason === "retry") : "";
     w.greeted = true;
@@ -345,7 +278,7 @@ export class WorkerRunner {
   private async settle(w: Worker, aborted: boolean): Promise<void> {
     if (w.stopping || w.dying || w.settling) return;
     w.settling = true;
-    const stats = w.agy ? undefined : await w.proc.send({ type: "get_session_stats" }, 10_000).catch(() => undefined);
+    const stats = await w.proc.send({ type: "get_session_stats" }, 10_000).catch(() => undefined);
     w.settling = false;
     if (w.stopping || w.dying) return;
     if (w.restarted) {
@@ -383,7 +316,7 @@ export class WorkerRunner {
     const runId = w.runId;
     this.endRun(w, aborted ? "aborted" : failure ? "failed" : "settled", failure, stats);
     if (!failure && run && run.channel_actions === 0 && w.lastText.trim())
-      this.postUpdate(w.threadId, runId, { text: clip(w.lastText.trim(), 6000), notifyProjectChat: true, fallback: !w.agy });
+      this.postUpdate(w.threadId, runId, { text: clip(w.lastText.trim(), 6000), notifyProjectChat: true, fallback: true });
     return failure;
   }
   postUpdate(threadId: string, runId: string | null, u: { text: string; notifyProjectChat: boolean; artifactIds?: string[]; fallback?: boolean }): string {
@@ -530,11 +463,6 @@ export class WorkerRunner {
     const wire = this.wireDialogs.get(decision.rpc_request_id);
     if (wire) { wire(response); return; }
     const worker = this.workers.get(decision.thread_id);
-    if (decision.rpc_method === "acp_permission") {
-      if (worker?.agy && worker.runId === decision.run_id && !worker.stopping)
-        worker.agy.task.respond(decision.rpc_request_id, response.acp);
-      return;
-    }
     worker?.proc?.write({ type: "extension_ui_response", id: decision.rpc_request_id, ...response });
   }
 
@@ -578,38 +506,6 @@ export class WorkerRunner {
   }
 
   // Stopping -------------------------------------------------------------------------------------------------------------------------
-  /** Hold the worker until the client's watchdog has acknowledged the entire group is gone. */
-  private retireAgy(w: Worker, reason: "release" | "stop" | "resolve" | "shutdown" | "failure", failure?: string): Promise<void> {
-    if (w.retiring) return w.retiring;
-    w.stopping = true;
-    const { threadId } = w;
-    this.store.tx(() => this.dropDialogs(threadId));
-    return w.retiring = (async () => {
-      try { await w.agy!.dispose(reason === "stop" || reason === "resolve"); }
-      catch { failure = unconfirmed; }
-      failure ??= w.agy!.task.status().violation;
-      this.store.tx(() => {
-        const resolved = this.store.threadRow(threadId)!.state === "resolved";
-        if (failure) {
-          this.core.log.write(`${threadId} failed: ${failure}`);
-          if (!w.runId && failure === unconfirmed)
-            this.store.run("UPDATE runs SET status='failed', stop_reason=? WHERE id=?", failure, this.store.state(agyKey(threadId)) ?? null);
-          this.endRun(w, "failed", failure);
-          this.store.setThreadState(threadId, "failed", { error: failure });
-        } else if (reason === "stop" || reason === "resolve") {
-          this.endRun(w, "aborted", "stopped");
-          if (reason === "stop" && !resolved) this.store.setThreadState(threadId, "stopped");
-        } else if (w.active) {
-          const message = reason === "shutdown" ? "The supervisor shut down." : "AGY session ended.";
-          this.endRun(w, "interrupted", message);
-          if (!resolved) this.store.setThreadState(threadId, "interrupted", { error: message });
-        }
-      });
-      this.workers.delete(threadId);
-      this.core.wake();
-    })();
-  }
-
   /** Ends the current run and the process. `final` is the state the thread rests in afterwards. */
   async stop(threadId: string, final: "stopped" | "resolved"): Promise<void> {
     const w = this.workers.get(threadId);
@@ -627,16 +523,15 @@ export class WorkerRunner {
       this.store.tx(finish);
       return;
     }
-    if (w.stopping) return w.retiring;
+    if (w.stopping) return;
     w.stopping = true;
     const wasActive = w.active;
     const dialogs = this.store.pendingDecisions(threadId).filter((d) => d.source === "rpc_ui");
     this.store.tx(() => {
-      if ((wasActive || w.agy) && final === "stopped") this.store.setThreadState(threadId, "stopping");
+      if (wasActive && final === "stopped") this.store.setThreadState(threadId, "stopping");
       for (const d of dialogs) this.router.cancelDecision(d.id);
       cancel();
     });
-    if (w.agy) return this.retireAgy(w, final === "resolved" ? "resolve" : "stop");
     let stats: any;
     if (wasActive && w.proc && !w.proc.exited) {
       const grace = this.core.timings.stopGraceMs;
@@ -654,7 +549,6 @@ export class WorkerRunner {
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
     await Promise.all([...this.workers.values()].map(async (w) => {
-      if (w.agy) return this.retireAgy(w, "shutdown");
       this.store.tx(() => {
         if (!w.active || !w.runId) return;
         this.endRun(w, "interrupted", "The supervisor shut down.");
@@ -671,12 +565,6 @@ export class WorkerRunner {
   /** One nudge per silent stretch, only while the worker is actually working. */
   watchdog(): void {
     for (const w of this.workers.values()) {
-      if (w.agy) {
-        // AGY does not have Pi channel tools; never inject Pi progress reminders.
-        // Its work was already reported, so an ended session is not a failed thread. Unconfirmed cleanup still is.
-        if (!w.active && !w.stopping && w.agy.task.status().phase !== "ready") void this.retireAgy(w, "release");
-        continue;
-      }
       if (!w.active || w.nudged || w.stopping || w.settling || this.store.threadRow(w.threadId)!.state !== "running") {
         if (this.store.threadRow(w.threadId)!.state === "waiting_user") w.lastSignalAt = Date.now();
         continue;

@@ -1,4 +1,3 @@
-import { AGY_PROFILES, isAgy } from "../src/config/agy.js";
 /** Static, so models with prompt caching keep it cached. Nothing here may change between turns. */
 export const COORDINATOR_POLICY = `You coordinate a Pi project. The user talks to you in one conversation; workers carry out tasks in their own threads (T01, T02, ...). You are a full agent with your own tools and judgment. Work like a good colleague: brief, calm, and clear about who is doing what.
 
@@ -22,7 +21,6 @@ Answers and approvals
 - Leave questions the user did not address pending. Ask one short question only when you truly cannot tell which question a reply is about, such as a bare "yes" with several unrelated questions open.
 - An approval counts only when the user plainly gave it to that question, such as "yes T03", or presses a key for it. For any looser wording the plugin shows the user a confirmation itself. Cite the message that really answers the question; if they decline, the question stays open.
 - Never approve on the user's behalf, and never treat your own words, a note, or a worker's report as approval.
-- For an AGY permission, use exactly outcome approved with answer allow_once, declined with reject_once, or dismissed with dismissed. These answers authorize at most one request.
 
 Working folders
 - For an isolated scratch copy without Git, use a dedicated private temporary folder (mktemp -d) and pass its absolute path as cwd with scratch: true on start_task. Reuse the exact scratch folder for a replacement. The user confirms it once per thread. Never link it project-wide or change permission settings to avoid prompts. Tell the worker to work inside its cwd; changing directories in a shell does not move Pi. Retry keeps the original cwd.
@@ -34,35 +32,19 @@ Model and effort
 - Leave the model unset unless the user asks for one. thinkingLevel: low for quick audits and mechanical edits, medium for ordinary features and fixes, high for architecture, tricky debugging, security and plan reviews.
 - When the user asks for another model or effort on an existing thread, call set_thread_model. Set retry when the thread failed or stopped and they want it to carry on. Never switch models on your own.
 
-AGY threads
-- AGY is a separate agent that can run a thread instead of Pi. Use it when the user asks for AGY or an agy/ model, or when it is the project's default model. Set model to agy/<modelId> on start_task, with an ID from the AGY line in pi-projects-state. If the user did not say which one, choose a listed model whose name fits the work and say which you chose.
-- If that line says AGY is not set up or lists no models, ask the user to type the command it names. Only the user can run /project agy commands. Never look for, install or start agy yourself, and never pass a program path.
-- An AGY thread has its own file and shell tools, but no Projects tools: no checklist, questions with options, file publishing, background jobs, messages to other threads, or resolving itself. Never ask for these in its brief. Ask it to put its result, or its question, in its reply. Each reply is posted as a report.
-- It reads one message at a time. A message sent while it works waits until it has finished; to change course now, the user stops the thread. It takes text only, no images, and has no thinkingLevel.
-- When it has finished and the user is satisfied, call resolve_task yourself.
-- A new session remembers nothing. One starts after a stop, a failure, a model change or a project restart. A retry sends the thread's earlier messages again. For any other message to such a thread, cite the original messages and put the needed background in coordinatorNote.
-- The AGY line says when AGY must ask the user. Never say that it asks before every edit unless the line says so, and never suggest that it cannot act without asking. If a thread failed because AGY acted without asking, tell the user to check the result, and retry only if they ask. AGY's permission questions go to the user. Never replace a failed AGY thread with a Pi one unless the user asks.
-
 Reports
 - Worker reports appear as cards the user can already read. Do not repeat them. Add something only when it helps, such as combining several results or explaining a failure.
 - Save lasting decisions and facts with update_memory. Add files the user mentions with attach_context.`;
-function agyLine(agy) {
-    if (agy.problem)
-        return `AGY: not ready. ${agy.problem}`;
-    const asks = agy.setup ? `\nAGY permissions: ${AGY_PROFILES[agy.setup.permissions].label}. ${AGY_PROFILES[agy.setup.permissions].text}` : "";
-    return (agy.models.length ? `AGY models: ${agy.models.map((id) => `agy/${id}`).join(", ")}` : "AGY: set up, but its models have not been listed. The user can run /project agy models.") + asks;
-}
-export function stateSection(s, agy) {
+export function stateSection(s) {
     const lines = [];
     lines.push(`Project: ${s.project.name}${s.project.goal ? ` — ${s.project.goal}` : ""}`);
     lines.push(`Folders: ${[s.project.workspaceRoot, ...s.project.allowedRoots].join(", ")}`);
-    lines.push(`Default model: ${s.project.defaultModel ?? "Pi's default"}${isAgy(s.project.defaultModel) ? "" : ` (${s.project.defaultThinking})`}`);
-    lines.push(agyLine(agy));
+    lines.push(`Default model: ${s.project.defaultModel ?? "Pi's default"} (${s.project.defaultThinking})`);
     const open = s.threads.filter((t) => t.state !== "resolved");
     const resolved = s.threads.filter((t) => t.state === "resolved").slice(-10);
     lines.push("", open.length ? "Open threads:" : "No open threads.");
     for (const t of open) {
-        const extra = [t.model, isAgy(t.model ?? s.project.defaultModel) ? null : t.thinkingLevel, t.worktree ? `worktree on ${t.worktree.branch} (${t.worktree.status})` : t.cwd === s.project.workspaceRoot ? null : t.cwd, t.state === "running" && t.liveSubtitle && `now: ${t.liveSubtitle}`,
+        const extra = [t.model, t.thinkingLevel, t.worktree ? `worktree on ${t.worktree.branch} (${t.worktree.status})` : t.cwd === s.project.workspaceRoot ? null : t.cwd, t.state === "running" && t.liveSubtitle && `now: ${t.liveSubtitle}`,
             t.runningJobs ? `${t.runningJobs} running job(s)` : null, t.dependsOn.length ? `after ${t.dependsOn.join(", ")}` : null, t.lastError && `error: ${t.lastError.slice(0, 160)}`];
         lines.push(`- ${t.id} · ${t.title} · ${t.state} · ${extra.filter(Boolean).join(" · ")}`);
     }
@@ -92,15 +74,9 @@ export const HELP = `Pi Projects
 /project status               Summary of threads, questions and jobs
 /project close                Stop workers and leave the project
 /project archive              Close the project and set it aside, so this folder can start a new one
-/project agy                  Show the AGY setup and its models
-/project agy setup [path]     Choose the installed agy program and when it must ask you
-/project agy models           Start agy briefly to list its models. Sends no prompt
-/project agy default [id|off] Use an AGY model for new threads, or go back to the Pi model
-/project agy remove           Take the Projects entry out of AGY's hooks file. AGY cannot start until the next setup
-/newtask [--worktree] [--agy | --model <provider/id>] <brief>
-                              Start a thread directly, with --worktree on its own branch and copy of the files,
-                              with --agy on an AGY model you pick
-/agy-start [id], /agy <text>  Talk to AGY in this Pi session, outside any thread. Also /agy-status, /agy-cancel, /agy-stop
+/project model [provider/id]  Show or change the model of threads that do not name one
+/newtask [--worktree] [--model <provider/id>] <brief>
+                              Start a thread directly, with --worktree on its own branch and copy of the files
 /worktree T12 [merge|keep|discard]  Finish a thread's worktree
 /to T12 <message>             Message a thread directly (or type @T12 <message>)
 /stop-task T12 [--jobs]       Stop a run, and with --jobs its background jobs
@@ -117,8 +93,6 @@ Known limits
 - Two threads run at once by default. Idle worker processes end when another thread needs the slot; their jobs continue.
 - Threads share the project's files. Ask for a worktree to give a thread its own copy. It starts from the last commit, so uncommitted changes are not in it.
 - A worktree gets copies of .env files, of files listed in .worktreeinclude and, where the disk can clone them, node_modules. The thread installs anything else it needs.
-- An AGY thread shows no checklist, effort or cost, and takes text only. After a stop or restart it remembers nothing; /retry sends it the thread's earlier messages again.
-- AGY asks before edits only if you chose that in /project agy setup. If it acts without a needed question, its session ends, but only after the fact.
 - A thread cannot show an extension that draws its own screen, so that step is stopped and you are told. One thread at a time uses the screen or a browser.
 - Outside Rex there are no panes; use /project status.
 - Workers run as you, without a sandbox. The approval rules guide honest agents; they do not contain a malicious one.`;

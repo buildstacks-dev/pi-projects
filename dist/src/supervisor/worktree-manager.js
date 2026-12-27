@@ -93,7 +93,7 @@ export class WorktreeManager {
         return present(w) ? authorIfMissing(w.path) : {};
     }
     /** What the worker has to know about its folder. */
-    describe(threadId, tools = true) {
+    describe(threadId) {
         const w = this.read(threadId);
         if (!w)
             return "";
@@ -104,10 +104,8 @@ export class WorktreeManager {
             w.copied.length ? `- Copied from the user's folder because Git ignores them: ${some(w.copied, 12)}.` : "",
             w.left.length ? `- Ignored files that are not here: ${some(w.left, 12)}. Create or install what you need, such as dependencies.` : "",
             w.submodules ? "- Submodules are empty here. Run git submodule update --init if you need them." : "",
-            ...(tools ? [
-                "- When the work and its checks are complete, commit everything and call resolve_self. The user is then asked whether to merge, keep or discard the branch. You do not have to ask.",
-                "- If the user answers that question directly to you, call close_decision with outcome answered and the answer Merge, Keep or Discard.",
-            ] : ["- When the work and its checks are complete, commit everything and say so. The user decides separately whether to merge, keep or discard the branch."]),
+            "- When the work and its checks are complete, commit everything and call resolve_self. The user is then asked whether to merge, keep or discard the branch. You do not have to ask.",
+            "- If the user answers that question directly to you, call close_decision with outcome answered and the answer Merge, Keep or Discard.",
         ].filter(Boolean).join("\n");
     }
     // Asking ----------------------------------------------------------------------------------------------------------------------------

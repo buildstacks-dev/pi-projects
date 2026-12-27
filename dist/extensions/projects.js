@@ -3,9 +3,6 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { getAgentDir, getMarkdownTheme, getPackageDir, SessionManager, } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Markdown, Text, truncateToWidth } from "@earendil-works/pi-tui";
-import agyCommands from "#agy-commands";
-import { AGY_PROFILES, AGY_SETUP, agySettingsFile, checkAgyBinary, findAgy, forgetAgyPermissions, isAgy, knownAgyModels, listAgyModels, resolveAgy, saveAgy, saveAgyModels, } from "../src/config/agy.js";
-import { applyHook, checkHook, checkHookFiles, planHook } from "../src/config/agy-hook.js";
 import { ensureProjectDirs, expandHome, isInside, projectPaths, realOrSelf } from "../src/config/paths.js";
 import { checkRuntime, hostModulesDir, resolvePiBin } from "../src/config/preflight.js";
 import { titleFrom } from "../src/protocol/relay.js";
@@ -33,8 +30,6 @@ export default function piProjectsExtension(pi) {
     // The supervisor and viewers start in other folders, so both paths must be absolute before anything uses them.
     const agentDir = path.resolve(getAgentDir());
     const projectsRoot = process.env.PI_PROJECTS_ROOT ? expandHome(process.env.PI_PROJECTS_ROOT, process.cwd()) : path.join(agentDir, "projects");
-    // /agy-start and its companions, for a plain Pi session. They register commands only; nothing starts until the user types one.
-    agyCommands(pi, async (cwd) => { const { binary, permissions } = resolveAgy(agentDir); await checkHook(permissions, realOrSelf(cwd)); return { binary, permissions }; });
     /** Everything tied to one bound session. Replaced on every session_start and torn down on session_shutdown. */
     class Binding {
         projectId;
@@ -429,7 +424,7 @@ export default function piProjectsExtension(pi) {
         file("project-instructions", paths.instructions);
         file("project-memory", paths.memoryIndex, `Notes are in ${paths.memory}. Read one when its title is relevant.\n`);
         if (b.snapshot)
-            sections["pi-projects-state"] = stateSection(b.snapshot, knownAgyModels(agentDir));
+            sections["pi-projects-state"] = stateSection(b.snapshot);
     });
     // Coordinator tools ------------------------------------------------------------------------------------------------------------------------------
     const TOOL_NAMES = [];
@@ -476,16 +471,6 @@ export default function piProjectsExtension(pi) {
     function checkModel(model, ctx) {
         if (!model)
             return;
-        if (isAgy(model)) {
-            const running = bound?.snapshot?.version;
-            if (running && running !== VERSION)
-                throw new Error(`The project's supervisor still runs version ${running}. It restarts by itself when no thread is working; start the AGY thread after that.`);
-            // The session makes the final check. This catches a wrong ID early, and only when the user has listed the models.
-            const { models } = knownAgyModels(agentDir);
-            if (models.length && !models.includes(model.slice(4)))
-                throw new Error(`${model} is not in the AGY models the user listed: ${models.map((id) => `agy/${id}`).join(", ")}. If it is new, the user can run /project agy models.`);
-            return;
-        }
         const slash = model.indexOf("/");
         const provider = model.slice(0, slash), id = model.slice(slash + 1);
         const known = ctx.scopedModels.length ? ctx.scopedModels.map((s) => s.model) : ctx.modelRegistry.getAvailable();
@@ -527,10 +512,10 @@ export default function piProjectsExtension(pi) {
         cwd: Type.Optional(Type.String({ description: "Directory within workspaceRoot or allowedRoots, or the exact absolute folder for scratch mode" })),
         scratch: Type.Optional(Type.Boolean({ description: "Ask to use an existing private temporary directory as cwd for only this thread. Does not create a copy. Not for worktrees." })),
         thinkingLevel: Type.Optional(StringEnum(thinkingLevels)),
-        model: Type.Optional(Type.String({ description: "Optional provider/modelId override, or agy/<modelId> to run the thread on AGY, with an ID from pi-projects-state" })),
+        model: Type.Optional(Type.String({ description: "Optional provider/modelId override" })),
         artifactIds, dependsOn: Type.Optional(Type.Array(Type.String(), { description: "Thread IDs that must resolve first" })),
         worktree: Type.Optional(Type.Boolean({ description: "Work on a separate branch in its own copy of the files. Only when the user asks for it" })),
-    }), (r) => `Started ${r.threadId} · ${r.title}${r.waitingFor.length ? `, waiting for ${r.waitingFor.join(", ")}` : ""}${r.worktree ? ", in its own worktree" : ""}.${r.noEffort ? " AGY has no separate effort setting, so thinkingLevel was ignored." : ""}`, async (params, ctx) => {
+    }), (r) => `Started ${r.threadId} · ${r.title}${r.waitingFor.length ? `, waiting for ${r.waitingFor.join(", ")}` : ""}${r.worktree ? ", in its own worktree" : ""}.`, async (params, ctx) => {
         checkModel(params.model, ctx);
         if (params.worktree && params.scratch)
             throw new Error("Choose scratch or worktree, not both.");
@@ -545,15 +530,15 @@ export default function piProjectsExtension(pi) {
     }), (r) => (r.duplicate ? r.note : `Sent to ${r.threadId} · ${r.title}.`));
     tool("set_thread_model", "Model", "set_thread_model", "Change the model or effort of an existing thread, when the user asks for it.", Type.Object({
         threadId: Type.String(), userMessageId: Type.String({ description: "The user message that asks for the change" }),
-        model: Type.Optional(Type.String({ description: 'provider/modelId, agy/<modelId>, or "default" for the project default' })),
+        model: Type.Optional(Type.String({ description: 'provider/modelId, or "default" for the project default' })),
         thinkingLevel: Type.Optional(StringEnum(thinkingLevels)),
         retry: Type.Optional(Type.Boolean({ description: "Also run a failed, interrupted or stopped thread again" })),
     }), (r) => `${r.threadId} · ${r.title} uses ${r.model} (${r.thinkingLevel}) ${r.applies}.`, (params, ctx) => { if (params.model !== "default")
         checkModel(params.model, ctx); return params; });
     tool("answer_decision", "Answer", "answer_decision", "Record what the user's reply decided for one pending question and deliver it to the worker.", Type.Object({
         decisionId: Type.String(), userMessageId: Type.String({ description: "The user message that contains the answer" }),
-        outcome: StringEnum(["approved", "declined", "answered", "dismissed"]),
-        answer: Type.String({ maxLength: 1000, description: "What the user decided. For AGY permission only: approved/allow_once, declined/reject_once or dismissed/dismissed." }),
+        outcome: StringEnum(["approved", "declined", "answered"]),
+        answer: Type.String({ maxLength: 1000, description: "What the user decided" }),
     }), (r) => `${r.decisionId} recorded as ${r.outcome} and delivered to ${r.threadId}.${r.note ? ` ${r.note}.` : ""}`);
     tool("finish_worktree", "Worktree", "finish_worktree", "Merge, keep or discard a thread's worktree when the user asks for it and no question about it is open.", Type.Object({
         threadId: Type.String(), action: StringEnum(["merge", "keep", "discard"]), userMessageId: Type.String({ description: "The user message that asks for it" }),
@@ -619,7 +604,7 @@ export default function piProjectsExtension(pi) {
             throw new Error("Name a thread first, for example T12.");
         return [match[1], match[2].trim()];
     };
-    const SUB = ["init", "open", "list", "overview", "add", "goal", "workers", "status", "close", "archive", "agy", "agy setup", "agy models", "agy default", "agy remove", "help"];
+    const SUB = ["init", "open", "list", "overview", "add", "goal", "model", "workers", "status", "close", "archive", "help"];
     command("project", "Manage the Pi project in this conversation", async (args, ctx) => {
         const [, sub = "", rest = ""] = /^(\S*)\s*([\s\S]*)$/.exec(args);
         switch (sub) {
@@ -655,134 +640,27 @@ export default function piProjectsExtension(pi) {
                 await need().client.request("set_project", { goal: rest });
                 notify(ctx, "Goal saved.");
                 return;
+            case "model": {
+                const b = need();
+                if (!rest) {
+                    await refresh(b);
+                    showText(ctx, `Threads that do not name a model use ${b.snapshot.project.defaultModel ?? "Pi's default model"}.`);
+                    return;
+                }
+                checkModel(rest.trim(), ctx);
+                const { defaultModel } = await b.client.request("set_project", { defaultModel: rest.trim() });
+                notify(ctx, `Threads that do not name a model now use ${defaultModel}.`);
+                return;
+            }
             case "workers":
                 await need().client.request("set_project", { maxConcurrentWorkers: Number(rest) });
                 notify(ctx, `Up to ${Number(rest)} threads will run at once.`);
                 return;
-            case "agy": return agy(rest, ctx);
             case "close": return close(ctx);
             case "archive": return close(ctx, true);
             default: throw new Error(`Unknown command: /project ${sub}. Try /project help.`);
         }
     }, (prefix) => { const items = SUB.filter((s) => s.startsWith(prefix) && s !== prefix).map((s) => ({ value: `${s} `, label: s })); return items.length ? items : null; });
-    // AGY setup. These run only when the user types them. The choice is saved for the user, never for a folder.
-    let listing = false;
-    async function agy(args, ctx) {
-        const [, sub = "", rest = ""] = /^(\S*)\s*([\s\S]*)$/.exec(args);
-        switch (sub) {
-            case "":
-                showText(ctx, agyText());
-                return;
-            case "setup": return agySetup(rest.trim().replace(/^(["'])(.*)\1$/, "$2"), ctx);
-            case "models": return agyModels(ctx);
-            case "remove": return agyRemove(ctx);
-            case "default": return agyDefault(rest.trim(), ctx);
-            default: throw new Error("Usage: /project agy [setup [path] | models | default [modelId|off] | remove]");
-        }
-    }
-    function agyText() {
-        const { problem, setup, models, at } = knownAgyModels(agentDir);
-        if (!setup)
-            return `AGY\n  ${problem}`;
-        const fallback = bound?.snapshot?.project.defaultModel, { label, text } = AGY_PROFILES[setup.permissions];
-        let hook = "";
-        try {
-            checkHookFiles();
-        }
-        catch (error) {
-            hook = `\n  Cannot start: ${error.message}`;
-        }
-        return ["AGY", `  Program: ${setup.binary}${setup.source === "environment" ? " (from PI_PROJECTS_AGY_BIN)" : ""}`, `  Permissions: ${label}. ${text}${hook}`,
-            ...(models.length ? [`  Models, listed ${new Date(at).toLocaleString()}:`, ...models.map((id) => `    agy/${id}`)] : ["  Models: not listed yet. Use /project agy models."]),
-            ...(fallback ? [`  This project's default model: ${fallback}`] : []),
-            "", "Start a thread with /newtask --agy <brief>, or ask for AGY in chat."].join("\n");
-    }
-    async function agySetup(typed, ctx) {
-        if (!ctx.hasUI)
-            throw new Error("The AGY setup needs your confirmation, and there is no screen to ask on.");
-        const chosen = typed ? expandHome(typed, ctx.cwd) : findAgy();
-        if (!chosen)
-            throw new Error(`No agy program was found. Install it yourself, then use ${AGY_SETUP} <path>.`);
-        const binary = checkAgyBinary(chosen);
-        const inside = isInside(binary, realOrSelf(ctx.cwd)) ? "\n\nCareful: this file is inside the folder you are working in, so a project could have put it there." : "";
-        const unchanged = () => notify(ctx, "The AGY setup was not changed.");
-        if (!await askFirst(ctx, `Use this AGY program?\n\n${binary}${inside}\n\nProjects starts it for AGY threads and when you list its models. It runs as you, with your AGY sign-in. Next you choose when it must ask you. Projects cannot check where the file came from.`, "No", "Yes"))
-            return unchanged();
-        const profiles = Object.entries(AGY_PROFILES);
-        const picked = await ctx.ui.select(`When must AGY ask you?\n\n${profiles.map(([, p]) => `${p.label}: ${p.text}`).join("\n\n")}\n\nReading files in the folder is not asked about. If AGY reports an action that it had to ask about and did not, Projects ends its session and tells you. That is after the fact and does not undo it. AGY runs as you, without a sandbox.`, ["Cancel", ...profiles.map(([, p]) => p.label)]);
-        const permissions = profiles.find(([, p]) => p.label === picked)?.[0];
-        if (!permissions)
-            return unchanged();
-        const change = planHook();
-        if (change) {
-            if (!await askFirst(ctx, `Add this to AGY's own hooks file?\n\n${change.file}${change.before === null ? " (new file)" : ""}\n\n${change.text}\n\nBoth settings need it. AGY runs it before each action, and it makes AGY ask you. In agy sessions that Projects did not start, it does nothing. ${change.rewrites ? "An older Projects entry is replaced. Your other hooks stay, but the file is formatted again." : "The rest of the file stays as it is."} /project agy remove takes it out again.`, "No", "Yes"))
-                return unchanged();
-            applyHook(change);
-        }
-        saveAgy(agentDir, binary, permissions);
-        const override = ["PI_PROJECTS_AGY_BIN", "PI_PROJECTS_AGY_PERMISSIONS"].filter((name) => process.env[name] !== undefined).map((name) => ` ${name} is set and is used instead.`).join("");
-        notify(ctx, `AGY is set up: ${binary}. ${AGY_PROFILES[permissions].label}. Saved in ${agySettingsFile(agentDir)}.${override} Next, use /project agy models to list its models.`);
-    }
-    async function agyRemove(ctx) {
-        if (!ctx.hasUI)
-            throw new Error("This needs your confirmation, and there is no screen to ask on.");
-        const change = planHook(true);
-        const file = change && (change.after === null ? `This file, which holds nothing else, is deleted:\n\n${change.file}` : `This is taken out of ${change.file}:\n\n${change.text}\n\n${change.rewrites ? "Your other hooks stay, but the file is formatted again." : "The rest of the file stays as it is."}`);
-        if (!await askFirst(ctx, `Remove the AGY permission setup?\n\n${file ?? "AGY's hooks file has no Projects entry."}\n\nProjects also forgets when AGY must ask, so AGY threads cannot start until you use ${AGY_SETUP} again.`, "No", "Yes")) {
-            notify(ctx, "The AGY setup was not changed.");
-            return;
-        }
-        forgetAgyPermissions(agentDir); // First, so AGY cannot start without the hook.
-        if (change)
-            applyHook(change);
-        notify(ctx, "The AGY permission setup was removed.");
-    }
-    async function agyModels(ctx) {
-        if (listing)
-            throw new Error("The AGY models are already being listed.");
-        const setup = resolveAgy(agentDir);
-        listing = true;
-        let found;
-        notify(ctx, "Starting AGY briefly to list its models. No prompt is sent.");
-        try {
-            found = await listAgyModels(setup);
-        }
-        catch (error) {
-            throw new Error(`AGY did not list its models: ${error.message}. Check that agy works and is signed in by running it in a terminal.`);
-        }
-        finally {
-            listing = false;
-        }
-        const models = saveAgyModels(agentDir, setup.binary, found);
-        if (!models.length)
-            throw new Error("AGY started, but it offered no models that Projects can use.");
-        showText(ctx, agyText());
-    }
-    /** Lets the user pick one of the listed models. */
-    async function pickAgy(ctx, title, more = []) {
-        const { problem, models } = knownAgyModels(agentDir);
-        if (problem)
-            throw new Error(problem);
-        if (!models.length)
-            throw new Error("The AGY models are not listed yet. Use /project agy models first.");
-        if (!ctx.hasUI)
-            throw new Error("Name the model, for example --model agy/<id>. /project agy shows them.");
-        return ctx.ui.select(title, [...models.map((id) => `agy/${id}`), ...more]);
-    }
-    async function agyDefault(typed, ctx) {
-        const { client, snapshot } = need();
-        const off = "Go back to the Pi model";
-        const chosen = typed || await pickAgy(ctx, "Which model should new threads use, unless you ask for another?", isAgy(snapshot?.project.defaultModel) ? [off] : []);
-        if (!chosen)
-            return;
-        const model = chosen === "off" || chosen === off ? null : isAgy(chosen) ? chosen : `agy/${chosen}`;
-        if (model) {
-            resolveAgy(agentDir);
-            checkModel(model, ctx);
-        }
-        const { defaultModel } = await client.request("set_project", { defaultModel: model });
-        notify(ctx, `New threads use ${defaultModel ?? "Pi's default model"}. Existing threads keep their model.`);
-    }
     /** Asks which project to open. Needed when a folder has none, or has several from before "one project per folder". */
     async function pick(ctx, title, rows) {
         if (!ctx.hasUI)
@@ -1020,22 +898,14 @@ export default function piProjectsExtension(pi) {
     }
     command("newtask", "Start a new worker thread", async (args, ctx) => {
         const { client } = need();
-        let worktree = false, pickModel = false, model, left = args;
-        for (let flag; (flag = /^--(worktree|agy|model[= ]+(\S+))(?:\s+|$)/.exec(left)); left = left.slice(flag[0].length)) {
+        let worktree = false, model, left = args;
+        for (let flag; (flag = /^--(worktree|model[= ]+(\S+))(?:\s+|$)/.exec(left)); left = left.slice(flag[0].length)) {
             if (flag[1] === "worktree")
                 worktree = true;
-            else if (flag[1] === "agy")
-                pickModel = true;
             else
                 model = flag[2];
         }
         checkModel(model, ctx);
-        if (pickModel && !model && !(model = await pickAgy(ctx, "Which AGY model should this thread use?")))
-            return;
-        if (isAgy(model)) {
-            resolveAgy(agentDir);
-            checkModel(model, ctx);
-        }
         const brief = left || (ctx.hasUI ? (await ctx.ui.input("What should the new thread do?"))?.trim() : "");
         if (!brief)
             return;

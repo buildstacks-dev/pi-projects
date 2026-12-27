@@ -266,15 +266,6 @@ export class BaseApp {
             this.say(`Answered ${decision.id}: ${answer}`);
         };
         const dialog = decision.source === "rpc_ui";
-        if (dialog && decision.method === "acp_permission") {
-            // Never send an agent-provided label or default a stray Enter to approval.
-            const dismiss = send("dismissed", "dismissed");
-            return this.pick(head, [
-                { label: "Reject once", run: send("declined", "reject_once") },
-                { label: "Allow once", run: send("approved", "allow_once") },
-                { label: "Cancel this request", run: dismiss },
-            ], dismiss);
-        }
         const write = () => this.edit(`answer:${decision.id}`, head, async (text) => {
             if (!dialog)
                 await this.request("reply_thread", { threadId: decision.threadId, text });

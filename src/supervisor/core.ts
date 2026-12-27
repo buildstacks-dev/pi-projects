@@ -27,8 +27,6 @@ export interface Core {
   hasDetailedViewer(threadId: string): boolean;
   /** Makes sure the thread's own folder exists, if it has one. Returns variables its worker needs there. Set by the daemon. */
   prepareFolder(threadId: string): Promise<Record<string, string>>;
-  /** The user's project instructions, and what a worker without Projects tools must know about its worktree. */
-  agyContext(threadId: string): { instructions: string; worktree: string };
   /** Asks the scheduler to look for runnable work soon. */
   wake(): void;
 }

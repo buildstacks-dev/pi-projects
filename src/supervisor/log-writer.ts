@@ -67,16 +67,6 @@ export function entryToMarkdown(e: Row): string {
   return text && `## ${at} · Agent\n\n${text}`;
 }
 
-/** One thing that happened in a thread, from the project's own records. An AGY thread has no Pi session to read. */
-function itemToMarkdown(i: Row): string {
-  const at = when(i.at);
-  if (i.kind === "update") return `## ${at} · Agent\n\n${plain(i.text).trim()}`;
-  if (i.kind === "decision") return `### ${at} · Asked the user · ${i.outcome ?? i.status}\n\n${fence(i.question)}`;
-  if (i.kind === "peer_in") return `## ${at} · From ${i.peer}\n\n${plain(i.text).trim()}`;
-  if (!i.messages?.length) return "";
-  return `## ${at} · To the agent${i.status === "applied" ? "" : ` · ${i.status}`}\n\n${i.messages.map((m: Row) => `**${m.author === "user" ? "You" : "Coordinator"} · ${m.id}**\n\n${plain(m.text).trim()}`).join("\n\n")}${i.note ? `\n\n*Coordinator:* ${plain(i.note).trim()}` : ""}`;
-}
-
 const fileName = (id: string, title: string, end: string) => `${id} ${title.replace(/[\u0000-\u001f\u007f/\\:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 60).replace(/[ .]+$/, "")}`.trim() + end;
 const modified = (file: string): number => { try { return statSync(file).mtimeMs; } catch { return 0; } };
 
@@ -84,8 +74,7 @@ const modified = (file: string): number => { try { return statSync(file).mtimeMs
 export class LogWriter {
   private readonly dir: string;
   private readonly writing = new Map<string, Promise<string>>();
-  /** `recorded` gives an AGY thread's history from the project's own records, and nothing for a Pi thread. */
-  constructor(private readonly store: Store, private readonly paths: ProjectPaths, private readonly recorded: (threadId: string) => Row[] | undefined = () => undefined) { this.dir = path.join(paths.dir, "logs"); }
+  constructor(private readonly store: Store, private readonly paths: ProjectPaths) { this.dir = path.join(paths.dir, "logs"); }
 
   thread(id: string): Promise<string> {
     // The key may be pressed twice, or in two panes.
@@ -110,8 +99,7 @@ export class LogWriter {
     const file = path.join(this.dir, fileName(t.id, t.title, ".md"));
     const saved = modified(t.session_file);
     // Written after the last change to the session: nothing to add.
-    const agy = this.recorded(t.id);
-    if (saved && !agy && modified(file) > saved) return file;
+    if (saved && modified(file) > saved) return file;
     const temporary = `${file}.${process.pid}.tmp`;
     const out = createWriteStream(temporary, { mode: 0o600 });
     const failed = once(out, "error").then(([error]) => { throw error; });
@@ -119,9 +107,8 @@ export class LogWriter {
     const put = async (text: string) => { if (text && !out.write(`${text}\n\n`)) await Promise.race([once(out, "drain"), failed]); };
     try {
       await put(`# ${t.id} · ${plain(t.title)}`);
-      await put([`- Folder: ${t.cwd}`, `- Started: ${when(t.created_at)}`, `- Copied: ${when(Date.now())}. This is a copy; open the log again to update it.`, agy ? "- AGY keeps its own session. This log has the messages, replies and questions that passed through Projects." : `- Full session: ${t.session_file}`].join("\n"));
-      if (agy) for (const item of agy) await put(itemToMarkdown(item));
-      if (!saved) { if (!agy) await put("*This thread has not run yet.*"); }
+      await put([`- Folder: ${t.cwd}`, `- Started: ${when(t.created_at)}`, `- Copied: ${when(Date.now())}. This is a copy; open the log again to update it.`, `- Full session: ${t.session_file}`].join("\n"));
+      if (!saved) await put("*This thread has no saved session.*");
       else for await (const line of createInterface({ input: createReadStream(t.session_file, "utf8"), crlfDelay: Infinity })) {
         // The last line of a running session can be half written.
         let entry: Row; try { entry = JSON.parse(line); } catch { continue; }

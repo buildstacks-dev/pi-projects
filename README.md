@@ -51,56 +51,11 @@ Ask the coordinator to start a thread in a private scratch folder, or give it th
 
 For a thread already working in the wrong folder, stop it first (`/stop-task T05 --jobs`), then ask for a replacement in the existing scratch folder with the same brief and model. `/retry` retains the original working directory. A shell `cd` does not change Pi's directory either. Normal edits in the scratch folder no longer cross the `outsideCwd` boundary; other permission checks still apply. This is not a sandbox. Use `/project add <folder>` only if you intend to link a folder for the entire project.
 
-## Run a thread on AGY
-
-A thread can run on AGY, the Antigravity command-line agent, instead of Pi. AGY brings its own tools and sign-in. Pi stays the coordinator, and AGY does not appear in Pi's model list. You need an installed `agy` that you have signed in to; Projects never downloads it.
-
-1. Type `/project agy setup`. It finds `agy` on your `PATH`, shows the full path and asks you to confirm it. To choose another file, add its path. Then you choose when AGY must ask you (see below), and confirm one addition to AGY's own hooks file. This starts nothing.
-2. Type `/project agy models`. It starts `agy` for a moment, saves the models it offers and ends it. It sends no prompt. Nothing refreshes the list for you, so run it again after an AGY update.
-3. Start a thread: `/newtask --agy <brief>` lets you pick a model. Or say "use AGY for this" in chat.
-
-`/project agy` shows the setup and the models. `/project agy default` makes an AGY model the default for new threads in this project, and `/project agy default off` goes back to the Pi model. Existing threads keep their model.
-
-### When AGY asks you
-
-By itself, AGY changes files in its folder without asking, even in its `default` mode. So setup makes you choose. There is no default.
-
-| | Project edits allowed | Ask before every edit and command |
-|---|---|---|
-| Change files in the thread's folder | Not asked | Asked |
-| Change `.git`, `.agents`, `.agent` or `.gemini` in that folder | Asked | Asked |
-| Change files elsewhere, including the main checkout | Asked | Asked |
-| Commands in a worktree, when every effect stays in that folder (a local npm or uv install included) | Not asked | Asked |
-| Commands with no worktree, or whose effect cannot be shown to stay there: git push, home, hooks, installs that leave the folder | Asked | Asked |
-| MCP tools, subagents, images, timers, unknown tools | Asked | Asked |
-| AGY's own plans and notes in `~/.gemini/antigravity-cli/brain` | Not asked | Asked |
-| Read and search files, search the web, read web pages | AGY's own rules | AGY's own rules |
-
-- **How it asks.** Both choices add one entry, `pi-projects-permissions`, to `~/.gemini/config/hooks.json`. AGY runs it before each action and does not start that action until the entry returns. An action that must be asked waits for your answer; refusing it blocks it, so it is not run first. The entry does nothing in agy sessions that Projects did not start. You see the exact text first, your other hooks stay, and `/project agy remove` takes it out.
-- **If the entry is missing, changed or not working,** AGY does not start.
-- **If AGY still acts without a needed question,** Projects ends its session, fails the run and tells you. This happens after AGY reports the action. It does not prevent or undo it, and an action that AGY does not report is not noticed.
-- **An allowed command can do anything you can do,** including changing files without another question. AGY runs as you, without a sandbox.
-- In a question about a long file change, part of the new text may be left out. The question says how much.
-
-What is different in an AGY thread:
-
-- Each permission answer covers one action, and Reject is the default. Projects also ends the session if AGY leaves its ordinary mode.
-- Each reply is posted as a report. There is no checklist, effort setting, cost or file publishing, and AGY cannot mark itself done. Use `/resolve T01`.
-- It takes text only, one message at a time. A message sent while it works waits its turn.
-- After a stop, failure, model change or restart, AGY remembers nothing. `/retry T01` sends the thread's earlier messages again. With any other message, repeat what it needs to know.
-- Stop a thread before you change it to or from AGY. If Projects cannot confirm that AGY has ended, the thread fails and cannot run again.
-
-The setup is saved for you, not for a project, in `~/.pi/agent/pi-projects-agy.json`. No tool can change it, but workers run as you, without a sandbox. A changed setup is used from the next AGY session, without a restart. If the environment variable `PI_PROJECTS_AGY_BIN` is set when the project's supervisor starts, it is used instead.
-
-To talk to AGY in a plain Pi session, use `/agy-start [model]`, then `/agy <text>`. `/agy-status`, `/agy-cancel` and `/agy-stop` manage it. The answer appears above the editor and does not enter Pi's conversation.
-
-**Tested so far:** on AGY 1.6.4, setup, model listing, a normal task and a follow-up worked live. The permission choices above are tested only against a stand-in for AGY, so whether the real AGY follows them is not yet known. See [details and limits](docs/agy-acp.md).
-
 ## How it fits together
 
 - `extensions/projects.ts` runs in your Pi conversation: commands, tools, message IDs, receipts and reports.
 - `src/supervisor/` is one background process per project. It owns the SQLite database, worker processes and background jobs, and keeps going when you close Pi.
-- `extensions/worker-bridge.ts` runs inside Pi workers (`pi --mode rpc`) and gives them their tools. AGY threads instead use `src/supervisor/agy-worker.ts` and the vendored ACP client.
+- `extensions/worker-bridge.ts` runs inside Pi workers (`pi --mode rpc`) and gives them their tools.
 - `src/viewer/` draws the Overview pane and thread tabs. `src/rex/` opens them.
 
 Project data is in `~/.pi/agent/projects/<project-id>/`. The plugin's own log is `run/supervisor.log` in that folder.
@@ -111,7 +66,7 @@ Project data is in `~/.pi/agent/projects/<project-id>/`. The plugin's own log is
 ps -axo pid,rss,etime,command | grep "[p]i-project-"
 ```
 
-This lists the supervisor (one per open project) and the panes (one each), with memory in KB and how long they have run. A supervisor ends with `/project close`, or by itself 10 minutes after Pi and the panes are gone, unless a thread or job is still running. Each Pi worker has its own `pi` process. AGY sessions use `agy acp` and a cleanup watchdog instead.
+This lists the supervisor (one per open project) and the panes (one each), with memory in KB and how long they have run. A supervisor ends with `/project close`, or by itself 10 minutes after Pi and the panes are gone, unless a thread or job is still running. Each Pi worker has its own `pi` process.
 
 ## Read the logs
 
@@ -127,12 +82,13 @@ To keep the data elsewhere, set `PI_PROJECTS_ROOT`. The folder has its own `.git
 - `/project close` stops workers and background jobs. Quitting Pi does not.
 - If the Mac sleeps mid-run, the thread is marked interrupted. Use `/retry T01`.
 - Threads share the project folder and can change the same files, unless you ask for a worktree.
+- Threads that do not name a model use the project's default. `/project model <provider/id>` changes it. If a thread's model is no longer available, use `/retry T01 --model <provider/id>`.
 - An approval counts when you press a key for it or plainly say it, such as "yes T03". For looser wording you are asked to confirm.
 - After a sudden shutdown, open Pi in the same folder and type `/project open`, then `/retry` for each interrupted thread.
 
 ## Permission prompts
 
-Pi asks before running things only if an extension makes it ask. Pi worker threads load the same extensions as your Pi. AGY uses its own permissions via ACP.
+Pi asks before running things only if an extension makes it ask. Pi worker threads load the same extensions as your Pi.
 
 - An extension's question pauses its thread and shows in the thread's tab, the Overview pane and your chat. Other threads keep running.
 - Some extensions draw their own screen. A thread cannot show that, so the step is stopped and you are told.

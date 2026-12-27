@@ -4,7 +4,6 @@ import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { applyHook, planHook } from "../config/agy-hook.js";
 import { ensureProjectDirs, projectPaths } from "../config/paths.js";
 import { resolvePiBin } from "../config/preflight.js";
 import { IndexDb } from "../db/index-db.js";
@@ -196,15 +195,7 @@ export async function coordinator(w: World, options: { answer?: (request: any) =
   };
   return host;
 }
-/** The home folder for AGY tests. The user's own ~/.gemini is never read or written. */
+/** A private home for a test supervisor. The user's own home is never read or written. */
 export const homeOf = (w: { agentDir: string }) => path.join(path.dirname(w.agentDir), "home");
-export function withHome<T>(home: string, fn: () => T): T {
-  const before = process.env.HOME;
-  process.env.HOME = home;
-  try { return fn(); } finally { process.env.HOME = before; }
-}
-export function installHook(home: string): void {
-  withHome(home, () => { const change = planHook(); if (change) applyHook(change); });
-}
 /** Registers the test project, so `/project open Test` finds it. */
 export function register(w: World): void { IndexDb.use(w.projectsRoot, (db) => db.add(w.projectId, "Test", w.workspace)); }

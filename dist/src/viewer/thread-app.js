@@ -168,13 +168,11 @@ export class ThreadApp extends BaseApp {
             return [bold(this.threadId), dim("─".repeat(width))];
         const state = STATE[t.state];
         const name = t.model ?? this.snapshot?.project.defaultModel ?? "default model";
-        // AGY has no separate effort setting and does not report its cost.
-        const agy = name.startsWith("agy/");
-        const model = agy ? name : `${name} · ${t.thinkingLevel}`;
+        const model = `${name} · ${t.thinkingLevel}`;
         const elapsed = t.runStartedAt ? ` · ${duration(Date.now() - t.runStartedAt)}` : "";
         const lines = [
             row(bold(`${t.id} · ${oneLine(t.title)}`), state.color(`${state.mark} ${state.label}`), width),
-            row(dim(`${model} · ${t.worktree ? `⎇ ${t.worktree.branch}` : t.cwd.replace(process.env.HOME ?? "\0", "~")}`), dim(agy && !t.costUsd ? elapsed.slice(3) : `$${Math.max(t.costUsd, this.stats?.cost ?? 0).toFixed(2)}${elapsed}`), width),
+            row(dim(`${model} · ${t.worktree ? `⎇ ${t.worktree.branch}` : t.cwd.replace(process.env.HOME ?? "\0", "~")}`), dim(`$${Math.max(t.costUsd, this.stats?.cost ?? 0).toFixed(2)}${elapsed}`), width),
         ];
         if (this.detailed && this.stats) {
             const { tokens, context } = this.stats;
