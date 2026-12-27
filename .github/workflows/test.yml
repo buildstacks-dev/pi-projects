@@ -22,4 +22,5 @@ jobs:
           node-version: "22.19.0"
       - run: npm install -g --ignore-scripts @earendil-works/pi-coding-agent@${{ matrix.pi }}
       - run: npm ci --ignore-scripts
+      - run: npm run build
       - run: npm test
