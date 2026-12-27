@@ -400,7 +400,7 @@ export class Daemon {
                     throw new WireError("BAD_REQUEST", `${thread.id} is already running`);
                 if (b.model)
                     store.run("UPDATE threads SET model=?, rev=rev+1 WHERE id=?", modelName(b.model), thread.id);
-                this.retry(thread);
+                this.retry(thread, "user");
                 return { threadId: thread.id, title: thread.title };
             }
             case "set_thread_model": {
@@ -425,7 +425,7 @@ export class Daemon {
                     applies: again ? "now, and the thread is running again" : busy ? "from its next step" : "the next time it runs",
                 };
             }
-            case "resolve_task": return this.resolve(store.requireThread(b.threadId), b.resolved !== false, b.summary ?? null, false, git.work);
+            case "resolve_task": return this.resolve(store.requireThread(b.threadId), b.resolved !== false, b.summary ?? null, role === "viewer" || b.userInitiated === true ? "user" : "coordinator", git.work);
             case "inspect_task": {
                 const id = store.requireThread(b.threadId).id;
                 const { timeline, ...rest } = this.detail(id, Math.min(Math.max(b.maxItems ?? 10, 1), 50));
@@ -541,7 +541,7 @@ export class Daemon {
             }
             case "worker_resolve":
                 act();
-                return this.resolve(store.threadRow(threadId), true, text(b.summary, "summary", 400), true, git.work);
+                return this.resolve(store.threadRow(threadId), true, text(b.summary, "summary", 400), "worker", git.work);
             case "worker_update_memory": return this.memory(b, threadId);
             case "worker_start_job": return this.jobs.start(threadId, b);
             case "worker_list_jobs": return store.all("SELECT * FROM jobs WHERE thread_id=? ORDER BY started_at DESC LIMIT 50", threadId).map((j) => store.jobView(j));
@@ -585,12 +585,19 @@ export class Daemon {
         this.store.emit("memory_updated", source === "coordinator" ? null : source, { slug: result.slug });
         return result;
     }
-    resolve(thread, resolved, summary, self = false, work = null) {
+    resolve(thread, resolved, summary, by, work = null) {
         const { store } = this;
-        if (!resolved) {
-            if (thread.state === "resolved")
-                store.setThreadState(thread.id, "idle");
+        const self = by === "worker";
+        if (!resolved || thread.state === "resolved") {
+            if (!resolved && !self)
+                this.router.reopen(thread, by);
             return { threadId: thread.id, title: thread.title, state: store.threadRow(thread.id).state };
+        }
+        if (by === "user") {
+            if (store.pendingDecisions(thread.id).length)
+                throw new WireError("BAD_REQUEST", `Answer ${thread.id}'s open questions first`);
+            if (this.runner.isBusy(thread.id) || !["idle", "stopped", "failed", "interrupted"].includes(thread.state))
+                throw new WireError("BAD_REQUEST", `Wait for ${thread.id} to finish or stop it first with /stop-task ${thread.id}`);
         }
         const jobs = this.jobs.running(thread.id);
         if (jobs.length)
@@ -613,7 +620,7 @@ export class Daemon {
         for (const d of store.pendingDecisions(thread.id))
             this.router.cancelDecision(d.id);
         store.setThreadState(thread.id, "resolved");
-        store.emit("thread_resolved", thread.id, { title: thread.title, summary, by: self ? "worker" : "coordinator" });
+        store.emit("thread_resolved", thread.id, { title: thread.title, summary, by });
         // A worker that resolved itself finishes its turn first; settling then ends the process.
         if (!self)
             store.after(() => { void this.runner.stop(thread.id, "resolved"); });
@@ -640,10 +647,9 @@ export class Daemon {
         const title = (typeof b.title === "string" && b.title.trim() ? b.title.trim() : path.basename(target)).slice(0, 80);
         return { kind: "file", path: target, title, ...stageArtifact(store, this.paths.objects, { file: target, title, producer: "user", threadId: null, pinned: !!b.pinToProject }) };
     }
-    retry(thread) {
+    retry(thread, by = "coordinator") {
         const { store, router } = this;
-        if (thread.state === "resolved")
-            store.setThreadState(thread.id, "idle");
+        router.reopen(thread, by);
         const queued = store.all("SELECT origin FROM deliveries WHERE thread_id=? AND status='queued'", thread.id).map((d) => d.origin);
         // News that arrived meanwhile, such as a lost job, does not tell the worker to go on with its task.
         const unfinished = ["interrupted", "failed", "stopped"].includes(thread.state);

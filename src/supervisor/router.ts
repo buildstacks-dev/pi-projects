@@ -208,18 +208,23 @@ export class Router {
       return row.id;
     });
   }
-  private openThread(id: unknown, reopen: boolean): Row {
+  reopen(thread: Row, by: "user" | "coordinator"): void {
+    if (thread.state !== "resolved") return;
+    this.store.setThreadState(thread.id, "idle");
+    this.store.emit("thread_reopened", thread.id, { title: thread.title, by });
+  }
+  private openThread(id: unknown, reopen: boolean, by: "user" | "coordinator"): Row {
     const thread = this.store.requireThread(id);
     if (thread.state === "stopping") throw new WireError("BAD_REQUEST", `${thread.id} is stopping; try again in a moment`);
     if (thread.state === "resolved") {
       if (!reopen) throw new WireError("TARGET_RESOLVED", `${thread.id} · ${thread.title} is resolved. Reopen it first.`);
-      this.store.setThreadState(thread.id, "idle");
+      this.reopen(thread, by);
     }
     return thread;
   }
 
   routeMessage(b: Row): Row {
-    const thread = this.openThread(b.threadId, b.reopen === true);
+    const thread = this.openThread(b.threadId, b.reopen === true, "coordinator");
     const cited = strings(b.citedMessageIds, "citedMessageIds").map((id) => this.message(id));
     if (!cited.length) throw new WireError("BAD_REQUEST", "citedMessageIds needs at least one message ID");
     const ids = cited.map((m) => m.id as string);
@@ -237,7 +242,7 @@ export class Router {
     return { threadId: thread.id, title: thread.title, deliveryId, citedMessageIds: ids };
   }
   replyThread(b: Row): Row {
-    const thread = this.openThread(b.threadId, b.reopen === true);
+    const thread = this.openThread(b.threadId, b.reopen === true, "user");
     const { messageId } = this.recordMessage({ author: "user", text: text(b.text, "text", 100_000), images: b.images, threadId: thread.id });
     const deliveryId = this.createDelivery({ threadId: thread.id, origin: "direct_thread", cited: [messageId], reason: "direct reply" });
     return { threadId: thread.id, title: thread.title, deliveryId, messageId, citedMessageIds: [messageId] };

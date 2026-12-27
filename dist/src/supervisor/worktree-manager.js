@@ -240,7 +240,7 @@ export class WorktreeManager {
             const open = ["queued", "running"].includes(this.store.threadRow(threadId).state);
             if (!open)
                 this.store.setThreadState(threadId, "resolved");
-            this.store.emit("worktree_finished", threadId, { title: this.store.threadRow(threadId).title, status: w.status, summary, resolved: !open });
+            this.store.emit("worktree_finished", threadId, { by: "user", title: this.store.threadRow(threadId).title, status: w.status, summary, resolved: !open });
         });
     }
     /** The worker found nothing to change: remove the folder without asking. */

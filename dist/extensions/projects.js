@@ -272,7 +272,13 @@ export default function piProjectsExtension(pi) {
                 if (p.state === "interrupted")
                     report("interrupted", event, p.title, `${p.error ?? "The run stopped."} The user can resume it with /retry ${event.threadId}.`, false);
                 break;
+            case "thread_reopened":
+                if (p.by === "user")
+                    report("update", event, p.title, `The user reopened ${event.threadId}.`, false);
+                break;
             case "thread_resolved":
+                if (p.by === "user")
+                    report("resolved", event, p.title, `The user resolved ${event.threadId}.`, false);
                 if (p.by === "worker") {
                     b.resolvedBatch.push(event);
                     if (b.resolvedBatch.length === 1)
@@ -967,9 +973,14 @@ export default function piProjectsExtension(pi) {
     }, threadCompletions);
     command("resolve", "Mark a thread resolved", async (args, ctx) => {
         const [id] = splitThread(args);
-        const result = await need().client.request("resolve_task", { threadId: id, resolved: true });
+        const result = await need().client.request("resolve_task", { threadId: id, resolved: true, userInitiated: true });
         if (result.decisionId)
             return finishWorktree(ctx, result.threadId);
         notify(ctx, `${result.threadId} · ${result.title} is resolved.`);
+    }, threadCompletions);
+    command("reopen", "Reopen a resolved thread without starting a run", async (args, ctx) => {
+        const [id] = splitThread(args);
+        const result = await need().client.request("resolve_task", { threadId: id, resolved: false, userInitiated: true });
+        notify(ctx, `${result.threadId} · ${result.title} is ${result.state}.`);
     }, threadCompletions);
 }

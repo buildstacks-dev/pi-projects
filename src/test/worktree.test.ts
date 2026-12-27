@@ -30,6 +30,25 @@ const question = async (w: World, id: string) => { await w.state(id, "waiting_us
 const choose = async (w: World, id: string, action: string) => w.client.request("finish_worktree", { threadId: id, action, userMessageId: await w.ask(`${action} ${id}`) });
 
 describe("worktrees", { concurrency: 5 }, () => {
+test("user resolution checks worktree edits and waits for an explicit choice", async () => {
+  const w = await world((ask) => ask.lastRole === "user" ? call("post_update", { text: "Ready" }) : done, { setup: ({ workspace }) => repo(workspace) });
+  try {
+    const id = await w.start("Review", { worktree: true });
+    await w.state(id, "idle");
+    const folder = (await view(w, id)).path;
+    put(path.join(folder, "a.txt"), "changed\n");
+    const resolve = () => w.client.request("resolve_task", { threadId: id, userInitiated: true, resolved: true });
+    await assert.rejects(resolve(), /not committed/);
+    git(folder, "commit", "-qam", "change");
+    const result = await resolve();
+    assert.equal(result.decisionId, (await question(w, id)).id);
+    assert.equal(read(w.workspace, "a.txt"), "one\n");
+    await choose(w, id, "keep");
+    await w.state(id, "resolved");
+    assert.ok(w.events.some((e) => e.type === "worktree_finished" && e.payload.by === "user" && e.payload.resolved));
+  } finally { await w.close(); }
+});
+
 test("a thread works on its own branch, and nothing changes in the folder until the user merges", async () => {
   const w = await world(works("pwd > where.txt; cat .env > seen.txt; echo two > a.txt; git add -A; git commit -qm change"), { setup: ({ workspace }) => { repo(workspace); put(path.join(workspace, "b.txt"), "mine\n"); } });
   try {

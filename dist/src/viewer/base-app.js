@@ -302,6 +302,31 @@ export class BaseApp {
             this.confirm(`${threadId} · ${title} is resolved. Reopen it and send?`, () => this.sendReply(threadId, title, text, true));
         }
     }
+    stateKeys(t, stop) {
+        if (!t || t.state === "stopping")
+            return [];
+        if (t.state === "resolved")
+            return ["[R] reopen"];
+        if (["running", "waiting_user", "queued"].includes(t.state))
+            return [`[${stop}] stop`];
+        return t.state === "idle" ? ["[D] resolve"] : ["[D] resolve", "[R] run again"];
+    }
+    resolveThread(t) {
+        if (t.state === "resolved")
+            return this.say(`${t.id} is already resolved`);
+        this.confirm(`Resolve ${t.id} · ${t.title}?`, async () => {
+            const result = await this.request("resolve_task", { threadId: t.id, resolved: true });
+            this.say(result.decisionId ? "Press a to choose what to do with the worktree." : `Resolved ${t.id}`);
+        });
+    }
+    reopenOrRetry(t) {
+        if (t.state === "resolved")
+            this.act(async () => { await this.request("resolve_task", { threadId: t.id, resolved: false }); this.say(`Reopened ${t.id}. Press r to reply.`); });
+        else if (["failed", "interrupted", "stopped"].includes(t.state))
+            this.act(async () => { await this.request("retry_task", { threadId: t.id }); this.say(`Running ${t.id} again`); });
+        else
+            this.say(`${t.id} does not need a retry`);
+    }
     stopThread(threadId) {
         const thread = this.snapshot?.threads.find((t) => t.id === threadId);
         if (!thread || !["running", "waiting_user", "queued"].includes(thread.state)) {

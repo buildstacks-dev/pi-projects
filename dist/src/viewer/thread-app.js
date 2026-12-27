@@ -231,12 +231,7 @@ export class ThreadApp extends BaseApp {
         if (this.detail?.jobs.length)
             keys.push("[J] jobs");
         keys.push("[l] log", "[L] all logs");
-        if (t && ["running", "waiting_user", "queued"].includes(t.state))
-            keys.push("[s] stop");
-        if (t && ["failed", "interrupted", "stopped"].includes(t.state))
-            keys.push("[R] run again");
-        if (t?.state === "resolved")
-            keys.push("[R] reopen");
+        keys.push(...this.stateKeys(t, "s"));
         return wrap([...keys, "[q] close"].join("  "), width);
     }
     // Timeline ----------------------------------------------------------------------------------------------------------------------------------
@@ -376,14 +371,8 @@ export class ThreadApp extends BaseApp {
             case "L": return this.openLogs();
             case "E": return this.chooseEditor();
             case "s": return this.stopThread(t.id);
-            case "R":
-                if (t.state === "resolved")
-                    this.act(async () => { await this.request("resolve_task", { threadId: t.id, resolved: false }); this.say(`Reopened ${t.id}. Press r to reply.`); });
-                else if (["failed", "interrupted", "stopped"].includes(t.state))
-                    this.act(async () => { await this.request("retry_task", { threadId: t.id }); this.say(`Running ${t.id} again`); });
-                else
-                    this.say(`${t.id} does not need a retry`);
-                return;
+            case "D": return this.resolveThread(t);
+            case "R": return this.reopenOrRetry(t);
             case "J": {
                 if (!d.jobs.length)
                     return this.say("This thread has no background jobs");

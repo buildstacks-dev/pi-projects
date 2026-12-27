@@ -165,9 +165,11 @@ export class OverviewApp extends BaseApp {
     }
     lastThread;
     hints(width) {
-        const keys = this.view === "threads" && this.currentItem()?.artifact ? ["[Enter] open", "[p] pin", "[c] all files", "[Tab] view", "[+] new", "[/] find", "[q] close"]
+        const item = this.view === "threads" ? this.currentItem() : undefined;
+        const thread = item?.threadId ? this.snapshot?.threads.find((t) => t.id === item.threadId) : undefined;
+        const keys = item?.artifact ? ["[Enter] open", "[p] pin", "[c] all files", "[Tab] view", "[+] new", "[/] find", "[q] close"]
             : this.view === "threads"
-                ? ["[Enter] tab", "[a] answer", "[r] reply", "[l] log", "[L] all logs", "[x] stop", "[Tab] view", "[+] new", "[/] find", "[q] close"]
+                ? ["[Enter] tab", "[a] answer", "[r] reply", "[l] log", "[L] all logs", ...this.stateKeys(thread, "x"), "[Tab] view", "[+] new", "[/] find", "[q] close"]
                 : this.view === "context" ? ["[Enter] open", "[p] pin", "[+] add", "[Tab] view", "[/] find", "[q] close"] : ["[Enter] open", "[Tab] view", "[/] find", "[q] close"];
         return wrap(keys.join("  "), width);
     }
@@ -250,6 +252,14 @@ export class OverviewApp extends BaseApp {
             case "x":
                 if (thread)
                     this.stopThread(thread.id);
+                return;
+            case "D":
+                if (thread && !item?.artifact)
+                    this.resolveThread(thread);
+                return;
+            case "R":
+                if (thread && !item?.artifact)
+                    this.reopenOrRetry(thread);
                 return;
             case "p":
                 if (item?.artifact) {

@@ -36,6 +36,27 @@ function open(w: World, threadId?: string, columns = 60) {
 }
 
 describe("viewer", { concurrency: 4 }, () => {
+test("overview: resolve, reopen and retry the selected thread", async () => {
+  const w = await world((ask) => ask.lastRole === "tool" ? done : call("post_update", { text: "Reported" }));
+  const v = open(w);
+  try {
+    const id = await w.start("Review");
+    await v.shows(/\[D\] resolve/);
+    v.terminal.type("D", "n");
+    await v.shows(/\[D\] resolve/);
+    v.terminal.type("D", "y");
+    await v.shows(/\[R\] reopen/);
+    v.terminal.type("R");
+    await v.shows(/\[D\] resolve/);
+    assert.deepEqual(w.events.filter((e) => ["thread_resolved", "thread_reopened"].includes(e.type)).map((e) => e.payload.by), ["user", "user"]);
+    await w.client.request("stop_task", { threadId: id });
+    await v.shows(/\[R\] run again/);
+    v.terminal.type("R");
+    await until("retry", () => w.asks.some((a) => a.last.includes('kind="retry"')));
+    await w.state(id, "idle");
+  } finally { v.app.quit(); await w.close(); }
+});
+
 test("overview: groups, answering, replying, stopping, filtering and context", async () => {
   const w = await world((ask) => {
     if (ask.last.includes("<decision-answer")) return call("post_update", { text: "Migrated" });
@@ -53,6 +74,8 @@ test("overview: groups, answering, replying, stopping, filtering and context", a
     await v.shows(/NEEDS YOU \(1\)\n❯ ! T01 {2}Design workflow *\n +Run the data migration\?/);
     await v.shows(/WORKING \(1\)\n {2}● T02 {2}Add harnesses +1\/2\n +Testing the sandbox/);
     assert.deepEqual([v.terminal.status.state, v.terminal.status.kind], ["blocked", "question"]);
+    await assert.rejects(w.client.request("resolve_task", { threadId: "T01", userInitiated: true }), /open questions/);
+    await assert.rejects(w.client.request("resolve_task", { threadId: "T02", userInitiated: true }), /stop it first/);
     v.terminal.type("a");
     await v.shows(/1 Run it\n.*2 Skip\n.*3 Answer in your own words/);
     v.terminal.type("1");
@@ -162,8 +185,11 @@ test("worker tab: timeline, dialogs in any wording, live detail, jobs and reconn
     await w.reconnect();
     await v.shows(/You · M002/);
     await until("reconnection", () => !/not running|Reconnecting|Cannot reach/.test(v.screen()));
-    await w.client.request("resolve_task", { threadId: id, resolved: true });
+    await v.shows(/\[D\] resolve/);
+    v.terminal.type("D", "y");
     await v.shows(/✓ resolved[\s\S]*\[R\] reopen/);
+    v.terminal.type("R");
+    await w.state(id, "idle");
     await w.client.request("shutdown", { stopJobs: true });
     await until("the tab to close with the project", () => v.exited() === 0);
   } finally { v.app.quit(); await w.reconnect().catch(() => {}); await w.close(); }

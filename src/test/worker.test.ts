@@ -347,6 +347,7 @@ test("jobs outlive their worker, wake the thread, and are adopted after a crash"
     await w.client.request("stop_task", { threadId: id });
     await w.state(id, "stopped");
     assert.equal((await w.snapshot()).jobs.length, 1, "stopping the thread leaves the job running");
+    await assert.rejects(w.client.request("resolve_task", { threadId: id, userInitiated: true }), /running jobs/);
     await until("the job to end", async () => (await w.snapshot()).jobs.length === 0);
     await w.client.request("reply_thread", { threadId: id, text: "short" });
     await until("the wake-up", async () => (await w.thread(id)).timeline.some((i) => i.kind === "update" && /exit="0"[\s\S]*from-the-job/.test(String(i.text))));

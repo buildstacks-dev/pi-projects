@@ -32,6 +32,19 @@ A folder has one project, and threads run several pieces of work side by side in
 - `/project list` shows every project with its ID and folder.
 - `/project archive` sets the project aside, without deleting anything, so the folder can start a new one.
 
+## Manage a thread
+
+| Action | Chat | Overview | Thread tab |
+| --- | --- | --- | --- |
+| Resolve a resting thread | `/resolve T12` | `D`, then confirm | `D`, then confirm |
+| Reopen without starting work | `/reopen T12` | `R` | `R` |
+| Stop a run | `/stop-task T12` | `x` | `s` |
+| Retry after a stop, failure or interruption | `/retry T12` | `R` | `R` |
+
+Select the thread first in Overview. Stopping leaves background jobs running unless you use `/stop-task T12 --jobs`. Before resolving, answer open questions and wait for runs and jobs to finish or stop them. If the thread has worktree commits, you still choose what to do with them.
+
+The coordinator sees your resolve and reopen actions in chat on its next turn. Neither action starts a model turn. An idle thread can have delivered a report without being resolved.
+
 ## Separate work with worktrees
 
 Threads share the project's files. To give one its own copy, ask for it ("do this in a worktree") or use `/newtask --worktree <brief>`. The thread works on its own branch, and at the end you choose to merge, keep or discard it. `/worktree T03` asks again at any time. Nothing is merged without your yes, and nothing is pushed.

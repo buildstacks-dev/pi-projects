@@ -332,10 +332,19 @@ test("a correction typed while the coordinator works is tagged and routed; direc
     await w.state("T01", "idle");
     await host.send("/resolve T01");
     await w.state("T01", "resolved");
+    await host.send("/reopen T01");
+    await w.state("T01", "idle");
+    await until("both user notices", async () => {
+      const reports = await host.entries("pi-projects-report");
+      return reports.some((e) => /The user resolved T01/.test(e.content)) && reports.some((e) => /The user reopened T01/.test(e.content));
+    });
+    assert.deepEqual(w.events.filter((e) => ["thread_resolved", "thread_reopened"].includes(e.type)).map((e) => e.payload.by), ["user", "user"]);
+    await host.send("/resolve T01");
     await host.send("/to T01 one more thing");
     assert.match(host.dialogs.at(-1).title, /Reopen T01\?/);
     await until("the reopened thread", () => w.asks.some((a) => a.thread === "T01" && a.last.includes("one more thing")));
-    assert.equal(w.asks.filter((a) => a.thread === "coordinator").length, before, "direct messages must not wake the coordinator");
+    assert.equal(w.events.filter((e) => e.type === "thread_reopened" && e.payload.by === "user").length, 2);
+    assert.equal(w.asks.filter((a) => a.thread === "coordinator").length, before, "state notices and direct messages must not wake the coordinator");
     await host.send("/to T09 hello");
     assert.match(host.notices.at(-1)!, /No thread T09|T09/);
   } finally { await host.close(); await w.close(); }

@@ -82,10 +82,12 @@ export const HELP = `Pi Projects
 /worktree T12 [merge|keep|discard]  Finish a thread's worktree
 /to T12 <message>             Message a thread directly (or type @T12 <message>)
 /stop-task T12 [--jobs]       Stop a run, and with --jobs its background jobs
-/retry T12 [--model p/id]     Run again after a failure or interruption
-/resolve T12                  Mark a thread done
+/retry T12 [--model p/id]     Run again after a stop, failure or interruption
+/resolve T12                  Mark a resting thread resolved
+/reopen T12                   Return a resolved thread to idle without starting work
 
 In the Overview and a thread's tab
+D resolves after confirmation. R reopens a resolved thread or retries a stopped, failed or interrupted one. Stop with x in Overview or s in a thread's tab.
 Enter goes to the thread's tab. l opens its log in your editor, L opens all logs, E changes the editor. The bottom line lists the other keys.
 
 Known limits
