@@ -1,7 +1,7 @@
 import { type Launch } from './launch.js';
 import { type Session } from './session.js';
 export { permissionDetails } from './guard.js';
-export { isProfile, type Profile } from './policy.js';
+export { isProfile, type Profile, type WorktreeScope } from './policy.js';
 export type { Launch, Session };
 export type Decision = {
     outcome: 'approved';

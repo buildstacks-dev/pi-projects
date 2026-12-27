@@ -32,13 +32,15 @@ async function stop() {
 for (const event of ['disconnect', 'SIGTERM', 'SIGINT', 'SIGHUP', 'uncaughtException', 'unhandledRejection']) {
     process.on(event, stop);
 }
-process.once('message', (input) => {
+process.once('message', (message) => {
     if (stopping || !process.connected)
         return void stop();
-    const config = validate(input);
+    const payload = message && typeof message === 'object' && 'config' in message ? message : { config: message, gate: undefined };
+    const config = validate(payload.config);
+    const gate = typeof payload.gate === 'string' ? payload.gate : undefined;
     // fd 0/1 are dedicated ACP pipes to the worker, never the IPC channel.
     const agent = spawn(config.binary, ['acp'], {
-        cwd: config.cwd, detached: true, env: environment(config), stdio: ['inherit', 'inherit', 'ignore'],
+        cwd: config.cwd, detached: true, env: environment(config, gate), stdio: ['inherit', 'inherit', 'ignore'],
     });
     group = agent.pid;
     agent.once('error', stop);

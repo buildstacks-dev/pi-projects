@@ -10,6 +10,7 @@ import { permissionChoice, type Router } from "./router.js";
 import { ScreenLock } from "./screen-lock.js";
 import { RpcWorkerProcess } from "./rpc-process.js";
 import { workerEnv } from "./util.js";
+import { worktreeOf } from "./worktree-manager.js";
 
 type Row = Record<string, any>;
 const DIALOGS = ["confirm", "select", "input", "editor"];
@@ -182,7 +183,9 @@ export class WorkerRunner {
       this.store.setState(`notice:${threadId}`, !earlier ? "" : retry ? "New AGY session. It was sent this thread's earlier messages, not AGY's replies."
         : "New AGY session. AGY does not remember this thread's earlier messages.");
       prompt = [introduction({ earlier, ...this.core.agyContext(threadId) }), history, message].filter(Boolean).join("\n\n");
-      await agy!.start(w.runId!, thread.cwd);
+      const wt = worktreeOf(thread);
+      const worktree = wt && (wt.status === "ready" || wt.status === "kept") ? { root: wt.path, repo: wt.repo } : undefined;
+      await agy!.start(w.runId!, thread.cwd, worktree);
     }
     if (images.length) {
       prompt += `\n\n(${images.length} attached image(s) could not be sent to you. Say so if you need them.)`;

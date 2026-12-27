@@ -1,4 +1,4 @@
-import type { Profile } from "#agy-policy";
+import type { Profile, WorktreeScope } from "#agy-policy";
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -10,19 +10,21 @@ import { isDeepStrictEqual } from "node:util";
 /**
  * The entry that both permission settings need in AGY's own hooks file. AGY has no per-session place for it, so the entry is
  * global, and does nothing unless the marker that the ACP client sets is present. Only /project agy setup and remove change
- * the file, after the user has seen the change. AGY ignores a hook that fails, so its command is tried before every session.
+ * the file, after the user has seen the change. AGY ignores a hook that fails, so its command fails closed with `deny` and is
+ * tried before every session.
  */
 export const HOOK = "pi-projects-permissions";
+export const HOOK_TIMEOUT = 3600;
 export const agyHooksFile = (): string => path.join(homedir(), ".gemini", "config", "hooks.json");
 const agySettings = (): string => path.join(homedir(), ".gemini", "antigravity-cli", "settings.json");
 const SETUP = "/project agy setup";
 const quote = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`;
 
-/** Outside Projects sessions this prints {} and starts nothing. When the program fails or prints nothing, the user is asked. */
+/** Outside Projects sessions this prints {} and starts nothing. When the program fails or prints nothing, the action is denied. */
 export function hookCommand(node = process.execPath, script = fileURLToPath(new URL("../../bin/pi-project-agy-hook.js", import.meta.url))): string {
-  return `if [ -z "$PI_PROJECTS_AGY_PROFILE" ]; then echo '{}'; elif out=$(${quote(node)} ${quote(script)} 2>/dev/null) && [ -n "$out" ]; then printf '%s' "$out"; else echo '{"decision":"force_ask","reason":"The Pi Projects check failed, so you are asked."}'; fi`;
+  return `if [ -z "$PI_PROJECTS_AGY_PROFILE" ]; then echo '{}'; elif out=$(${quote(node)} ${quote(script)} 2>/dev/null) && [ -n "$out" ]; then printf '%s' "$out"; else echo '{"decision":"deny","reason":"The Pi Projects permission check failed, so this action was blocked."}'; fi`;
 }
-const entry = (command: string) => ({ PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command, timeout: 30 }] }] });
+const entry = (command: string) => ({ PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command, timeout: HOOK_TIMEOUT }] }] });
 const snippet = (value: unknown) => `  ${JSON.stringify(HOOK)}: ${JSON.stringify(value, null, 2).replaceAll("\n", "\n  ")}`;
 /** Pi and its supervisor may run on different Node programs, so an entry with another one that still exists is fine too. */
 function currentCommand(saved: any): string {
@@ -99,13 +101,18 @@ export function checkHookFiles(cwd?: string): void {
     throw new Error(`AGY is set to act without asking ("toolPermission": "always-proceed" in ${settings}). Change that in AGY first.`);
 }
 
-function tryHook(command: string, name: string, folder: string, profile?: Profile): Promise<string | undefined> {
+function tryHook(command: string, name: string, folder: string, profile?: Profile, worktree?: WorktreeScope, commandLine = "true"): Promise<string | undefined> {
   return new Promise((resolve) => {
     // The same shell and environment that AGY gives it.
     const child = spawn("/bin/sh", ["-c", command], { stdio: ["pipe", "pipe", "ignore"], timeout: 10_000, killSignal: "SIGKILL", env: {
-      HOME: homedir(), PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8", ...(profile ? { PI_PROJECTS_AGY_PROFILE: profile, PI_PROJECTS_AGY_FOLDER: folder } : {}) } });
+      HOME: homedir(), PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8",
+      ...(profile ? {
+        PI_PROJECTS_AGY_PROFILE: profile, PI_PROJECTS_AGY_FOLDER: folder,
+        ...(worktree ? { PI_PROJECTS_AGY_WORKTREE: worktree.root, ...(worktree.repo ? { PI_PROJECTS_AGY_REPO: worktree.repo } : {}) } : {}),
+      } : {}),
+    } });
     let output = "";
-    child.stdin.on("error", () => {}).end(JSON.stringify({ toolCall: { id: "check", name, args: { Path: path.join(folder, "check.txt"), CommandLine: "true" } }, cwd: folder }));
+    child.stdin.on("error", () => {}).end(JSON.stringify({ toolCall: { id: "check", name, args: { Path: path.join(folder, "check.txt"), CommandLine: commandLine } }, cwd: folder }));
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => { output += chunk; });
     child.on("error", () => resolve(undefined)).on("close", (code) => {
       try { resolve(code === 0 ? JSON.parse(output).decision ?? "none" : undefined); } catch { resolve(undefined); }
@@ -113,10 +120,23 @@ function tryHook(command: string, name: string, folder: string, profile?: Profil
   });
 }
 /** Also runs the entry's own command with sample actions. Nothing is changed and AGY is not started. */
-export async function checkHook(profile: Profile, cwd: string): Promise<void> {
+export async function checkHook(profile: Profile, cwd: string, worktree?: WorktreeScope): Promise<void> {
   checkHookFiles(cwd);
   const command = currentCommand(parse(agyHooksFile(), read(agyHooksFile()) ?? "")[HOOK]);
-  const expected = ["none", profile === "ask-first" ? "force_ask" : "none", "force_ask", "none"];
-  const got = await Promise.all([tryHook(command, "read_file", cwd, profile), tryHook(command, "write_file", cwd, profile), tryHook(command, "run_command", cwd, profile), tryHook(command, "run_command", cwd)]);
+  const freeInWorktree = profile === "project-edits" && !!worktree;
+  const expected = [
+    "none",
+    profile === "ask-first" ? "deny" : freeInWorktree ? "allow" : "none",
+    freeInWorktree ? "allow" : "deny",
+    "deny",
+    "none",
+  ];
+  const got = await Promise.all([
+    tryHook(command, "read_file", cwd, profile, worktree),
+    tryHook(command, "write_file", cwd, profile, worktree),
+    tryHook(command, "run_command", cwd, profile, worktree, "true"),
+    tryHook(command, "run_command", cwd, profile, worktree, "git push"),
+    tryHook(command, "run_command", cwd),
+  ]);
   if (!isDeepStrictEqual(got, expected)) throw new Error(`The Projects check that AGY runs before each action does not work, so AGY was not started. Build or install Projects again, then run ${SETUP}.`);
 }

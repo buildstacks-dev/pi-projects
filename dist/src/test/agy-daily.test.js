@@ -115,7 +115,7 @@ describe("AGY day to day", { concurrency: 4 }, () => {
                 assert.ok(!existsSync(agySettingsFile(w.agentDir)) && !existsSync(hooks));
             }
             assert.ok(host.dialogs.at(-1).title.includes(hooks));
-            assert.match(host.dialogs.at(-1).title, /"pi-projects-permissions"[\s\S]*force_ask/, "the exact change is shown");
+            assert.match(host.dialogs.at(-1).title, /"pi-projects-permissions"[\s\S]*permission check failed, so this action was blocked/, "the exact change is shown");
             yes = 3;
             await host.send("/project agy setup");
             assert.equal(readAgySettings(w.agentDir).permissions, "ask-first");

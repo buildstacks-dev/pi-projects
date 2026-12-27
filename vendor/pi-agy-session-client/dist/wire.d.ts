@@ -6,7 +6,7 @@ export declare class Wire {
     private closed;
     private seq;
     private pending?;
-    constructor(config: Launch, receive: (packet: Packet) => void, failed: () => void);
+    constructor(config: Launch, gate: string | undefined, receive: (packet: Packet) => void, failed: () => void);
     get awaitingReply(): boolean;
     send(packet: Packet): void;
     call(method: string, params: Packet): Promise<Packet>;

@@ -1,11 +1,11 @@
 import { join } from 'node:path';
-import { isCommand, isEdit, mayRunUnasked } from './policy.js';
+import { actionPaths, isCommand, isEdit, mayRunUnasked } from './policy.js';
 const grace = 3000; // time for AGY to ask about an action it already shows as running
-function action(call) {
+export function callAction(call) {
     const args = call.args ?? call.rawInput;
     const text = (value) => typeof value === 'string' && value ? value : undefined;
     const list = (value) => Array.isArray(value) ? value : [];
-    const paths = [...list(call.locations).map(l => l?.path), call.args?.Path, call.rawInput?.Path,
+    const paths = [...list(call.locations).map(l => l?.path), ...actionPaths(call.args), ...actionPaths(call.rawInput),
         ...list(call.content).filter(c => c?.type === 'diff').map(c => c.path)].filter(path => path !== undefined);
     return { name: text(call.name), kind: text(call.kind), paths, args: args && typeof args === 'object' ? args : undefined };
 }
@@ -14,7 +14,7 @@ function describe(what, call) {
     if (isEdit(what))
         return `a file change (${what.paths.length ? [...new Set(what.paths)].map(clean).join(', ').slice(0, 600) : 'no path given'})`;
     if (isCommand(what))
-        return `a command (${clean(what.args?.CommandLine ?? call.title ?? what.name ?? 'no details given')})`;
+        return `a command (${clean(what.args?.CommandLine ?? what.args?.commandLine ?? what.args?.command ?? call.title ?? what.name ?? 'no details given')})`;
     return `the tool ${clean(what.name ?? call.title ?? 'with no name')}`;
 }
 // Compares what AGY reports with what the user allowed. AGY owns its tools, so
@@ -24,14 +24,16 @@ export class ActionGuard {
     cwd;
     asking;
     violated;
+    worktree;
     calls = new Map();
     notes = join(process.env.HOME, '.gemini', 'antigravity-cli', 'brain');
     stopped = false;
-    constructor(profile, cwd, asking, violated) {
+    constructor(profile, cwd, asking, violated, worktree) {
         this.profile = profile;
         this.cwd = cwd;
         this.asking = asking;
         this.violated = violated;
+        this.worktree = worktree;
     }
     call(session, id) {
         const key = JSON.stringify([session, id]);
@@ -62,8 +64,8 @@ export class ActionGuard {
         if (status !== 'completed' && status !== 'failed')
             return;
         clearTimeout(call.timer);
-        const what = action(call.details);
-        const fine = call.allowed || mayRunUnasked(what, this.profile, this.cwd, this.notes) ||
+        const what = callAction(call.details);
+        const fine = call.allowed || mayRunUnasked(what, this.profile, this.cwd, this.notes, this.worktree) ||
             // A refused action, or an edit that could not be made, ends as failed. A
             // failed command that nobody was asked about may still have run.
             (status === 'failed' && (call.allowed === false || !isCommand(what)));
@@ -77,7 +79,7 @@ export class ActionGuard {
             return;
         call.timer = setTimeout(() => {
             call.timer = undefined;
-            if (this.stopped || call.done || call.allowed !== undefined || mayRunUnasked(action(call.details), this.profile, this.cwd, this.notes))
+            if (this.stopped || call.done || call.allowed !== undefined || mayRunUnasked(callAction(call.details), this.profile, this.cwd, this.notes, this.worktree))
                 return;
             if (this.asking())
                 this.wait(call); // It may be next in line behind an open question.
@@ -90,7 +92,7 @@ export class ActionGuard {
         if (this.stopped)
             return;
         this.stop();
-        this.violated(`AGY reported ${describe(action(call.details), call.details)} ${how}, so its session was ended. ` +
+        this.violated(`AGY reported ${describe(callAction(call.details), call.details)} ${how}, so its session was ended. ` +
             'This was noticed only after AGY reported it, so it may already have happened. Check the result before you go on.');
     }
     stop() {
@@ -121,6 +123,6 @@ export function permissionDetails(toolCall) {
     const full = text(false);
     if (full.length <= 4096)
         return { text: full, hidden };
-    const short = isEdit(action(toolCall)) ? text(true) : full;
+    const short = isEdit(callAction(toolCall)) ? text(true) : full;
     return short.length <= 4096 ? { text: short, hidden } : undefined;
 }

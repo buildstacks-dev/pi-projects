@@ -9,10 +9,10 @@ export class Wire {
     closed = false;
     seq = 0;
     pending;
-    constructor(config, receive, failed) {
+    constructor(config, gate, receive, failed) {
         const watchdog = fileURLToPath(new URL('./watchdog.js', import.meta.url));
         const child = this.child = spawn(process.execPath, [watchdog], {
-            detached: true, cwd: config.cwd, env: environment(config), stdio: ['pipe', 'pipe', 'ignore', 'ipc'],
+            detached: true, cwd: config.cwd, env: environment(config, gate), stdio: ['pipe', 'pipe', 'ignore', 'ipc'],
         });
         this.gone = new Promise(resolve => {
             child.once('exit', code => { resolve(code === 0); failed(); });
@@ -56,7 +56,7 @@ export class Wire {
                 failed();
             }
         });
-        child.send(config, error => { if (error)
+        child.send({ config, gate }, error => { if (error)
             failed(); });
     }
     get awaitingReply() { return !!this.pending && !this.closed; }

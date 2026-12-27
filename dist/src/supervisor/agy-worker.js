@@ -57,13 +57,13 @@ export class AgyWorker {
         this.stream = stream;
         this.tell = tell;
     }
-    async start(runId, cwd) {
+    async start(runId, cwd, worktree) {
         // Only the user's confirmed setup or the supervisor's own environment selects a program and when it must ask.
         const { binary, permissions } = resolveAgy(this.core.agentDir);
-        await checkHook(permissions, cwd);
+        await checkHook(permissions, cwd, worktree);
         this.cwd = cwd;
         this.core.store.setState(agyKey(this.threadId), runId);
-        await this.task.start({ binary, permissions, cwd, modelId: this.model.slice(4) });
+        await this.task.start({ binary, permissions, cwd, modelId: this.model.slice(4), ...(worktree ? { worktree } : {}) });
     }
     async prompt(runId, message) {
         checkHookFiles(this.cwd); // AGY may have reloaded its hooks since the session started.

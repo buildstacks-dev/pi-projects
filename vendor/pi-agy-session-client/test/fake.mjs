@@ -1,7 +1,8 @@
 // Generated with an absolute Node shebang and the basename 'agy' per fixture.
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
+import { createConnection } from 'node:net';
 import { once } from 'node:events';
 
 const scenario = readFileSync('scenario', 'utf8');
@@ -50,21 +51,59 @@ let cancelled = false;
 // everything else asks. `ask`, `status`, `running` and `ignoreNo` override it.
 const acts = scenario.startsWith('acts:') ? JSON.parse(scenario.slice(5)) : undefined;
 const answers = new Map();
-function hookDecision(name, args) {
+function hookDecision(id, name, args) {
   let hooks;
   try { hooks = JSON.parse(readFileSync(`${process.env.HOME}/.gemini/config/hooks.json`, 'utf8')); } catch { return; }
-  for (const { PreToolUse = [] } of Object.values(hooks)) for (const { hooks: list } of PreToolUse) for (const { command } of list) {
-    const { status, stdout } = spawnSync('/bin/sh', ['-c', command], { encoding: 'utf8', input: JSON.stringify({ toolCall: { id: 'x', name, args }, conversationId: sessionId, cwd: process.cwd() }) });
-    try { if (status === 0 && JSON.parse(stdout).decision) return JSON.parse(stdout).decision; } catch {}
+  for (const { PreToolUse = [] } of Object.values(hooks)) for (const { hooks: list } of PreToolUse) for (const { command } of list ?? []) {
+    // A hook command that itself fails is ignored by AGY. A decision of deny is a hard block.
+    const { status, stdout } = spawnSync('/bin/sh', ['-c', command], { encoding: 'utf8', input: JSON.stringify({ toolCall: { id, name, args }, conversationId: sessionId, cwd: process.cwd() }) });
+    if (status !== 0) return;
+    try {
+      const decision = JSON.parse(stdout).decision;
+      return typeof decision === 'string' ? decision : undefined;
+    } catch { return; }
   }
+}
+function consultGate(id, name, args) {
+  const gate = process.env.PI_PROJECTS_AGY_GATE;
+  if (!gate || !existsSync('hold')) return Promise.resolve(undefined);
+  return new Promise(resolve => {
+    const socket = createConnection(gate);
+    let buf = '';
+    const fail = () => { socket.destroy(); resolve('deny'); };
+    socket.on('error', fail);
+    socket.on('connect', () => socket.write(JSON.stringify({ toolCall: { id, name, args }, cwd: process.cwd(), conversationId: sessionId }) + '\n'));
+    socket.setEncoding('utf8').on('data', chunk => {
+      buf += chunk;
+      const nl = buf.indexOf('\n');
+      if (nl < 0) return;
+      socket.end();
+      try {
+        const decision = JSON.parse(buf.slice(0, nl)).decision;
+        resolve(typeof decision === 'string' ? decision : undefined);
+      } catch { fail(); }
+    });
+  });
 }
 let count = 0;
 async function act({ name, args = {}, kind, ask, status = 'completed', running = false, ignoreNo = false, session = sessionId, late = 0 }) {
   const toolCallId = `call_${++count}`;
   const call = { toolCallId, name, args, rawInput: args, kind, title: args.CommandLine ?? args.Path ?? name, ...(args.Path ? { locations: [{ path: args.Path }] } : {}) };
-  const own = kind === 'edit' ? !String(args.Path).startsWith(process.cwd()) : kind !== 'read';
-  const asks = ask ?? (hookDecision(name, args) === 'force_ask' || own);
-  log({ act: name, asks });
+  // The hook is synchronous. Do not report the tool, and do not perform it, until the hook has returned.
+  let decision;
+  if (ask !== false) {
+    decision = hookDecision(toolCallId, name, args);
+    if (decision === undefined) decision = await consultGate(toolCallId, name, args);
+  }
+  const blocked = decision === 'deny';
+  const cleared = decision === 'allow';
+  const own = kind === 'edit' ? !String(args.Path ?? '').startsWith(process.cwd()) : kind !== 'read';
+  const asks = !blocked && !cleared && (ask ?? (decision === 'force_ask' || decision === 'ask' || own));
+  log({ act: name, asks, decision: decision ?? 'none' });
+  if (blocked) {
+    update({ sessionUpdate: 'tool_call', ...call, status: 'failed' }, session);
+    return;
+  }
   if (running) update({ sessionUpdate: 'tool_call', ...call, status: 'in_progress' }, session);
   if (late) await new Promise(done => setTimeout(done, late));
   let allowed = true;
@@ -77,7 +116,10 @@ async function act({ name, args = {}, kind, ask, status = 'completed', running =
   if (running === 'only') return new Promise(() => {});
   if (!running) update({ sessionUpdate: 'tool_call', ...call, status: 'in_progress' }, session);
   const works = allowed || ignoreNo;
-  if (works && kind === 'edit' && status === 'completed') appendFileSync(args.Path, args.Content ?? '');
+  if (works && status === 'completed') {
+    if (kind === 'edit' && args.Path) appendFileSync(args.Path, args.Content ?? '');
+    appendFileSync('ran', `${name}\n`);
+  }
   update({ sessionUpdate: 'tool_call_update', ...call, status: works ? status : 'failed' }, session);
 }
 for await (const line of createInterface({ input: process.stdin })) {

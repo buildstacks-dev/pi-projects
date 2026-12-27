@@ -37,8 +37,9 @@ Google's [permission rules](https://antigravity.google/docs/cli/permissions) all
 
 - **Rule.** `vendor/pi-agy-session-client/src/policy.ts` decides what may run unasked. The hook and the check afterwards both use it. A tool that is not on its short list needs a question.
 - **Entry.** AGY loads hooks only from fixed places, so the entry in `~/.gemini/config/hooks.json` is global. The client gives AGY two plain variables, `PI_PROJECTS_AGY_PROFILE` and `PI_PROJECTS_AGY_FOLDER`. Without the first one the entry prints `{}`, which in AGY 1.5.30 and later leaves the decision to AGY's own rules. Older versions may read `{}` as a refusal.
-- **Answer.** Otherwise it runs `bin/pi-project-agy-hook.ts`, which answers `{}` or `force_ask`. It never approves anything.
-- **Failure.** AGY ignores a hook that crashes, times out or prints bad JSON, and goes on. So the shell line itself answers `force_ask` when the program fails or prints nothing, and the program answers within 5 seconds. A failure of the shell line itself is still ignored by AGY.
+- **Answer.** Otherwise it runs `bin/pi-project-agy-hook.ts`. `{}` leaves a read, or an in-folder edit with no worktree, to AGY's own rules. `allow` is returned only when a worktree action is shown to stay in that folder, which is what stops AGY asking for it. `deny` is a hard block. It does not return `force_ask`: AGY can finish a command while that question is still open.
+- **A command that must be asked does not start first.** The hook connects to the session and does not exit until the answer is `allow` or `deny`. AGY runs the hook synchronously, so the tool has not started. Refusing it returns `deny`.
+- **Failure.** AGY ignores a hook that crashes, times out or prints bad JSON, and goes on. So the shell line itself answers `deny` when the program fails or prints nothing, and the program answers within 5 seconds. A failure of the shell line itself is still ignored by AGY.
 - **Checks before each session.** The entry must be exactly the expected one. No `.agents/hooks.json` in the folder or above it may use the same name. AGY's `toolPermission` must not be `always-proceed`. The command is then run with sample actions. The file checks are repeated before each message.
 - **Changes to the file.** `src/config/agy-hook.ts` shows the change, refuses a file that is not valid JSON, and writes only if the file is still the one shown. It keeps the other text exactly, except when it replaces an older Projects entry. After a Node or Projects update moves a program, run setup again.
 
@@ -108,7 +109,7 @@ The package also registers the vendored client's commands: `/agy-start`, `/agy`,
 - AGY runs as the local user. The environment allowlist is not filesystem isolation. Projects cannot check where the program came from.
 - Not verified live, and only a live run can show it:
   - AGY passes the two variables on to its hooks, and runs the global hooks file in `agy acp`.
-  - `force_ask` leads to an ACP permission question for edits and commands, before anything happens.
+  - A command that must be asked does not run before the answer. `deny` blocks it. `allow` is only for an action shown to stay in its worktree.
   - The question and the tool call use the same ID, and a refused action is reported as failed. If not, Projects ends good sessions.
   - What AGY reports for subagents, MCP tools and its own notes.
   - Stopping during a turn, changing the model, and cost or billing.

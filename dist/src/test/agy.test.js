@@ -117,7 +117,11 @@ test("AGY serializes turns in one session, isolates env, streams updates and use
         const baseline = execFileSync(process.execPath, ["-p", "JSON.stringify(process.env)"], {
             encoding: "utf8", env: { HOME: homeOf(w), PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8", PI_PROJECTS_AGY_PROFILE: "project-edits", PI_PROJECTS_AGY_FOLDER: w.workspace },
         });
-        assert.deepEqual(log[0].env, JSON.parse(baseline));
+        const expected = JSON.parse(baseline);
+        if (log[0].env.PI_PROJECTS_AGY_GATE)
+            expected.PI_PROJECTS_AGY_GATE = log[0].env.PI_PROJECTS_AGY_GATE;
+        assert.deepEqual(log[0].env, expected);
+        assert.match(log[0].env.PI_PROJECTS_AGY_GATE, /agy-gate/);
         assert.equal(log.filter((r) => r.method === "session/new").length, 1);
         assert.deepEqual(log.find((r) => r.method === "session/new").params, { cwd: w.workspace, mcpServers: [] });
         assert.deepEqual(log.filter((r) => r.method === "session/set_config_option").map((r) => r.params.value), ["large"]);

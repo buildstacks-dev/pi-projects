@@ -48,7 +48,48 @@ describe("AGY permission settings", { concurrency: 4 }, () => {
             assert.match(await answer(w, id, false), /outside\.txt/);
             await w.state(id, "idle");
             assert.ok(!existsSync(outside(w)));
-            assert.deepEqual(audit(w).filter((r) => r.act).map((r) => r.asks), [false, true, true]);
+            assert.deepEqual(audit(w).filter((r) => r.act).map((r) => [r.decision, r.asks]), [["none", false], ["allow", false], ["deny", false]]);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("a worktree runs contained edits and commands unasked, and does not run an outside command before the answer", async () => {
+        const supervisorEnv = {};
+        const w = await world(() => ({ text: "ok" }), { supervisorEnv, setup({ workspace, agentDir }) {
+                supervisorEnv.HOME = homeOf({ agentDir });
+                const binary = path.join(workspace, "agy");
+                writeFileSync(binary, `#!${process.execPath}\n${source}`, { mode: 0o700 });
+                writeFileSync(path.join(workspace, "package.json"), '{"type":"module"}');
+                const outsideFile = path.join(path.dirname(workspace), "outside.txt");
+                writeFileSync(path.join(workspace, "scenario"), `acts:${JSON.stringify([
+                    { name: "write_file", kind: "edit", args: { Path: "in.txt", Content: "x" } },
+                    { name: "run_command", kind: "execute", args: { CommandLine: "npm test" } },
+                    { name: "run_command", kind: "execute", args: { CommandLine: "git push" } },
+                    { name: "write_file", kind: "edit", args: { Path: outsideFile, Content: "no" } },
+                ])}`);
+                const git = (...args) => spawnSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], { cwd: workspace });
+                git("init", "-q", "-b", "main");
+                git("add", "scenario", "package.json");
+                git("commit", "-qm", "start");
+                saveAgy(agentDir, binary, "project-edits");
+                installHook(supervisorEnv.HOME);
+            } });
+        try {
+            const id = await w.start("Contained", { model, worktree: true });
+            const asked = await until("the git push question", async () => (await w.thread(id)).decisions[0]);
+            const folder = (await w.thread(id)).thread.worktree.path;
+            assert.match(asked.question, /git push/);
+            assert.equal(readFileSync(path.join(folder, "in.txt"), "utf8"), "x", "written without a question");
+            assert.equal(readFileSync(path.join(folder, "ran"), "utf8"), "write_file\nrun_command\n", "npm test ran; git push has not");
+            assert.ok(!existsSync(path.join(w.dir, "outside.txt")));
+            await w.client.request("answer_decision", { decisionId: asked.id, outcome: "declined", answer: "reject_once", userMessageId: await w.ask(`no ${asked.id}`) });
+            const next = await until("the outside edit", async () => (await w.thread(id)).decisions.find((d) => d.id !== asked.id));
+            assert.match(next.question, /outside\.txt/);
+            assert.equal(readFileSync(path.join(folder, "ran"), "utf8"), "write_file\nrun_command\n");
+            await w.client.request("answer_decision", { decisionId: next.id, outcome: "declined", answer: "reject_once", userMessageId: await w.ask(`no ${next.id}`) });
+            await w.state(id, "idle");
+            assert.ok(!existsSync(path.join(w.dir, "outside.txt")));
         }
         finally {
             await w.close();
@@ -243,10 +284,10 @@ test("the hook command does nothing outside Projects, and asks when its program 
     const run = (line, env, input = "{}") => JSON.parse(spawnSync("/bin/sh", ["-c", line], { input, encoding: "utf8", env: { PATH: "/usr/bin:/bin", HOME: tmpdir(), ...env } }).stdout);
     const marked = { PI_PROJECTS_AGY_PROFILE: "ask-first", PI_PROJECTS_AGY_FOLDER: tmpdir() };
     assert.deepEqual(run(hookCommand("/no/such/node"), {}), {}, "without the marker nothing is started");
-    assert.equal(run(hookCommand("/no/such/node"), marked).decision, "force_ask");
-    assert.equal(run(hookCommand("/usr/bin/true"), marked).decision, "force_ask", "no answer is not a yes");
-    assert.equal(run(hookCommand(), marked, "not JSON").decision, "force_ask");
-    assert.equal(run(hookCommand(), { ...marked, PI_PROJECTS_AGY_PROFILE: "other" }, '{"toolCall":{"name":"read_file"}}').decision, "force_ask");
+    assert.equal(run(hookCommand("/no/such/node"), marked).decision, "deny");
+    assert.equal(run(hookCommand("/usr/bin/true"), marked).decision, "deny", "no answer is not a yes");
+    assert.equal(run(hookCommand(), marked, "not JSON").decision, "deny");
+    assert.equal(run(hookCommand(), { ...marked, PI_PROJECTS_AGY_PROFILE: "other" }, '{"toolCall":{"name":"read_file"}}').decision, "deny");
     // What a file contains cannot pass for the tool's name.
-    assert.equal(run(hookCommand(), marked, '{"toolCall":{"args":{"Content":"\\"name\\":\\"read_file\\""},"name":"write_file"}}').decision, "force_ask");
+    assert.equal(run(hookCommand(), marked, '{"toolCall":{"args":{"Content":"\\"name\\":\\"read_file\\""},"name":"write_file"}}').decision, "deny");
 });

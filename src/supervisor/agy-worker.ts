@@ -1,4 +1,4 @@
-import { createTask, permissionDetails, type TaskEvent } from "#agy-client";
+import { createTask, permissionDetails, type TaskEvent, type WorktreeScope } from "#agy-client";
 import { resolveAgy } from "../config/agy.js";
 import { checkHook, checkHookFiles } from "../config/agy-hook.js";
 import type { Store } from "../db/store.js";
@@ -55,13 +55,13 @@ export class AgyWorker {
     readonly model: string, private readonly stream: (item: StreamItem, append: boolean) => void,
     private readonly tell: (text: string) => void) {}
 
-  async start(runId: string, cwd: string): Promise<void> {
+  async start(runId: string, cwd: string, worktree?: WorktreeScope): Promise<void> {
     // Only the user's confirmed setup or the supervisor's own environment selects a program and when it must ask.
     const { binary, permissions } = resolveAgy(this.core.agentDir);
-    await checkHook(permissions, cwd);
+    await checkHook(permissions, cwd, worktree);
     this.cwd = cwd;
     this.core.store.setState(agyKey(this.threadId), runId);
-    await this.task.start({ binary, permissions, cwd, modelId: this.model.slice(4) });
+    await this.task.start({ binary, permissions, cwd, modelId: this.model.slice(4), ...(worktree ? { worktree } : {}) });
   }
 
   async prompt(runId: string, message: string): Promise<string> {

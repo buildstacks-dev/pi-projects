@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 /** The two settings, in the words the user sees. The user picks one; there is no default. */
 export const AGY_PROFILES = {
-    "project-edits": { label: "Project edits allowed", text: "AGY changes files in the thread's folder without asking. It asks before commands, other tools that can act, and changes outside the folder." },
+    "project-edits": { label: "Project edits allowed", text: "AGY changes files in the thread's folder without asking, and in a worktree also runs commands contained in that worktree. Commands without a worktree, actions outside the folder, git push, hooks, and other tools that can act still ask." },
     "ask-first": { label: "Ask before every edit and command", text: "AGY asks before each file change, command and other tool that can act." },
 };
 export const AGY_SETUP = "/project agy setup";

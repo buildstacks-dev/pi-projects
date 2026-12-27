@@ -69,12 +69,14 @@ By itself, AGY changes files in its folder without asking, even in its `default`
 |---|---|---|
 | Change files in the thread's folder | Not asked | Asked |
 | Change `.git`, `.agents`, `.agent` or `.gemini` in that folder | Asked | Asked |
-| Change files elsewhere | Asked | Asked |
-| Shell commands, MCP tools, subagents, images, timers, unknown tools | Asked | Asked |
+| Change files elsewhere, including the main checkout | Asked | Asked |
+| Commands in a worktree, when every effect stays in that folder (a local npm or uv install included) | Not asked | Asked |
+| Commands with no worktree, or whose effect cannot be shown to stay there: git push, home, hooks, installs that leave the folder | Asked | Asked |
+| MCP tools, subagents, images, timers, unknown tools | Asked | Asked |
 | AGY's own plans and notes in `~/.gemini/antigravity-cli/brain` | Not asked | Asked |
 | Read and search files, search the web, read web pages | AGY's own rules | AGY's own rules |
 
-- **How it asks.** Both choices add one entry, `pi-projects-permissions`, to `~/.gemini/config/hooks.json`. AGY runs it before each action. It does nothing in agy sessions that Projects did not start. You see the exact text first, your other hooks stay, and `/project agy remove` takes it out.
+- **How it asks.** Both choices add one entry, `pi-projects-permissions`, to `~/.gemini/config/hooks.json`. AGY runs it before each action and does not start that action until the entry returns. An action that must be asked waits for your answer; refusing it blocks it, so it is not run first. The entry does nothing in agy sessions that Projects did not start. You see the exact text first, your other hooks stay, and `/project agy remove` takes it out.
 - **If the entry is missing, changed or not working,** AGY does not start.
 - **If AGY still acts without a needed question,** Projects ends its session, fails the run and tells you. This happens after AGY reports the action. It does not prevent or undo it, and an action that AGY does not report is not noticed.
 - **An allowed command can do anything you can do,** including changing files without another question. AGY runs as you, without a sandbox.

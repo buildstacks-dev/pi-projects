@@ -13,10 +13,10 @@ export class Wire {
   private seq = 0;
   private pending?: { id: number; resolve: (value: Packet) => void; reject: (error: Error) => void };
 
-  constructor(config: Launch, receive: (packet: Packet) => void, failed: () => void) {
+  constructor(config: Launch, gate: string | undefined, receive: (packet: Packet) => void, failed: () => void) {
     const watchdog = fileURLToPath(new URL('./watchdog.js', import.meta.url));
     const child = this.child = spawn(process.execPath, [watchdog], {
-      detached: true, cwd: config.cwd, env: environment(config), stdio: ['pipe', 'pipe', 'ignore', 'ipc'],
+      detached: true, cwd: config.cwd, env: environment(config, gate), stdio: ['pipe', 'pipe', 'ignore', 'ipc'],
     });
     this.gone = new Promise(resolve => {
       child.once('exit', code => { resolve(code === 0); failed(); });
@@ -48,7 +48,7 @@ export class Wire {
         }
       } catch { failed(); }
     });
-    child.send(config, error => { if (error) failed(); });
+    child.send({ config, gate }, error => { if (error) failed(); });
   }
 
   get awaitingReply() { return !!this.pending && !this.closed; }
