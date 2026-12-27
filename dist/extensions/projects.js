@@ -870,8 +870,12 @@ export default function piProjectsExtension(pi) {
         if (ctx.hasUI && !await ctx.ui.confirm(`${archive ? "Archive" : "Close"} ${s.project.name}?`, lines.join("\n")))
             return;
         b.client.onClose = undefined;
+        const { IndexDb, readLock } = await load();
+        const pid = readLock(projectsRoot, b.projectId)?.pid;
         await b.client.request("shutdown", { stopJobs: true });
-        const { IndexDb } = await load();
+        // It still accepts connections for a moment. Opening the project again must not reach the one that is ending.
+        for (let i = 0; pid && i < 200 && readLock(projectsRoot, b.projectId)?.pid === pid; i++)
+            await new Promise((resolve) => setTimeout(resolve, 50));
         unbind(true);
         IndexDb.use(projectsRoot, (db) => (archive ? db.archive(b.projectId) : db.unbind(b.projectId)));
         notify(ctx, archive ? `${s.project.name} is archived. Use /project init to start a new project, or /project open ${b.projectId} to bring it back.` : `${s.project.name} is closed.`);

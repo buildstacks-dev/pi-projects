@@ -5,6 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, test } from "node:test";
 import { IndexDb } from "../db/index-db.js";
+import { readLock } from "../protocol/launch.js";
 import { type Ask, coordinator, register, type Say, sleep, until, world } from "./helpers.js";
 
 const done: Say = { text: "ok" };
@@ -236,6 +237,20 @@ test("a data folder inside a repository stays out of Git", async () => {
   IndexDb.use(root, (db) => db.list());
   assert.equal(readFileSync(ignore, "utf8"), "# mine\n", "the user's own file is kept");
   await w.close();
+});
+
+test("closing waits until the supervisor has gone, so the project can be opened again at once", async () => {
+  const w = await world(() => done);
+  register(w);
+  const host = await coordinator(w);
+  try {
+    for (let i = 0; i < 2; i++) {
+      await host.send("/project open Test");
+      assert.match(host.notices.at(-1)!, /Project Test is open/);
+      await host.send("/project close");
+      assert.equal(readLock(w.projectsRoot, w.projectId), undefined);
+    }
+  } finally { await host.close(); await w.close(); }
 });
 
 test("data from before one project per folder still opens", async () => {

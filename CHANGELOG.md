@@ -9,3 +9,4 @@ First public beta.
 - Background jobs keep running while a thread is idle, and after you close Pi.
 - Overview and thread tabs in Rex. Without Rex, use `/project status`.
 - Threads on an outside agent, such as AGY, no longer do each message twice.
+- Closing a project and opening it again at once works reliably.
