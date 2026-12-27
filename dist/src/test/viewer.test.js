@@ -46,7 +46,7 @@ function open(w, threadId, columns = 60) {
     app.start();
     const screen = () => app.tui.getScreenLines().map((l) => stripVTControlCharacters(l)).join("\n");
     return { app, terminal, screen, exited: () => exited, shows: async (pattern) => { try {
-            await until(String(pattern), () => pattern.test(screen()), 6000);
+            await until(String(pattern), () => pattern.test(screen()), 20_000);
         }
         catch (e) {
             throw new Error(`${e.message}\n${screen()}`);

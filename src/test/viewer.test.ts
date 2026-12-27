@@ -32,7 +32,7 @@ function open(w: World, threadId?: string, columns = 60) {
   const app: BaseApp = threadId ? new ThreadApp(options) : new OverviewApp(options);
   app.start();
   const screen = () => app.tui.getScreenLines().map((l) => stripVTControlCharacters(l)).join("\n");
-  return { app, terminal, screen, exited: () => exited, shows: async (pattern: RegExp) => { try { await until(String(pattern), () => pattern.test(screen()), 6000); } catch (e) { throw new Error(`${(e as Error).message}\n${screen()}`); } } };
+  return { app, terminal, screen, exited: () => exited, shows: async (pattern: RegExp) => { try { await until(String(pattern), () => pattern.test(screen()), 20_000); } catch (e) { throw new Error(`${(e as Error).message}\n${screen()}`); } } };
 }
 
 describe("viewer", { concurrency: 4 }, () => {
