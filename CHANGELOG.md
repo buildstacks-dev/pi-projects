@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Long AGY and other ACP runs no longer get a progress reminder that could replace their report. The coordinator sees when an idle thread sent a report, without marking it resolved.
+
 ## [0.8.0-beta.1] - 2026-12-27
 
 First public beta.

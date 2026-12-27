@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, test } from "node:test";
+import { stateSection } from "../../extensions/policy.js";
 import { alive, sleep, until, world } from "./helpers.js";
 const done = { text: "ok" };
 const call = (name, args = {}) => ({ tools: [{ name, args }] });
@@ -13,6 +14,8 @@ describe("workers", { concurrency: 6 }, () => {
                 return call("update_checklist", { heading: "Plan", items: [{ status: "in_progress", text: "Look" }, { status: "pending", text: "Do" }], liveSubtitle: "Looking" });
             if (ask.turn === 1)
                 return call("post_update", { text: "**Finished** the work." });
+            if (ask.last.includes("PRIVATE"))
+                return call("post_update", { text: "Local", notifyProjectChat: false });
             return done;
         }, {
             setup: ({ projectDir }) => {
@@ -43,6 +46,10 @@ describe("workers", { concurrency: 6 }, () => {
             assert.deepEqual(updates.map((u) => [u.text, u.fallback]), [["**Finished** the work.", false]]);
             assert.equal(detail.timeline.find((i) => i.kind === "task").status, "applied");
             assert.ok(w.events.some((e) => e.type === "delivery_applied"));
+            assert.match(stateSection(await w.snapshot()), /idle · report delivered/);
+            await w.client.request("reply_thread", { threadId: id, text: "PRIVATE" });
+            await w.state(id, "idle");
+            assert.doesNotMatch(stateSection(await w.snapshot()), /report delivered/);
         }
         finally {
             await w.close();
@@ -62,7 +69,7 @@ describe("workers", { concurrency: 6 }, () => {
         }
     });
     test("an agent behind an ACP provider is not reminded about tools it cannot see", async () => {
-        const w = await world(() => done, { setup: ({ agentDir }) => {
+        const w = await world(() => done, { timings: { watchdogMs: 300 }, setup: ({ agentDir }) => {
                 mkdirSync(path.join(agentDir, "extensions"), { recursive: true });
                 writeFileSync(path.join(agentDir, "extensions", "outside.ts"), `
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
@@ -74,8 +81,10 @@ export default (pi) => pi.registerProvider("outside", { name: "Outside", api: "o
     const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
     const message = { role: "assistant", provider: model.provider, model: model.id, api: model.api, timestamp: Date.now(), stopReason: "stop", usage, content: [{ type: "text", text: "Turn " + ++turns }] };
     stream.push({ type: "start", partial: message });
-    stream.push({ type: "done", reason: "stop", message });
-    stream.end();
+    setTimeout(() => {
+      stream.push({ type: "done", reason: "stop", message });
+      stream.end();
+    }, 900);
     return stream;
   } });
 `);
@@ -85,6 +94,8 @@ export default (pi) => pi.registerProvider("outside", { name: "Outside", api: "o
             await w.state(id, "idle");
             const updates = (await w.thread(id)).timeline.filter((i) => i.kind === "update");
             assert.deepEqual(updates.map((u) => [u.text, u.fallback]), [["Turn 1", true]]);
+            assert.match(stateSection(await w.snapshot()), /idle · report delivered/);
+            assert.equal(w.store((s) => s.all("SELECT id FROM deliveries WHERE origin='system'").length), 0);
         }
         finally {
             await w.close();

@@ -153,6 +153,8 @@ export class Store {
             thinkingLevel: r.thinking_level, checklist: r.checklist_json ? JSON.parse(r.checklist_json) : null,
             liveSubtitle: r.live_subtitle, summary: r.summary, lastError: r.last_error, lastActivityAt: r.last_activity_at,
             createdAt: r.created_at, resolvedAt: r.resolved_at,
+            reportDelivered: r.state === "idle" && !!this.get(`SELECT 1 FROM worker_updates WHERE thread_id=? AND notified_chat=1
+        AND run_id=(SELECT id FROM runs WHERE thread_id=? ORDER BY generation DESC LIMIT 1) LIMIT 1`, r.id, r.id),
             dependsOn: deps.filter((d) => d.thread_id === r.id).map((d) => d.depends_on_thread_id),
             runningJobs: Number(jobs.get(r.id) ?? 0), costUsd: Number(cost.get(r.id)?.n ?? 0), runStartedAt: cost.get(r.id)?.s ?? null,
             worktree: this.worktree(r.worktree_json),

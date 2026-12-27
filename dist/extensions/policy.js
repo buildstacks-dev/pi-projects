@@ -44,7 +44,7 @@ export function stateSection(s) {
     const resolved = s.threads.filter((t) => t.state === "resolved").slice(-10);
     lines.push("", open.length ? "Open threads:" : "No open threads.");
     for (const t of open) {
-        const extra = [t.model, t.thinkingLevel, t.worktree ? `worktree on ${t.worktree.branch} (${t.worktree.status})` : t.cwd === s.project.workspaceRoot ? null : t.cwd, t.state === "running" && t.liveSubtitle && `now: ${t.liveSubtitle}`,
+        const extra = [t.reportDelivered && "report delivered", t.model, t.thinkingLevel, t.worktree ? `worktree on ${t.worktree.branch} (${t.worktree.status})` : t.cwd === s.project.workspaceRoot ? null : t.cwd, t.state === "running" && t.liveSubtitle && `now: ${t.liveSubtitle}`,
             t.runningJobs ? `${t.runningJobs} running job(s)` : null, t.dependsOn.length ? `after ${t.dependsOn.join(", ")}` : null, t.lastError && `error: ${t.lastError.slice(0, 160)}`];
         lines.push(`- ${t.id} · ${t.title} · ${t.state} · ${extra.filter(Boolean).join(" · ")}`);
     }
