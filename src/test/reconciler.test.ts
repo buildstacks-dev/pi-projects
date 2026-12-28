@@ -14,6 +14,7 @@ const file = __dirname + "/state.json", lock = file + ".lock";
 const spin = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const acquire = () => { for (;;) { try { fs.mkdirSync(lock); return; } catch (e) { if (e.code !== "EEXIST") throw e; spin(2); } } };
 const release = () => { try { fs.rmdirSync(lock); } catch {} };
+const writeState = (s) => { const tmp = file + "." + process.pid + ".tmp"; fs.writeFileSync(tmp, JSON.stringify(s)); fs.renameSync(tmp, file); };
 `;
 const REX = `#!${process.execPath}
 ${LOCK}
@@ -35,7 +36,7 @@ else {
     else if (a[1] === "call") out({ foreground: pane.front });
     else if (a[1] === "close") { delete s.panes[a[4]]; write = true; }
     else code = 1;
-    if (write) fs.writeFileSync(file, JSON.stringify(s));
+    if (write) writeState(s);
   } finally { release(); }
   process.exit(code);
 }
@@ -108,53 +109,60 @@ else if (a[0] === "split") {
   acquire();
   try {
     const s = JSON.parse(fs.readFileSync(file, "utf8"));
-    id = "new" + ++s.n;
+    id = s.nextId || "new" + ++s.n;
+    delete s.nextId;
     s.panes[id] = { window: "w0", front: null };
     s.opened.push(id);
-    fs.writeFileSync(file, JSON.stringify(s));
+    writeState(s);
   } finally { release(); }
   setTimeout(() => out({ block_ids: [id], window_id: "w0" }), 150);
 } else {
   acquire();
   try {
     const s = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (a[0] === "block" && a[1] === "close") { delete s.panes[a[4]]; fs.writeFileSync(file, JSON.stringify(s)); }
+    if (a[0] === "block" && a[1] === "close") { delete s.panes[a[4]]; writeState(s); }
   } finally { release(); }
 }
 `;
 
-test("closeAll closes empty panes but leaves used shells, other apps and the coordinator's pane", async () => {
+test("closeAll closes exited panes and this project's viewers, but leaves shells and other apps alone", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "pi-projects-rex-"));
   const bin = path.join(dir, "rex.cjs"), state = path.join(dir, "state.json");
   const read = () => JSON.parse(readFileSync(state, "utf8"));
   const shell = { pid: process.pid, name: "-zsh" };
   const login = "Last login: Thu Dec 24 23:02:55 on ttys003\n";
+  const projectArgs = ["--project", "P-test0001", "--projects-root", "/tmp/projects"];
+  const ownViewer = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "/x/pi-project-view.js", ...projectArgs, "--thread", "T06"], { stdio: "ignore" });
+  const otherViewer = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "/x/pi-project-view.js", "--project", "P-other002", "--projects-root", "/tmp/projects"], { stdio: "ignore" });
   writeFileSync(bin, REX); chmodSync(bin, 0o755);
   writeFileSync(state, JSON.stringify({ n: 0, opened: [], panes: {
     chat: { window: "w0", front: null },
     overview: { window: "w0", front: null },
-    empty: { window: "w1", front: shell, screen: `${login}me@mac ~ % ` },
+    freshShell: { window: "w1", front: shell, screen: `${login}% cd my-project\n% ` },
     used: { window: "w2", front: shell, screen: `${login}me@mac ~ % ls\na\nb\nme@mac ~ % ` },
     editor: { window: "w3", front: { pid: process.pid, name: "vim" }, screen: "" },
     tab1: { window: "w2", front: null },
+    own: { window: "w4", front: { pid: ownViewer.pid, name: "node" }, screen: "" },
+    other: { window: "w5", front: { pid: otherViewer.pid, name: "node" }, screen: "" },
   } }));
-  let saved: any = Object.fromEntries(Object.entries({ overview: "overview", T01: "empty", T02: "used", T03: "editor", T04: "tab1" }).map(([scope, blockId]) => [scope, { blockId }]));
-  const rex = new RexReconciler({ node: "node", script: "/x/pi-project-view.js", args: [], hostModules: "/m" }, () => {}, { load: () => saved, save: (views) => { saved = JSON.parse(JSON.stringify(views)); } });
+  let saved: any = Object.fromEntries(Object.entries({ overview: "overview", T01: "freshShell", T02: "used", T03: "editor", T04: "tab1", T06: "own", T07: "other" }).map(([scope, blockId]) => [scope, { blockId }]));
+  const rex = new RexReconciler({ node: "node", script: "/x/pi-project-view.js", args: projectArgs, hostModules: "/m" }, () => {}, { load: () => saved, save: (views) => { saved = JSON.parse(JSON.stringify(views)); } });
   try {
     rex.setCoordinator(bin, "chat");
-    // A viewer was connected when quit began, but the pane now holds a used shell or another app.
-    rex.attached("T01", "empty");
+    // A viewer was connected when quit began, but the pane now holds a shell or another app.
+    rex.attached("T01", "freshShell");
     rex.attached("T02", "used");
     rex.attached("T03", "editor");
     rex.attached("T05", "chat");
+    rex.attached("T07", "other");
     await rex.closeAll();
     assert.deepEqual(saved, {});
-    assert.deepEqual(Object.keys(read().panes).sort(), ["chat", "editor", "used"]);
+    assert.deepEqual(Object.keys(read().panes).sort(), ["chat", "editor", "freshShell", "other", "used"]);
     await rex.open("overview", "Overview", false);
     assert.deepEqual(read().opened, ["new1"]);
-    assert.deepEqual(Object.keys(saved), ["overview"]);
-    assert.deepEqual(Object.keys(read().panes).sort(), ["chat", "editor", "new1", "used"]);
-  } finally { rex.dispose(); rmSync(dir, { recursive: true, force: true }); }
+    assert.deepEqual(saved, { overview: { blockId: "new1", windowId: "w1" } });
+    assert.deepEqual(Object.keys(read().panes).sort(), ["chat", "editor", "freshShell", "new1", "other", "used"]);
+  } finally { rex.dispose(); ownViewer.kill(); otherViewer.kill(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("closing while an open is in flight lets an immediate reopen open a fresh pane", async () => {
@@ -175,5 +183,31 @@ test("closing while an open is in flight lets an immediate reopen open a fresh p
     assert.deepEqual(read().opened, ["new1", "new2"]);
     assert.deepEqual(saved, { overview: { blockId: "new2", windowId: "w0" } });
     assert.deepEqual(Object.keys(read().panes).sort(), ["chat", "new2"]);
+  } finally { rex.dispose(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a late hello from a closing pane is ignored and cannot displace the new pane", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "pi-projects-rex-"));
+  const bin = path.join(dir, "rex.cjs"), state = path.join(dir, "state.json");
+  const read = () => JSON.parse(readFileSync(state, "utf8"));
+  const projectArgs = ["--project", "P-test0001", "--projects-root", "/tmp/projects"];
+  writeFileSync(bin, SLOW_REX); chmodSync(bin, 0o755);
+  writeFileSync(state, JSON.stringify({ n: 0, nextId: "old", opened: [], panes: { chat: { window: "w0", front: null } } }));
+  let saved: any = {};
+  const rex = new RexReconciler({ node: "node", script: "/x/pi-project-view.js", args: projectArgs, hostModules: "/m" }, () => {}, { load: () => saved, save: (views) => { saved = JSON.parse(JSON.stringify(views)); } });
+  try {
+    rex.setCoordinator(bin, "chat");
+    const first = rex.open("overview", "Overview", false);
+    await until("the first pane to be created", () => read().panes.old);
+    const closing = rex.closeAll();
+    // The old pane's viewer says hello after quit began, while the first open is still returning.
+    rex.attached("overview", "old");
+    const reopened = rex.open("overview", "Overview", false);
+    await Promise.all([first, closing, reopened]);
+    assert.deepEqual(read().opened, ["old", "new1"]);
+    assert.deepEqual(saved, { overview: { blockId: "new1", windowId: "w0" } });
+    assert.deepEqual(Object.keys(read().panes).sort(), ["chat", "new1"]);
+    rex.attached("overview", "old");
+    assert.deepEqual(saved, { overview: { blockId: "new1", windowId: "w0" } }, "a late hello does not replace the new pane");
   } finally { rex.dispose(); rmSync(dir, { recursive: true, force: true }); }
 });

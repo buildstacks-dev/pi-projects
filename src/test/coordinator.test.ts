@@ -711,6 +711,7 @@ const out = (v) => console.log(typeof v === "string" ? v : JSON.stringify(v));
 const spin = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const acquire = () => { for (;;) { try { fs.mkdirSync(lock); return; } catch (e) { if (e.code !== "EEXIST") throw e; spin(2); } } };
 const release = () => { try { fs.rmdirSync(lock); } catch {} };
+const writeState = (s) => { const tmp = file + "." + process.pid + ".tmp"; fs.writeFileSync(tmp, JSON.stringify(s)); fs.renameSync(tmp, file); };
 if (a[0] === "whoami") out({ ok: true });
 else if (a[0] === "version") out({ api_revision: 31 });
 else if (a[0] === "events") setInterval(() => {}, 1000);
@@ -731,7 +732,7 @@ else {
     else if (a[0] === "block" && a[1] === "focus") {}
     else if (a[0] === "capture") out(pane?.screen ?? "");
     else code = 1;
-    if (write) fs.writeFileSync(file, JSON.stringify(s));
+    if (write) writeState(s);
   } finally { release(); }
   process.exit(code);
 }
