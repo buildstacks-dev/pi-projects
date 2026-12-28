@@ -118,6 +118,44 @@ describe("coordinator", { concurrency: 5 }, () => {
             await w.close();
         }
     });
+    test("user resolve and reopen notices reach the coordinator on its next turn without waking it", async () => {
+        const w = await world((ask) => {
+            if (ask.thread === "coordinator")
+                return done;
+            if (ask.lastRole === "user")
+                return call("no_reply_needed", { reason: "ready" });
+            return done;
+        });
+        register(w);
+        const host = await coordinator(w);
+        const turns = () => w.asks.filter((a) => a.thread === "coordinator").length;
+        try {
+            await host.send("/project open");
+            await host.send("/newtask Resting");
+            await w.state("T01", "idle");
+            const before = turns();
+            await host.send("/resolve T01");
+            await w.state("T01", "resolved");
+            await sleep(500);
+            assert.equal(turns(), before, "a user resolve does not wake the coordinator");
+            await host.send("/reopen T01");
+            await w.state("T01", "idle");
+            await sleep(500);
+            assert.equal(turns(), before, "a user reopen does not wake the coordinator");
+            const cards = await host.entries("pi-projects-report");
+            assert.ok(cards.some((e) => e.data.kind === "resolved" && /The user resolved T01/.test(e.data.body)));
+            assert.ok(cards.some((e) => e.data.kind === "update" && /The user reopened T01/.test(e.data.body)));
+            assert.equal(turns(), before, "the cards themselves do not trigger a turn");
+            await host.say("what happened to T01?");
+            const next = w.asks.filter((a) => a.thread === "coordinator").at(-1);
+            assert.match(next.all, /\[T01 · Resting\] The user resolved T01\./);
+            assert.match(next.all, /\[T01 · Resting\] The user reopened T01\./);
+        }
+        finally {
+            await host.close();
+            await w.close();
+        }
+    });
     test("finished and self-resolved threads wake the coordinator once per batch", async () => {
         const w = await world((ask) => {
             if (ask.thread === "coordinator")
