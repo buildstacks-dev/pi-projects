@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- The coordinator is now woken in one batched turn when threads finish with a report and become idle, or resolve themselves. Wakes are tracked durably by the supervisor: stale wakes are cancelled when a thread is resolved or starts another run, and pending wakes survive a coordinator reload or reconnect. Its policy owns the loop: it checks finished threads, resolves complete ones with `resolve_task`, routes follow-up work, and leaves threads open while another thread is still reviewing or waiting on them. The coordinator state marks why a thread cannot be resolved yet, such as an open question, running job, or worktree choice.
+- The coordinator is now woken in one batched turn when threads finish with a report and become idle, or resolve themselves. Wakes are tracked durably by the supervisor: stale wakes are cancelled when a thread is resolved or starts another run, pending wakes survive a coordinator reload or reconnect, and a running older supervisor is handled until it restarts. Its policy owns the loop: it checks finished threads, resolves complete ones with `resolve_task`, routes follow-up work, and leaves threads open while another thread is still reviewing or waiting on them. The coordinator state marks why a thread cannot be resolved yet, such as an open question, running job, or worktree choice.
 
 - Use `/reopen T12` in chat, or `D` to resolve and `R` to reopen or retry in Overview and thread tabs. User resolutions and reopens appear in coordinator chat without waking the model.
 

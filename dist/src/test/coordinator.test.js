@@ -239,6 +239,34 @@ describe("coordinator", { concurrency: 5 }, () => {
             await w.close();
         }
     });
+    test("a wake timer that expires while disconnected is rescheduled on reconnect", async () => {
+        const w = await world((ask) => (ask.thread === "coordinator" ? done : worker(ask)));
+        register(w);
+        const host = await coordinator(w);
+        const turns = () => w.asks.filter((a) => a.thread === "coordinator").length;
+        try {
+            await host.send("/project open Test");
+            await host.send("/newtask Wait for reconnect");
+            await w.state("T01", "idle");
+            await until("the report card", async () => (await host.entries("pi-projects-report")).length === 1);
+            await sleep(1280);
+            process.kill(w.supervisorPid(), "SIGKILL");
+            await sleep(400); // the 1.5s timer expires while the coordinator is offline
+            await w.reconnect();
+            await until("the recovered wake after reconnect", () => turns() > 0, 15_000);
+            const wake = w.asks.filter((a) => a.thread === "coordinator").at(-1);
+            assert.match(wake.all, /\[T01 · Wait for reconnect\] finished with a report and is idle/);
+            await until("the delivered wake to be cleared", async () => (await w.snapshot()).pendingWakes.length === 0);
+            await host.say("still tagged?");
+            assert.match(w.asks.at(-1).last, /\[M\d+(?: · previous coordinator message M\d+)?\]$/);
+            await sleep(1800);
+            assert.equal(turns(), 2, "one recovered wake and one user turn, with no duplicate wake");
+        }
+        finally {
+            await host.close();
+            await w.close();
+        }
+    });
     test("a relative data folder works, and a supervisor that cannot start says why", async () => {
         const w = await world((ask) => (ask.thread === "coordinator" ? done : worker(ask)));
         const host = await coordinator(w, { env: { PI_PROJECTS_ROOT: "try-here" } });

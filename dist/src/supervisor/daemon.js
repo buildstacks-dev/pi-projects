@@ -344,9 +344,11 @@ export class Daemon {
                 return {};
             }
             case "ack_wakes": {
-                const ids = Array.isArray(b.threadIds) ? b.threadIds.map(String) : [];
-                store.tx(() => store.clearWakes(ids));
-                return { cleared: ids };
+                const wakes = Array.isArray(b.wakes)
+                    ? b.wakes.map((w) => ({ threadId: String(w.threadId ?? ""), at: Number.isFinite(Number(w.at)) ? Number(w.at) : null }))
+                    : Array.isArray(b.threadIds) ? b.threadIds.map((id) => ({ threadId: String(id), at: null })) : [];
+                store.tx(() => store.clearWakes(wakes));
+                return { cleared: wakes };
             }
             case "record_chat_message": {
                 if (!["user", "coordinator"].includes(b.author))
@@ -626,9 +628,10 @@ export class Daemon {
         for (const d of store.pendingDecisions(thread.id))
             this.router.cancelDecision(d.id);
         store.setThreadState(thread.id, "resolved");
+        const wakeAt = Date.now();
         if (self)
-            store.recordWake(thread.id, thread.title, "resolved", summary?.slice(0, 400) ?? null);
-        store.emit("thread_resolved", thread.id, { title: thread.title, summary, by });
+            store.recordWake(thread.id, thread.title, "resolved", summary?.slice(0, 400) ?? null, wakeAt);
+        store.emit("thread_resolved", thread.id, { title: thread.title, summary, by, wakeAt: self ? wakeAt : null });
         // A worker that resolved itself finishes its turn first; settling then ends the process.
         if (!self)
             store.after(() => { void this.runner.stop(thread.id, "resolved"); });

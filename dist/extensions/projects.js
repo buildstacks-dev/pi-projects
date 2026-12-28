@@ -43,6 +43,7 @@ export default function piProjectsExtension(pi) {
         warnedOffline = false;
         warnedUpdate = false;
         shortLinks = 0;
+        warnedLegacy = false;
         timers = new Set();
         deliveries = new Map();
         wakes = new Map();
@@ -127,12 +128,21 @@ export default function piProjectsExtension(pi) {
                 }
                 apply(b, hello.snapshot);
                 // Recover wakes the previous session either never saw or did not finish delivering.
-                const pending = new Map(b.snapshot.pendingWakes.map((wake) => [wake.threadId, wake]));
-                for (const id of [...b.wakes.keys()])
-                    if (!pending.has(id))
-                        b.wakes.delete(id);
-                for (const wake of pending.values())
-                    upsertWake(b, wake);
+                const pendingWakes = b.snapshot.pendingWakes;
+                if (Array.isArray(pendingWakes)) {
+                    const pending = new Map(pendingWakes.map((wake) => [wake.threadId, wake]));
+                    for (const id of [...b.wakes.keys()])
+                        if (!pending.has(id))
+                            b.wakes.delete(id);
+                    for (const wake of pending.values())
+                        upsertWake(b, wake);
+                }
+                else if (!b.warnedLegacy) {
+                    // A supervisor from before durable wakes sends no pendingWakes and no reportDelivered flag.
+                    b.warnedLegacy = true;
+                    b.wakes.clear();
+                    notify(b.ctx, "The project supervisor is older than this plugin. Finished threads will not wake you until it restarts. Reopen the project or restart Pi to update it.", "warning");
+                }
                 const seen = new Set();
                 for (const event of [...hello.missed, ...early])
                     if (!seen.has(event.seq)) {
@@ -259,9 +269,8 @@ export default function piProjectsExtension(pi) {
     /** One coordinator turn for a batch of finished or self-resolved threads, never one turn per thread. */
     function upsertWake(b, item) {
         const existing = b.wakes.get(item.threadId);
-        if (existing && existing.kind === item.kind && existing.at === item.at)
-            return;
-        b.wakes.set(item.threadId, item);
+        if (!existing || existing.kind !== item.kind || existing.at !== item.at)
+            b.wakes.set(item.threadId, item);
         if (b.wakeScheduled || !b.wakes.size)
             return;
         b.wakeScheduled = true;
@@ -288,7 +297,7 @@ export default function piProjectsExtension(pi) {
             content: `${lines.join("\n")}\n\n${advice}`,
         }, { triggerTurn: true, deliverAs: "followUp" });
         const client = b.client;
-        void client?.request("ack_wakes", { threadIds: items.map((item) => item.threadId) }).then(() => { if (!b.disposed)
+        void client?.request("ack_wakes", { wakes: items.map((item) => ({ threadId: item.threadId, at: item.at })) }).then(() => { if (!b.disposed)
             void refresh(b); }).catch(() => { });
     }
     function handle(b, event) {
@@ -312,7 +321,7 @@ export default function piProjectsExtension(pi) {
                 break;
             case "thread_state_changed":
                 if (p.state === "idle" && p.reportDelivered === true)
-                    upsertWake(b, { threadId: event.threadId, title: p.title, kind: "finished", summary: null, at: event.at });
+                    upsertWake(b, { threadId: event.threadId, title: p.title, kind: "finished", summary: null, at: Number.isFinite(p.wakeAt) ? p.wakeAt : event.at });
                 else
                     clearWake(b, event.threadId);
                 if (p.state === "failed")
@@ -328,7 +337,7 @@ export default function piProjectsExtension(pi) {
             case "thread_resolved":
                 if (p.by === "worker") {
                     report("resolved", event, p.title, p.summary ?? "Done.", false);
-                    upsertWake(b, { threadId: event.threadId, title: p.title, kind: "resolved", summary: p.summary ?? null, at: event.at });
+                    upsertWake(b, { threadId: event.threadId, title: p.title, kind: "resolved", summary: p.summary ?? null, at: Number.isFinite(p.wakeAt) ? p.wakeAt : event.at });
                 }
                 else {
                     clearWake(b, event.threadId);

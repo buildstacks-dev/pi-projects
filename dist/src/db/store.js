@@ -137,9 +137,10 @@ export class Store {
         this.run("UPDATE threads SET state=?, rev=rev+1, last_error=?, last_activity_at=?, resolved_at=? WHERE id=?", state, extra.error === undefined ? (["failed", "interrupted"].includes(state) ? row.last_error : null) : extra.error, now, state === "resolved" ? now : null, id);
         // State changes make an earlier wake stale; a fresh idle finish with a delivered report records its own.
         this.clearWake(id);
-        if (state === "idle" && extra.reportDelivered === true)
-            this.recordWake(id, row.title, "finished", null);
-        this.emit("thread_state_changed", id, { state, from: row.state, title: row.title, error: extra.error ?? null, reportDelivered: extra.reportDelivered === true });
+        const wakeAt = state === "idle" && extra.reportDelivered === true ? now : null;
+        if (wakeAt !== null)
+            this.recordWake(id, row.title, "finished", null, wakeAt);
+        this.emit("thread_state_changed", id, { state, from: row.state, title: row.title, error: extra.error ?? null, reportDelivered: extra.reportDelivered === true, wakeAt });
     }
     pendingWakes() {
         try {
@@ -162,10 +163,9 @@ export class Store {
         if (rest.length !== list.length)
             this.saveWakes(rest);
     }
-    clearWakes(threadIds) {
-        const ids = new Set(threadIds);
+    clearWakes(items) {
         const list = this.pendingWakes();
-        const rest = list.filter((w) => !ids.has(w.threadId));
+        const rest = list.filter((wake) => !items.some((item) => item.threadId === wake.threadId && (item.at === null || item.at === wake.at)));
         if (rest.length !== list.length)
             this.saveWakes(rest);
     }
