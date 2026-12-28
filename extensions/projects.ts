@@ -615,6 +615,17 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     threadId: Type.String(), resolved: Type.Boolean(), summary: Type.Optional(Type.String({ maxLength: 400 })),
   }), (r) => (r.decisionId ? `${r.threadId} has work in its worktree, so the user is asked what to do with it (${r.decisionId}).` : `${r.threadId} is ${r.state}.`));
   tool("update_memory", "Remember", "update_memory", "Save a lasting decision or fact for this project. Reusing a slug replaces that note.", memorySchema, (r) => `Saved to ${r.path}.`);
+  tool("update_progress", "Progress", "update_progress",
+    "Maintain the project's short top-level progress list shown at the top of Overview. Each call replaces the whole list; pass an empty items list to clear it.",
+    Type.Object({
+      items: Type.Array(Type.Object({
+        status: StringEnum(["done", "in_progress", "pending"] as const),
+        text: Type.String({ minLength: 1, maxLength: 180, description: "Short top-level item, not per-thread detail" }),
+        threadId: Type.Optional(Type.String({ maxLength: 16, description: "Optional thread this item relates to, such as T02" })),
+      }), { maxItems: 12 }),
+    }),
+    (r) => r.done === 0 && r.pending === 0 && r.inProgress === 0 ? "Progress cleared."
+      : `Progress updated: ${r.done}/${r.done + r.inProgress + r.pending} done${r.inProgress ? `, ${r.inProgress} in progress` : ""}${r.pending ? `, ${r.pending} pending` : ""}.`);
 
   // Commands ------------------------------------------------------------------------------------------------------------------------------------------
   async function reopen(ctx: ExtensionContext, op: string, body: Record<string, unknown>): Promise<any> {
@@ -877,6 +888,12 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
   function statusText(b: Binding): string {
     const s = b.snapshot!;
     const lines = [`${s.project.name} · ${s.project.workspaceRoot}`, `Default model: ${s.project.defaultModel ?? "Pi's default model"} (${s.project.defaultThinking})`];
+    const progress = s.progress?.items ?? [];
+    if (progress.length) {
+      const marks = { done: "✓", in_progress: "✱", pending: "○" };
+      const done = progress.filter((i) => i.status === "done").length;
+      lines.push("", `Progress (${done}/${progress.length} done)`, ...progress.map((i) => `  ${marks[i.status]} ${i.text}${i.threadId ? ` · ${i.threadId}` : ""}`));
+    }
     if (s.decisions.length) lines.push("", "Needs you", ...s.decisions.map((d) => `  ${d.id} · ${d.threadId} · ${d.question.split("\n")[0]}`));
     lines.push("", s.threads.length ? "Threads" : "No threads yet");
     for (const t of s.threads) {

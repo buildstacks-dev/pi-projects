@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { chmodSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import {
-  type ArtifactView, type DecisionView, type DeliveryView, type DurableEvent, type JobView, type ProjectView,
-  type ThreadState, type ThreadView, type WakeView, WireError,
+  type ArtifactView, type DecisionView, type DeliveryView, type DurableEvent, type JobView, type ProjectProgress,
+  type ProjectView, type ProgressItem, type ProgressStatus, type ThreadState, type ThreadView, type WakeView, WireError,
 } from "../protocol/wire.js";
 import { PRAGMAS } from "./index-db.js";
 import { migrate } from "./schema.js";
@@ -147,6 +147,23 @@ export class Store {
     } catch { return []; }
   }
   private saveWakes(list: WakeView[]): void { this.setState("pending_wakes", JSON.stringify(list)); }
+  /** The coordinator's top-level progress list. Stored as a small JSON value in project_state, so it survives restarts. */
+  progress(): ProjectProgress {
+    let parsed: any;
+    try { parsed = JSON.parse(this.state("progress") ?? "null"); } catch { parsed = null; }
+    const statuses: ProgressStatus[] = ["done", "in_progress", "pending"];
+    const items: ProgressItem[] = (Array.isArray(parsed?.items) ? parsed.items : []).flatMap((item: any) =>
+      item && typeof item.text === "string" && item.text.trim() && statuses.includes(item.status)
+        ? [{ status: item.status as ProgressStatus, text: String(item.text), threadId: typeof item.threadId === "string" && item.threadId ? item.threadId : null }]
+        : []);
+    const updatedAt = typeof parsed?.updatedAt === "number" && Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : null;
+    return { items, updatedAt };
+  }
+  setProgress(items: ProgressItem[]): ProjectProgress {
+    const progress: ProjectProgress = { items, updatedAt: Date.now() };
+    this.setState("progress", JSON.stringify(progress));
+    return progress;
+  }
   recordWake(threadId: string, title: string, kind: WakeView["kind"], summary: string | null, at = Date.now()): void {
     const list = this.pendingWakes().filter((w) => w.threadId !== threadId);
     list.push({ threadId, title, kind, summary, at });

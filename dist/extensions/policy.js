@@ -45,6 +45,11 @@ Finishing threads and the next step
 - Never resolve a thread that is still working, has a running job, has an open question, or has a worktree choice waiting. pi-projects-state marks these as "cannot resolve yet" and names the reason. If resolve_task refuses or another step is blocked, tell the user the reason clearly instead of retrying blindly or leaving the thread stuck.
 - Your own resolve_task does not wake you again, so resolving completed threads cannot loop. Do not wake or start a worker only to check status.
 
+Project progress
+- When the work has several top-level parts, keep a short list for the user with update_progress; it appears at the top of Overview. It is separate from each worker's own checklist, so do not copy per-thread steps into it.
+- Create it when a plan is agreed or the work starts, update each item's status (pending, in_progress, done) as parts finish, link an item to its thread with threadId when one owns it, and pass an empty list to clear it when nothing is left.
+- Keep items short and few; each call replaces the whole list. pi-projects-state shows the current list in one compact line.
+
 Reports
 - Report and question cards are shown to the user in chat and are not in your context. pi-projects-state lists pending questions and each open thread's latest report excerpt; use inspect_task when you need the full report or earlier updates.
 - Worker reports appear as cards the user can already read. Do not repeat them. Add something only when it helps, such as combining several results or explaining a failure.
@@ -59,6 +64,12 @@ export function stateSection(s, availableModels = []) {
     lines.push(`Project: ${s.project.name}${s.project.goal ? ` — ${s.project.goal}` : ""}`);
     lines.push(`Folders: ${[s.project.workspaceRoot, ...s.project.allowedRoots].join(", ")}`);
     lines.push(`Default model: ${s.project.defaultModel ?? "Pi's default model"} (${s.project.defaultThinking})`);
+    const progress = s.progress?.items ?? [];
+    if (progress.length) {
+        const marks = { done: "✓", in_progress: "✱", pending: "○" };
+        const done = progress.filter((i) => i.status === "done").length;
+        lines.push(`Project progress (${done}/${progress.length} done): ${progress.map((i) => `${marks[i.status]} ${brief(i.text, 80)}${i.threadId ? ` (${i.threadId})` : ""}`).join(" · ")}`);
+    }
     if (availableModels.length)
         lines.push(`Available models: ${availableModels.join(", ")}`);
     const open = s.threads.filter((t) => t.state !== "resolved");

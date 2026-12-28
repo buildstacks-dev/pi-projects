@@ -1,11 +1,13 @@
 import path from "node:path";
-import { fuzzyFilter, ScrollView, VStack } from "@earendil-works/pi-tui";
+import { fuzzyFilter, ScrollView, truncateToWidth, VStack } from "@earendil-works/pi-tui";
 import { projectPaths } from "../config/paths.js";
 import type { WireClient } from "../protocol/client.js";
 import { titleFrom } from "../protocol/relay.js";
-import type { ArtifactView, ThreadView } from "../protocol/wire.js";
+import type { ArtifactView, ProgressItem, ThreadView } from "../protocol/wire.js";
 import { BaseApp, Lines, type ViewerOptions } from "./base-app.js";
-import { age, bold, cyan, dim, inverse, oneLine, red, row, size, STATE, wrap, yellow } from "./style.js";
+import { age, bold, cyan, dim, green, inverse, oneLine, red, row, size, STATE, wrap, yellow } from "./style.js";
+
+const CHECK = { done: green("✓"), in_progress: cyan("✱"), pending: dim("○") };
 
 type View = "threads" | "context" | "memory";
 interface Item { key: string; search: string; threadId?: string; decisionId?: string; artifact?: ArtifactView; file?: string; lines: (width: number, selected: boolean) => string[] }
@@ -25,6 +27,8 @@ export class OverviewApp extends BaseApp {
   private readonly scroll = new ScrollView(this.body, { primary: true, scrollbar: "auto" });
   private rows = new Map<string, { top: number; height: number }>();
   private reveal = false;
+  private progressHeight = 0;
+  private revealTimer?: NodeJS.Timeout;
 
   constructor(options: ViewerOptions) {
     super(options);
@@ -117,7 +121,108 @@ export class OverviewApp extends BaseApp {
     const tabs = VIEWS.map((v) => { const name = v[0]!.toUpperCase() + v.slice(1); return v === this.view ? inverse(` ${name} `) : dim(` ${name} `); }).join(" ");
     const search = this.filtering || this.filter ? `${cyan("/")} ${this.filter}${this.filtering ? "▏" : dim("  Esc clears")}` : dim(`/ search ${this.view}…`);
     const model = s ? `${s.project.defaultModel ?? "Pi's default model"} · ${s.project.defaultThinking}` : "";
-    return [row(bold(`OVERVIEW · ${oneLine(s?.project.name ?? "")}`), active ? `${active} active` : "", width), row(dim("Default model"), dim(model), width), tabs, search, dim("─".repeat(width))];
+    return [row(bold(`OVERVIEW · ${oneLine(s?.project.name ?? "")}`), active ? `${active} active` : "", width), row(dim("Default model"), dim(model), width), tabs, search, ...this.renderProgress(width), dim("─".repeat(width))];
+  }
+  /**
+   * The coordinator's top-level progress block, at the top of every Overview view. Empty when there are no items.
+   * Its height is capped to leave rows for the thread list, and items wrap in narrow panes.
+   */
+  private renderProgress(width: number): string[] {
+    const items = this.snapshot?.progress?.items ?? [];
+    if (!items.length) {
+      if (this.progressHeight) {
+        this.progressHeight = 0;
+        this.reveal = true;
+        clearTimeout(this.revealTimer);
+        // The scroll view learns its new height after this render; reveal the selection once it has.
+        this.revealTimer = setTimeout(() => { this.reveal = true; this.render(); }, 0);
+      }
+      return [];
+    }
+    const done = items.filter((item) => item.status === "done").length;
+    const rows = this.options.terminal.rows || 40;
+    // Title, model, tabs, search and separator take 5 lines. Keep at least 3 lines for the thread list.
+    const maxLines = Math.min(12, Math.max(0, rows - 5 - this.footer.render(width).length - 3));
+    const lines = maxLines ? this.progressLines(items, width, done, maxLines) : [];
+    if (lines.length !== this.progressHeight) {
+      this.progressHeight = lines.length;
+      if (this.snapshot) {
+        this.reveal = true;
+        clearTimeout(this.revealTimer);
+        // The scroll view learns its new height after this render; reveal the selection once it has.
+        this.revealTimer = setTimeout(() => { this.reveal = true; this.render(); }, 0);
+      }
+    }
+    return lines;
+  }
+  private progressLines(items: ProgressItem[], width: number, done: number, maxLines: number): string[] {
+    const inProgress = items.findIndex((item) => item.status === "in_progress");
+    const next = items.findIndex((item) => item.status !== "done");
+    const active = inProgress >= 0 ? inProgress : next >= 0 ? next : 0;
+    const heading = row(bold("PROGRESS"), dim(`${done}/${items.length} done`), width);
+    const labelOf = (item: ProgressItem) => (item.status === "done" ? dim(oneLine(item.text)) : oneLine(item.text));
+    const linkOf = (item: ProgressItem) => (item.threadId ? dim(`  ${item.threadId}`) : "");
+    if (maxLines === 1) {
+      const item = items[active]!;
+      const hidden = items.length - 1;
+      return [truncateToWidth(`${bold("PROGRESS")} ${dim(`${done}/${items.length}`)}  ${CHECK[item.status]} ${labelOf(item)}${linkOf(item)}${hidden ? dim(`  +${hidden}`) : ""}`, width)];
+    }
+    const full = items.map((item) => this.progressItemLines(item, width, Infinity));
+    if (1 + full.reduce((sum, lines) => sum + lines.length, 0) <= maxLines) return [heading, ...full.flat()];
+
+    // Not everything fits. Keep the active item, then the next items and nearby earlier ones, one line each when space is tight.
+    const compact = maxLines === 2;
+    const itemBudget = maxLines - 1 - (compact ? 0 : 1);
+    const chosen = new Map<number, { lines: string[]; cap: number }>();
+    let used = 0;
+    const add = (index: number, cap: number) => {
+      if (chosen.has(index)) return;
+      const limit = Math.min(cap, itemBudget - used);
+      if (limit < 1) return;
+      const lines = this.progressItemLines(items[index]!, width, limit);
+      chosen.set(index, { lines, cap: limit });
+      used += lines.length;
+    };
+    add(active, Math.min(2, itemBudget));
+    for (let i = active + 1; i < items.length; i++) add(i, 1);
+    for (let i = active - 1; i >= 0; i--) add(i, 1);
+    const hidden = items.length - chosen.size;
+
+    if (!hidden) {
+      // Every item is present, so no overflow line is needed; give any spare lines to the active item first, then the others.
+      const order = [active, ...Array.from({ length: items.length }, (_, i) => i).filter((i) => i !== active)];
+      let spare = maxLines - 1 - used;
+      for (const index of order) {
+        if (spare <= 0) break;
+        const entry = chosen.get(index);
+        if (!entry) continue;
+        const want = Math.min(spare, full[index]!.length - entry.lines.length);
+        if (want <= 0) continue;
+        const before = entry.lines.length;
+        entry.cap += want;
+        entry.lines = this.progressItemLines(items[index]!, width, entry.cap);
+        spare -= entry.lines.length - before;
+      }
+      const sorted = [...chosen.entries()].sort((a, b) => a[0] - b[0]);
+      return [heading, ...sorted.flatMap(([, entry]) => entry.lines)];
+    }
+
+    const sorted = [...chosen.entries()].sort((a, b) => a[0] - b[0]);
+    if (compact) {
+      if (!sorted.length) return [heading, row("", dim(`+${hidden} more`), width)];
+      const item = items[sorted[0]![0]]!;
+      const line = row(`  ${CHECK[item.status]} ${labelOf(item)}${linkOf(item)}`, dim(`+${hidden} more`), width);
+      return [heading, line];
+    }
+    return [heading, ...sorted.flatMap(([, entry]) => entry.lines), dim(`  … ${hidden} more`)];
+  }
+  private progressItemLines(item: ProgressItem, width: number, maxRows = 2): string[] {
+    const label = item.status === "done" ? dim(oneLine(item.text)) : oneLine(item.text);
+    const link = item.threadId ? dim(`  ${item.threadId}`) : "";
+    const wrapped = wrap(`${label}${link}`, Math.max(8, width - 4), "", Infinity);
+    const shown = wrapped.slice(0, maxRows);
+    if (wrapped.length > maxRows && shown.length) shown[shown.length - 1] = truncateToWidth(shown[shown.length - 1]!, Math.max(1, width - 4), "…");
+    return shown.map((line, index) => `${index === 0 ? `  ${CHECK[item.status]} ` : "    "}${line}`);
   }
   private renderBody(width: number): string[] {
     this.rows.clear();

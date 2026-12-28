@@ -24,7 +24,7 @@ class FakeTerminal implements Terminal {
   clearLine(): void {} clearFromCursor(): void {} clearScreen(): void {} setTitle(): void {} setProgress(): void {}
   setProgramStatus(status: any): void { this.status = status; }
   type(...keys: string[]): void { for (const key of keys) this.onInput!(key); }
-  resize(columns: number): void { this.columns = columns; this.onResize!(); }
+  resize(columns: number, rows = this.rows): void { this.columns = columns; this.rows = rows; this.onResize!(); }
 }
 function open(w: World, threadId?: string, columns = 60) {
   const terminal = new FakeTerminal(columns);
@@ -128,6 +128,118 @@ test("overview: groups, answering, replying, stopping, filtering and context", a
     await v.shows(/Notes \(0\)/);
     v.terminal.type("q");
     assert.equal(v.exited(), 0);
+  } finally { v.app.quit(); await w.close(); }
+});
+
+test("overview: the project progress block sits above threads, wraps when narrow, fits short panes and hides when empty", async () => {
+  const w = await world((ask) => (ask.lastRole === "tool" ? done : call("post_update", { text: "Reported" })));
+  const v = open(w);
+  try {
+    await v.shows(/No threads yet/);
+    assert.doesNotMatch(v.screen(), /PROGRESS/, "nothing is shown without progress items");
+    const id = await w.start("Build progress");
+    await w.state(id, "idle");
+    await v.shows(/IDLE \(1\)/);
+    await w.client.request("update_progress", { items: [
+      { status: "done", text: "Plan the work" },
+      { status: "in_progress", text: "Build the progress block with a longer label", threadId: id },
+      { status: "pending", text: "Verify in a narrow pane" },
+    ] });
+    await v.shows(/PROGRESS +1\/3 done\n.*✓ Plan the work\n.*✱ Build the progress block[\s\S]*○ Verify in a narrow pane/);
+    await v.shows(/Build the progress block[\s\S]*T01/);
+    const screen = v.screen();
+    assert.ok(screen.indexOf("PROGRESS") < screen.indexOf("IDLE (1)"), "the block is above the thread list");
+
+    // Narrow: item text wraps instead of disappearing, and control codes stay out.
+    await w.client.request("update_progress", { items: [
+      { status: "done", text: "Plan the work" },
+      { status: "in_progress", text: "Build a narrow \u001b[31mprogress label that wraps", threadId: id },
+      { status: "pending", text: "Verify in a narrow pane" },
+    ] });
+    v.terminal.resize(32);
+    await v.shows(/PROGRESS +1\/3 done/);
+    await v.shows(/Build a narrow[\s\S]*progress[\s\S]*label that wraps/);
+    assert.ok(!v.screen().includes("\u001b[31m"), "escape codes from item text are stripped");
+
+    // Short: the block gives up lines so the thread list stays visible.
+    v.terminal.resize(60, 14);
+    await v.shows(/PROGRESS +1\/3 done/);
+    await v.shows(/IDLE \(1\)/);
+    await v.shows(/… \d+ more/);
+
+    // Clearing hides the block again.
+    v.terminal.resize(60, 40);
+    await w.client.request("update_progress", { items: [] });
+    await until("the progress block to disappear", () => !/PROGRESS/.test(v.screen()));
+    await v.shows(/IDLE \(1\)/);
+  } finally { v.app.quit(); await w.close(); }
+});
+
+test("overview: progress overflow keeps the active item and breakdown instead of only an overflow count", async () => {
+  const w = await world((ask) => (ask.lastRole === "tool" ? done : call("post_update", { text: "Reported" })));
+  const v = open(w);
+  try {
+    const id = await w.start("Work");
+    await w.state(id, "idle");
+    await v.shows(/IDLE \(1\)/);
+    const long = "Long first item ".repeat(11).trim();
+    await w.client.request("update_progress", { items: [
+      { status: "done", text: long },
+      ...Array.from({ length: 9 }, (_, i) => ({ status: "done", text: `Done ${i + 2}` })),
+      { status: "in_progress", text: "Current active task", threadId: id },
+      { status: "pending", text: "Next pending task" },
+    ] });
+    // Reviewer's case: 24 columns x 30 rows, a 180-character first item and 10/12 done.
+    v.terminal.resize(24, 30);
+    await v.shows(/PROGRESS +10\/12 done/);
+    await v.shows(/Current active task/);
+    await v.shows(/Next pending task/);
+    await v.shows(/… 3 more/);
+    await v.shows(/Done 10/);
+    const block = v.screen().split("PROGRESS")[1]!.split("─")[0]!;
+    assert.ok(block.split("\n").length >= 11, `the block uses the available lines instead of wasting them:\n${v.screen()}`);
+
+    // A two-line block still shows the current item and an accurate hidden count.
+    await w.client.request("update_progress", { items: [
+      { status: "done", text: "Earlier done" },
+      { status: "in_progress", text: "Now working" },
+      { status: "pending", text: "Later work" },
+    ] });
+    v.terminal.resize(60, 13);
+    await v.shows(/PROGRESS +1\/3 done\n[^\n]*Now working[^\n]*\+2 more/);
+    await v.shows(/IDLE \(1\)/);
+
+    // The active item stays visible even when it is late in a long list at full height.
+    await w.client.request("update_progress", { items: [
+      ...Array.from({ length: 10 }, (_, i) => ({ status: "done", text: `Task ${i + 1}` })),
+      { status: "in_progress", text: "Late active item" },
+      { status: "pending", text: "After active" },
+    ] });
+    v.terminal.resize(60, 40);
+    await v.shows(/PROGRESS +10\/12 done/);
+    await v.shows(/Late active item/);
+    await v.shows(/After active/);
+    await v.shows(/… 2 more/);
+  } finally { v.app.quit(); await w.close(); }
+});
+
+test("overview: the selected thread stays visible when the progress block grows in a short pane", async () => {
+  const w = await world((ask) => (ask.lastRole === "tool" ? done : call("post_update", { text: "Reported" })));
+  const v = open(w);
+  try {
+    await w.client.request("set_project", { maxConcurrentWorkers: 6 });
+    const ids = await Promise.all(Array.from({ length: 6 }, (_, i) => w.start(`Task ${i + 1}`)));
+    for (const id of ids) await w.state(id, "idle");
+    v.terminal.resize(60, 16);
+    await v.shows(/IDLE \(6\)/);
+    for (let i = 0; i < 4; i++) v.terminal.type("j");
+    await sleep(100);
+    const chosen = v.screen().split("\n").find((line) => line.includes("❯"));
+    const selectedId = /T\d+/.exec(chosen ?? "")?.[0];
+    assert.ok(selectedId, `a thread is selected:\n${v.screen()}`);
+    await w.client.request("update_progress", { items: Array.from({ length: 12 }, (_, i) => ({ status: "done", text: `Item ${i + 1}` })) });
+    await v.shows(/PROGRESS +12\/12 done/);
+    await until("the selected thread to stay visible", () => v.screen().split("\n").some((line) => line.includes("❯") && line.includes(selectedId)));
   } finally { v.app.quit(); await w.close(); }
 });
 

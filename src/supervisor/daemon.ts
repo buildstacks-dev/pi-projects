@@ -5,7 +5,7 @@ import { ensureProjectDirs, projectPaths, type ProjectPaths } from "../config/pa
 import { pidAlive } from "../db/index-db.js";
 import { Store } from "../db/store.js";
 import { formatSystem } from "../protocol/relay.js";
-import { type DurableEvent, LineDecoder, PROTOCOL, type Role, type Snapshot, type ThreadDetail, VERSION, WireError } from "../protocol/wire.js";
+import { type DurableEvent, LineDecoder, PROTOCOL, type ProgressItem, type Role, type Snapshot, type ThreadDetail, VERSION, WireError } from "../protocol/wire.js";
 import { RexReconciler } from "../rex/reconciler.js";
 import { createRepo, firstCommitProblem, inspectRepo, previewFirstCommit, type Work } from "../git/worktrees.js";
 import { checkedPath, stageArtifact } from "./artifacts.js";
@@ -30,7 +30,7 @@ interface Client {
 
 const COORDINATOR_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "record_chat_message", "start_task", "route_message", "reply_thread",
   "answer_decision", "decision_text", "stop_task", "retry_task", "set_thread_model", "resolve_task", "inspect_task", "list_tasks", "list_messages", "stop_job", "job_output",
-  "attach_context", "pin_artifact", "update_memory", "open_rex_view", "close_overview", "close_viewers", "ack_events", "ack_wakes", "set_project", "shutdown", "check_worktree", "init_repo", "finish_worktree", "write_logs"]);
+  "attach_context", "pin_artifact", "update_memory", "update_progress", "open_rex_view", "close_overview", "close_viewers", "ack_events", "ack_wakes", "set_project", "shutdown", "check_worktree", "init_repo", "finish_worktree", "write_logs"]);
 const WORKER_OPS = new Set(["worker_checklist", "worker_post", "worker_decision", "worker_react", "worker_list_peers", "worker_peer_send",
   "worker_publish_artifact", "worker_resolve", "worker_no_reply", "worker_close_decision", "worker_update_memory", "worker_start_job", "worker_list_jobs",
   "worker_job_output", "worker_stop_job", "worker_dialog", "worker_unshowable", "worker_screen", "get_worker_context"]);
@@ -262,7 +262,7 @@ export class Daemon {
       decisions: store.pendingDecisions().map((d) => store.decisionView(d)),
       artifacts: store.latestArtifacts().map((a) => store.artifactView(a, this.paths.objects)),
       jobs: this.jobs.running().map((j) => store.jobView(j)), deliveries: store.deliveryViews(), memory: listMemory(this.paths),
-      pendingWakes: store.pendingWakes(),
+      pendingWakes: store.pendingWakes(), progress: store.progress(),
       rexAvailable: this.rex.available, coordinatorAttached: [...this.clients].some((c) => c.role === "coordinator"),
     };
   }
@@ -416,6 +416,7 @@ export class Daemon {
         return { id, pinned };
       }
       case "update_memory": return this.memory(b, "coordinator");
+      case "update_progress": return this.updateProgress(b);
       case "set_project": {
         if (b.goal !== undefined) store.run("UPDATE projects SET goal=?, updated_at=? WHERE id=?", String(b.goal).slice(0, 2000), Date.now(), store.projectId);
         if (b.maxConcurrentWorkers !== undefined) {
@@ -524,6 +525,26 @@ export class Daemon {
     const result = updateMemory(this.paths, b as any, source);
     this.store.emit("memory_updated", source === "coordinator" ? null : source, { slug: result.slug });
     return result;
+  }
+  /** Replaces the coordinator's short top-level progress list. An empty list clears it. */
+  private updateProgress(b: Row): Row {
+    const { store } = this;
+    if (!Array.isArray(b.items)) throw new WireError("BAD_REQUEST", "items must be a list");
+    if (b.items.length > 12) throw new WireError("BAD_REQUEST", "items must have at most 12 entries; keep the progress list short");
+    const statuses = new Set(["done", "in_progress", "pending"]);
+    const items: ProgressItem[] = b.items.map((raw: Row, index: number) => {
+      if (!raw || typeof raw !== "object") throw new WireError("BAD_REQUEST", `items[${index}] must be an object`);
+      if (typeof raw.status !== "string" || !statuses.has(raw.status)) throw new WireError("BAD_REQUEST", `items[${index}].status must be done, in_progress or pending`);
+      const label = text(raw.text, `items[${index}].text`, 180).replace(/\s+/g, " ").trim();
+      if (!label) throw new WireError("BAD_REQUEST", `items[${index}].text is required`);
+      const linked = raw.threadId === undefined || raw.threadId === null || String(raw.threadId).trim() === "" ? null : store.requireThread(raw.threadId).id;
+      return { status: raw.status as ProgressItem["status"], text: label, threadId: linked };
+    });
+    const progress = store.setProgress(items);
+    const done = items.filter((i) => i.status === "done").length;
+    const inProgress = items.filter((i) => i.status === "in_progress").length;
+    store.emit("progress_updated", null, { done, total: items.length });
+    return { ...progress, done, inProgress, pending: items.length - done - inProgress };
   }
   private resolve(thread: Row, resolved: boolean, summary: string | null, by: "worker" | "user" | "coordinator", work: Work | null = null): Row {
     const { store } = this;

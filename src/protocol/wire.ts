@@ -23,8 +23,12 @@ export type DeliveryMode = "steer" | "followUp";
 export type DeliveryStatus = "queued" | "accepted" | "applied" | "failed" | "cancelled";
 export type Role = "coordinator" | "viewer" | "worker";
 
-export interface ChecklistItem { status: "done" | "in_progress" | "pending"; text: string }
+export type ProgressStatus = "done" | "in_progress" | "pending";
+export interface ChecklistItem { status: ProgressStatus; text: string }
 export interface Checklist { heading: string; items: ChecklistItem[] }
+/** The coordinator's short top-level progress list, separate from per-thread checklists. */
+export interface ProgressItem { status: ProgressStatus; text: string; threadId: string | null }
+export interface ProjectProgress { items: ProgressItem[]; updatedAt: number | null }
 
 export interface ProjectView {
   id: string; name: string; goal: string; workspaceRoot: string; allowedRoots: string[];
@@ -64,7 +68,7 @@ export interface WakeView { threadId: string; title: string; kind: "finished" | 
 export interface Snapshot {
   seq: number; version: string; project: ProjectView; threads: ThreadView[]; decisions: DecisionView[];
   artifacts: ArtifactView[]; jobs: JobView[]; deliveries: DeliveryView[]; memory: MemoryView[];
-  pendingWakes: WakeView[];
+  pendingWakes: WakeView[]; progress: ProjectProgress;
   rexAvailable: boolean; coordinatorAttached: boolean;
 }
 export interface TimelineItem { at: number; kind: string; id: string; [key: string]: unknown }
