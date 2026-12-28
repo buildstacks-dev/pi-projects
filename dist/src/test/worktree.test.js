@@ -273,7 +273,7 @@ describe("worktrees", { concurrency: 5 }, () => {
             await host.send("/worktree T01 merge");
             await w.state("T01", "resolved");
             assert.equal(read(w.workspace, "a.txt"), "two\n");
-            await until("the report", async () => (await host.entries("pi-projects-report")).some((e) => /is resolved\nMerged into main/.test(e.content)));
+            await until("the report", async () => (await host.entries("pi-projects-report")).some((e) => e.data.kind === "resolved" && /Merged into main/.test(e.data.body)));
         }
         finally {
             await host.close();

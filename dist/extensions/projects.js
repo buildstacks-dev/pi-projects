@@ -9,7 +9,7 @@ import { titleFrom } from "../src/protocol/relay.js";
 import { VERSION } from "../src/protocol/wire.js";
 import { COORDINATOR_POLICY, HELP, stateSection } from "./policy.js";
 import { artifactIds, memorySchema, StringEnum, thinkingLevels, Type } from "./schemas.js";
-const RECEIPT = "pi-projects-receipt", REPORT = "pi-projects-report", STATUS = "pi-projects-status", WIDGET = "pi-projects", WAKE = "pi-projects-wake";
+const RECEIPT = "pi-projects-receipt", REPORT = "pi-projects-report", TRIGGER = "pi-projects-report-trigger", NOTICE = "pi-projects-notice", STATUS = "pi-projects-status", WIDGET = "pi-projects", WAKE = "pi-projects-wake";
 const WAKE_BATCH_MS = 1500;
 const EMOJI = { "+1": "👍", eyes: "👀", check: "✅", heart: "❤️" };
 const SECTIONS = ["pi-projects-policy", "project-instructions", "project-memory", "pi-projects-state"];
@@ -264,7 +264,16 @@ export default function piProjectsExtension(pi) {
     // Events from the supervisor -----------------------------------------------------------------------------------------------------------
     function report(kind, event, title, body, trigger, decisionId) {
         const label = { update: "", decision: " needs the user's answer", failed: " failed", interrupted: " was interrupted", resolved: " is resolved", reply: "" }[kind];
-        pi.sendMessage({ customType: REPORT, content: `[${event.threadId} · ${title}]${label}${decisionId ? ` (${decisionId})` : ""}\n${body}`, display: true, details: { threadId: event.threadId, title, kind, decisionId } }, trigger ? { triggerTurn: true, deliverAs: "followUp" } : { triggerTurn: false });
+        const content = `[${event.threadId} · ${title}]${label}${decisionId ? ` (${decisionId})` : ""}\n${body}`;
+        // The card is display-only: custom entries stay out of the coordinator's LLM context.
+        pi.appendEntry(REPORT, { threadId: event.threadId, title, kind, decisionId, body });
+        // Failures and answers typed in a thread's tab still need a turn, with the details in the hidden message (which stays in later context too).
+        if (trigger)
+            pi.sendMessage({ customType: TRIGGER, content, display: false, details: { threadId: event.threadId, title, kind, decisionId, body } }, { triggerTurn: true, deliverAs: "followUp" });
+    }
+    /** A quiet coordinator notice that does not start a turn but is visible on the next one. */
+    function notice(content) {
+        pi.sendMessage({ customType: NOTICE, content, display: false }, { triggerTurn: false });
     }
     /** One coordinator turn for a batch of finished or self-resolved threads, never one turn per thread. */
     function upsertWake(b, item) {
@@ -331,8 +340,10 @@ export default function piProjectsExtension(pi) {
                 break;
             case "thread_reopened":
                 clearWake(b, event.threadId);
-                if (p.by === "user")
+                if (p.by === "user") {
                     report("update", event, p.title, `The user reopened ${event.threadId}.`, false);
+                    notice(`[${event.threadId} · ${p.title}] The user reopened ${event.threadId}.`);
+                }
                 break;
             case "thread_resolved":
                 if (p.by === "worker") {
@@ -341,8 +352,10 @@ export default function piProjectsExtension(pi) {
                 }
                 else {
                     clearWake(b, event.threadId);
-                    if (p.by === "user")
+                    if (p.by === "user") {
                         report("resolved", event, p.title, `The user resolved ${event.threadId}.`, false);
+                        notice(`[${event.threadId} · ${p.title}] The user resolved ${event.threadId}.`);
+                    }
                 }
                 break;
             case "worktree_finished":
@@ -385,17 +398,16 @@ export default function piProjectsExtension(pi) {
         },
     }));
     pi.registerEntryRenderer(STATUS, (entry) => new Text(entry.data?.text ?? "", 1, 1));
-    pi.registerMessageRenderer(REPORT, (message, { outputPad }, theme) => {
-        const d = message.details;
-        const content = typeof message.content === "string" ? message.content : "";
+    pi.registerEntryRenderer(REPORT, (entry, _options, theme) => {
+        const d = entry.data;
         if (!d)
             return undefined;
         const color = d.kind === "failed" ? "error" : d.kind === "decision" || d.kind === "interrupted" ? "warning" : d.kind === "resolved" ? "success" : "accent";
         const suffix = { update: "", decision: "  needs you", failed: "  failed", interrupted: "  interrupted", resolved: "  resolved", reply: "  reply" }[d.kind];
-        const box = new Box(outputPad, 1, (line) => theme.bg("customMessageBg", line));
+        const box = new Box(1, 1, (line) => theme.bg("customMessageBg", line));
         const inner = new Container();
         inner.addChild(new Text(theme.fg(color, theme.bold(`↩ ${d.threadId} · ${d.title}${suffix}`)), 0, 0));
-        inner.addChild(new Markdown(content.slice(content.indexOf("\n") + 1), 0, 0, getMarkdownTheme()));
+        inner.addChild(new Markdown(d.body, 0, 0, getMarkdownTheme()));
         box.addChild(inner);
         return box;
     });

@@ -180,6 +180,9 @@ export class Store {
         const deps = this.all("SELECT * FROM thread_dependencies");
         const jobs = new Map(this.all("SELECT thread_id, COUNT(*) AS n FROM jobs WHERE status='running' GROUP BY thread_id").map((r) => [r.thread_id, r.n]));
         const cost = new Map(this.all("SELECT thread_id, SUM(cost_usd) AS n, MAX(CASE WHEN status IN ('starting','running') THEN started_at END) AS s FROM runs GROUP BY thread_id").map((r) => [r.thread_id, r]));
+        const reports = new Map(this.all(`SELECT thread_id, body FROM worker_updates WHERE notified_chat=1 AND id=(
+      SELECT id FROM worker_updates w2 WHERE w2.thread_id=worker_updates.thread_id AND w2.notified_chat=1
+      ORDER BY w2.created_at DESC, w2.id DESC LIMIT 1)`).map((r) => [r.thread_id, String(r.body).length > 1200 ? `${String(r.body).slice(0, 1199)}…` : String(r.body)]));
         return rows.map((r) => ({
             id: r.id, title: r.title, brief: r.brief, state: r.state, rev: r.rev, cwd: r.cwd, model: r.model,
             thinkingLevel: r.thinking_level, checklist: r.checklist_json ? JSON.parse(r.checklist_json) : null,
@@ -187,6 +190,7 @@ export class Store {
             createdAt: r.created_at, resolvedAt: r.resolved_at,
             reportDelivered: r.state === "idle" && !!this.get(`SELECT 1 FROM worker_updates WHERE thread_id=? AND notified_chat=1
         AND run_id=(SELECT id FROM runs WHERE thread_id=? ORDER BY generation DESC LIMIT 1) LIMIT 1`, r.id, r.id),
+            lastReport: reports.get(r.id) ?? null,
             dependsOn: deps.filter((d) => d.thread_id === r.id).map((d) => d.depends_on_thread_id),
             runningJobs: Number(jobs.get(r.id) ?? 0), costUsd: Number(cost.get(r.id)?.n ?? 0), runStartedAt: cost.get(r.id)?.s ?? null,
             worktree: this.worktree(r.worktree_json),
