@@ -380,7 +380,7 @@ export default function piProjectsExtension(pi) {
     function receipt(result) {
         if (!result?.deliveryId)
             return;
-        pi.appendEntry(RECEIPT, { kind: "delivery", deliveryId: result.deliveryId, messageId: result.citedMessageIds?.at(-1), threadId: result.threadId, title: result.title, status: "queued" });
+        pi.appendEntry(RECEIPT, { kind: "delivery", deliveryId: result.deliveryId, messageId: result.citedMessageIds?.at(-1), threadId: result.threadId, title: result.title, status: "queued", model: result.model, thinkingLevel: result.thinkingLevel });
     }
     pi.registerEntryRenderer(RECEIPT, (entry, _options, theme) => ({
         invalidate() { },
@@ -394,7 +394,8 @@ export default function piProjectsExtension(pi) {
             const live = d.deliveryId ? bound?.deliveries.get(d.deliveryId) : undefined;
             const status = live?.status === "accepted" ? "queued" : live?.status ?? d.status ?? "";
             const reactions = (live?.reactions ?? []).map((e) => EMOJI[e] ?? e).join("");
-            return [truncateToWidth(theme.fg(status === "failed" ? "error" : "dim", `  ↳ ${d.messageId ?? ""} → ${d.threadId} · ${d.title} · ${status}${reactions ? ` ${reactions}` : ""}`), width)];
+            const model = d.model !== undefined ? ` · ${d.model ?? "Pi's default model"}${d.thinkingLevel ? ` (${d.thinkingLevel})` : ""}` : "";
+            return [truncateToWidth(theme.fg(status === "failed" ? "error" : "dim", `  ↳ ${d.messageId ?? ""} → ${d.threadId} · ${d.title}${model} · ${status}${reactions ? ` ${reactions}` : ""}`), width)];
         },
     }));
     pi.registerEntryRenderer(STATUS, (entry) => new Text(entry.data?.text ?? "", 1, 1));
@@ -542,15 +543,19 @@ export default function piProjectsExtension(pi) {
             },
         });
     };
+    function knownModels(ctx) {
+        const models = ctx.scopedModels.length ? ctx.scopedModels.map((s) => s.model) : ctx.modelRegistry.getAvailable();
+        return [...new Set(models.map((m) => `${m.provider}/${m.id}`))].sort();
+    }
     function checkModel(model, ctx) {
         if (!model)
             return;
         const slash = model.indexOf("/");
         const provider = model.slice(0, slash), id = model.slice(slash + 1);
-        const known = ctx.scopedModels.length ? ctx.scopedModels.map((s) => s.model) : ctx.modelRegistry.getAvailable();
-        if (slash > 0 && known.some((m) => m.provider === provider && m.id === id))
+        const known = knownModels(ctx);
+        if (slash > 0 && known.includes(model))
             return;
-        const near = known.filter((m) => `${m.provider}/${m.id}`.includes(id.split(/[-.]/)[0] || provider)).slice(0, 8).map((m) => `${m.provider}/${m.id}`);
+        const near = known.filter((m) => m.includes(id.split(/[-.]/)[0] || provider)).slice(0, 8);
         throw new Error(`Model ${model} is not available.${near.length ? ` Similar: ${near.join(", ")}` : ""}`);
     }
     /** For questions the user did not just ask for: they may be typing, so a stray Enter has to mean no. */
@@ -589,7 +594,7 @@ export default function piProjectsExtension(pi) {
         model: Type.Optional(Type.String({ description: "Optional provider/modelId override" })),
         artifactIds, dependsOn: Type.Optional(Type.Array(Type.String(), { description: "Thread IDs that must resolve first" })),
         worktree: Type.Optional(Type.Boolean({ description: "Work on a separate branch in its own copy of the files. Only when the user asks for it" })),
-    }), (r) => `Started ${r.threadId} · ${r.title}${r.waitingFor.length ? `, waiting for ${r.waitingFor.join(", ")}` : ""}${r.worktree ? ", in its own worktree" : ""}.`, async (params, ctx) => {
+    }), (r) => `Started ${r.threadId} · ${r.title}${r.waitingFor.length ? `, waiting for ${r.waitingFor.join(", ")}` : ""}${r.worktree ? ", in its own worktree" : ""}. Using ${r.model ?? "Pi's default model"} (${r.thinkingLevel}).`, async (params, ctx) => {
         checkModel(params.model, ctx);
         if (params.worktree && params.scratch)
             throw new Error("Choose scratch or worktree, not both.");
@@ -716,14 +721,33 @@ export default function piProjectsExtension(pi) {
                 return;
             case "model": {
                 const b = need();
+                const current = async () => (await refresh(b), b.snapshot.project.defaultModel);
                 if (!rest) {
-                    await refresh(b);
-                    showText(ctx, `Threads that do not name a model use ${b.snapshot.project.defaultModel ?? "Pi's default model"}.`);
+                    const now = await current();
+                    if (ctx.mode !== "tui") {
+                        showText(ctx, `Threads that do not name a model use ${now ?? "Pi's default model"}. Use /project model <provider/id> to change it, or /project model default to reset.`);
+                        return;
+                    }
+                    const choices = new Map();
+                    choices.set("Pi's default model", null);
+                    for (const model of knownModels(ctx))
+                        choices.set(model, model);
+                    if (now && !choices.has(now))
+                        choices.set(`${now} (currently set)`, now);
+                    const picked = await ctx.ui.select(`Default model for threads (now: ${now ?? "Pi's default model"})`, [...choices.keys()]);
+                    if (!picked)
+                        return;
+                    const next = choices.get(picked);
+                    await b.client.request("set_project", { defaultModel: next });
+                    notify(ctx, next ? `Threads that do not name a model now use ${next}.` : "Threads that do not name a model now use Pi's default model.");
                     return;
                 }
-                checkModel(rest.trim(), ctx);
-                const { defaultModel } = await b.client.request("set_project", { defaultModel: rest.trim() });
-                notify(ctx, `Threads that do not name a model now use ${defaultModel}.`);
+                const wanted = rest.trim();
+                const value = ["default", "none"].includes(wanted.toLowerCase()) ? null : wanted;
+                if (value)
+                    checkModel(value, ctx);
+                const { defaultModel } = await b.client.request("set_project", { defaultModel: value });
+                notify(ctx, defaultModel ? `Threads that do not name a model now use ${defaultModel}.` : "Threads that do not name a model now use Pi's default model.");
                 return;
             }
             case "workers":
@@ -771,7 +795,7 @@ export default function piProjectsExtension(pi) {
         ensureProjectDirs(paths);
         const store = new Store(paths.db, id);
         try {
-            store.createProject({ name: title, workspaceRoot: root, sessionFile: file, model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : null, thinking: "medium" });
+            store.createProject({ name: title, workspaceRoot: root, sessionFile: file, model: null, thinking: "medium" });
         }
         finally {
             store.close();
@@ -820,8 +844,10 @@ export default function piProjectsExtension(pi) {
     function announce(ctx, row, running, moved = "") {
         if (!running)
             notify(ctx, `Project ${row.name} is saved, but its supervisor is not running yet. Pi keeps trying in the background.${moved}`, "warning");
-        else
-            notify(ctx, `Project ${row.name} is ${row.archived_at ? "back from the archive and " : ""}open.${moved} Say what you want done, or type /project help.`);
+        else {
+            const model = bound?.snapshot?.project.defaultModel;
+            notify(ctx, `Project ${row.name} is ${row.archived_at ? "back from the archive and " : ""}open.${moved} Threads use ${model ?? "Pi's default model"}; change that with /project model. Say what you want done, or type /project help.`);
+        }
     }
     /**
      * Opens a project of another folder by moving Pi there. Pi ties a conversation to one folder, so this switches to the
@@ -962,7 +988,7 @@ export default function piProjectsExtension(pi) {
     }
     function statusText(b) {
         const s = b.snapshot;
-        const lines = [`${s.project.name} · ${s.project.workspaceRoot}`];
+        const lines = [`${s.project.name} · ${s.project.workspaceRoot}`, `Default model: ${s.project.defaultModel ?? "Pi's default model"} (${s.project.defaultThinking})`];
         if (s.decisions.length)
             lines.push("", "Needs you", ...s.decisions.map((d) => `  ${d.id} · ${d.threadId} · ${d.question.split("\n")[0]}`));
         lines.push("", s.threads.length ? "Threads" : "No threads yet");

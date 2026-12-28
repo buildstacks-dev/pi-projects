@@ -116,7 +116,8 @@ export class OverviewApp extends BaseApp {
     const active = s?.threads.filter((t) => t.state === "running").length ?? 0;
     const tabs = VIEWS.map((v) => { const name = v[0]!.toUpperCase() + v.slice(1); return v === this.view ? inverse(` ${name} `) : dim(` ${name} `); }).join(" ");
     const search = this.filtering || this.filter ? `${cyan("/")} ${this.filter}${this.filtering ? "▏" : dim("  Esc clears")}` : dim(`/ search ${this.view}…`);
-    return [row(bold(`OVERVIEW · ${oneLine(s?.project.name ?? "")}`), active ? `${active} active` : "", width), tabs, search, dim("─".repeat(width))];
+    const model = s ? `${s.project.defaultModel ?? "Pi's default model"} · ${s.project.defaultThinking}` : "";
+    return [row(bold(`OVERVIEW · ${oneLine(s?.project.name ?? "")}`), active ? `${active} active` : "", width), row(dim("Default model"), dim(model), width), tabs, search, dim("─".repeat(width))];
   }
   private renderBody(width: number): string[] {
     this.rows.clear();

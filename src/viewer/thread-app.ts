@@ -145,8 +145,10 @@ export class ThreadApp extends BaseApp {
     const t = this.thread;
     if (!t) return [bold(this.threadId), dim("─".repeat(width))];
     const state = STATE[t.state];
-    const name = t.model ?? this.snapshot?.project.defaultModel ?? "default model";
-    const model = `${name} · ${t.thinkingLevel}`;
+    const projectDefault = this.snapshot?.project.defaultModel;
+    const name = t.model ?? projectDefault ?? "Pi's default model";
+    const source = !t.model && projectDefault ? " (project default)" : "";
+    const model = `${name}${source} · ${t.thinkingLevel}`;
     const elapsed = t.runStartedAt ? ` · ${duration(Date.now() - t.runStartedAt)}` : "";
     const lines = [
       row(bold(`${t.id} · ${oneLine(t.title)}`), state.color(`${state.mark} ${state.label}`), width),

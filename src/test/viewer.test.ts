@@ -70,6 +70,7 @@ test("overview: groups, answering, replying, stopping, filtering and context", a
   const v = open(w);
   try {
     await v.shows(/No threads yet/);
+    await v.shows(/Default model +fake\/script · low/);
     await w.start("Design workflow"); await w.start("Add harnesses");
     await v.shows(/NEEDS YOU \(1\)\n❯ ! T01 {2}Design workflow *\n +Run the data migration\?/);
     await v.shows(/WORKING \(1\)\n {2}● T02 {2}Add harnesses +1\/2\n +Testing the sandbox/);
@@ -155,7 +156,7 @@ test("worker tab: timeline, dialogs in any wording, live detail, jobs and reconn
   const id = await w.start("Serve it");
   const v = open(w, id);
   try {
-    await v.shows(/T01 · Serve it +○ idle\n.*fake\/script · medium|T01 · Serve it +○ idle/);
+    await v.shows(/T01 · Serve it +○ idle\n.*fake\/script \(project default\) · /);
     await v.shows(/New thread from project chat · M001[\s\S]*│ Please do: Serve it[\s\S]*Brief for Serve it[\s\S]*Result[\s\S]*Bold move/);
     await v.shows(/⚙ Dev server/);
     v.terminal.type("J", "1");
