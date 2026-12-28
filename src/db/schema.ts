@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const V1 = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS threads (
   cwd TEXT NOT NULL,
   session_file TEXT NOT NULL,
   model TEXT,                                   -- NULL => inherit projects.default_model
+  model_reason TEXT,                            -- One-line reason for the coordinator's model/effort choice
   thinking_level TEXT NOT NULL DEFAULT 'medium',
   checklist_json TEXT,
   live_subtitle TEXT,                           -- 1-line Overview pane subtitle
@@ -220,6 +221,7 @@ export function migrate(db: DatabaseSync): void {
   try {
     db.exec(V1);
     if (!db.prepare("PRAGMA table_info(threads)").all().some((column) => column.name === "worktree_json")) db.exec("ALTER TABLE threads ADD COLUMN worktree_json TEXT");
+    if (!db.prepare("PRAGMA table_info(threads)").all().some((column) => column.name === "model_reason")) db.exec("ALTER TABLE threads ADD COLUMN model_reason TEXT");
     db.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(SCHEMA_VERSION, Date.now());
     db.exec("COMMIT");
   } catch (error) {

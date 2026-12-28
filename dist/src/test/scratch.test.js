@@ -26,7 +26,7 @@ test("scratch: one explicit confirmation sets Pi's cwd for edits without approvi
             if (ask.lastRole !== "user" || !ask.last.startsWith("scratch"))
                 return done;
             return call("start_task", { title: "Scratch copy", brief: "test", citedMessageIds: [/\[(M\d+)/.exec(ask.last)[1]],
-                scratch: true, cwd, confirmed: scratchIdentity(cwd), model: "fake/other" });
+                scratch: true, cwd, confirmed: scratchIdentity(cwd), model: "fake/other", modelReason: "Scratch test needs the other model" });
         }
         switch (ask.turn) {
             case 0: return call("write", { path: file, content: "before" });

@@ -177,7 +177,7 @@ export class Store {
       ORDER BY w2.created_at DESC, w2.id DESC LIMIT 1)`).map((r) => [r.thread_id, String(r.body).length > 1200 ? `${String(r.body).slice(0, 1199)}…` : String(r.body)]));
     return rows.map((r) => ({
       id: r.id, title: r.title, brief: r.brief, state: r.state, rev: r.rev, cwd: r.cwd, model: r.model,
-      thinkingLevel: r.thinking_level, checklist: r.checklist_json ? JSON.parse(r.checklist_json) : null,
+      thinkingLevel: r.thinking_level, modelReason: r.model_reason ?? null, checklist: r.checklist_json ? JSON.parse(r.checklist_json) : null,
       liveSubtitle: r.live_subtitle, summary: r.summary, lastError: r.last_error, lastActivityAt: r.last_activity_at,
       createdAt: r.created_at, resolvedAt: r.resolved_at,
       reportDelivered: r.state === "idle" && !!this.get(`SELECT 1 FROM worker_updates WHERE thread_id=? AND notified_chat=1

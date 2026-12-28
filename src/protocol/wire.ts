@@ -35,7 +35,7 @@ export type WorktreeStatus = "planned" | "ready" | "kept" | "merged" | "discarde
 export interface WorktreeView { branch: string; target: string | null; path: string; repo: string; status: WorktreeStatus }
 export interface ThreadView {
   id: string; title: string; brief: string; state: ThreadState; rev: number; cwd: string;
-  model: string | null; thinkingLevel: ThinkingLevel; checklist: Checklist | null; liveSubtitle: string | null;
+  model: string | null; thinkingLevel: ThinkingLevel; modelReason: string | null; checklist: Checklist | null; liveSubtitle: string | null;
   reportDelivered: boolean;
   lastReport: string | null;
   summary: string | null; lastError: string | null; lastActivityAt: number; createdAt: number;

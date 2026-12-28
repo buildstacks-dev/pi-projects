@@ -409,14 +409,19 @@ export class Daemon {
                 if (this.runner.isBusy(thread.id))
                     throw new WireError("BAD_REQUEST", `${thread.id} is already running`);
                 if (b.model)
-                    store.run("UPDATE threads SET model=?, rev=rev+1 WHERE id=?", modelName(b.model), thread.id);
+                    store.run("UPDATE threads SET model=?, model_reason=NULL, rev=rev+1 WHERE id=?", modelName(b.model), thread.id);
                 this.retry(thread, "user");
                 return { threadId: thread.id, title: thread.title };
             }
             case "set_thread_model": {
                 const thread = store.requireThread(b.threadId);
-                if (router.message(b.userMessageId).author !== "user")
-                    throw new WireError("BAD_REQUEST", "userMessageId must be the user's own message");
+                // A viewer pane is the user's own keyboard, so its command needs no chat message. A coordinator must cite the user's words.
+                if (role !== "viewer") {
+                    if (!b.userMessageId)
+                        throw new WireError("BAD_REQUEST", "userMessageId is required");
+                    if (router.message(b.userMessageId).author !== "user")
+                        throw new WireError("BAD_REQUEST", "userMessageId must be the user's own message");
+                }
                 if (!b.model && !b.thinkingLevel)
                     throw new WireError("BAD_REQUEST", "Give a model, a thinkingLevel, or both");
                 const model = b.model ? (b.model === "default" ? null : modelName(b.model)) : thread.model;
@@ -424,7 +429,7 @@ export class Daemon {
                 if (!LEVELS.includes(level))
                     throw new WireError("BAD_REQUEST", `Unknown thinking level ${level}`);
                 const busy = this.runner.isBusy(thread.id);
-                store.run("UPDATE threads SET model=?, thinking_level=?, rev=rev+1 WHERE id=?", model, level, thread.id);
+                store.run("UPDATE threads SET model=?, thinking_level=?, model_reason=NULL, rev=rev+1 WHERE id=?", model, level, thread.id);
                 const again = !busy && b.retry === true && ["failed", "interrupted", "stopped"].includes(thread.state);
                 if (again)
                     this.retry(thread);

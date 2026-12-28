@@ -352,6 +352,8 @@ export class Router {
             throw new WireError("BAD_REQUEST", `Unknown thinking level ${level}`);
         if (b.model)
             modelName(b.model);
+        const modelReason = b.modelReason === undefined || b.modelReason === null ? null
+            : text(b.modelReason, "modelReason", 200).replace(/\s+/g, " ").trim();
         const artifactIds = this.artifactIds(b.artifactIds);
         const dependsOn = strings(b.dependsOn, "dependsOn").map((id) => this.store.requireThread(id).id);
         // Ask only after validating the task. A second request must still point to exactly the directory shown.
@@ -363,8 +365,8 @@ export class Router {
         }
         const id = this.store.nextId("T");
         const now = Date.now();
-        this.store.run(`INSERT INTO threads (id,project_id,title,brief,state,cwd,session_file,model,thinking_level,last_activity_at,created_at)
-      VALUES (?,?,?,?,'queued',?,?,?,?,?,?)`, id, this.store.projectId, title, brief, cwd, path.join(this.core.paths.sessions, `${id}.jsonl`), b.model ?? null, level, now, now);
+        this.store.run(`INSERT INTO threads (id,project_id,title,brief,state,cwd,session_file,model,model_reason,thinking_level,last_activity_at,created_at)
+      VALUES (?,?,?,?,'queued',?,?,?,?,?,?,?)`, id, this.store.projectId, title, brief, cwd, path.join(this.core.paths.sessions, `${id}.jsonl`), b.model ?? null, modelReason, level, now, now);
         if (identity)
             this.store.setState(`scratch:${id}`, identity);
         for (const dependency of dependsOn)
@@ -372,7 +374,7 @@ export class Router {
         plan?.(id, title, cwd);
         this.store.emit("thread_created", id, { title, dependsOn });
         const deliveryId = this.createDelivery({ threadId: id, origin: "task", cited, artifactIds, mode: "followUp", reason: "new task" });
-        return { threadId: id, title, deliveryId, citedMessageIds: cited, state: "queued", waitingFor: dependsOn.filter((d) => this.store.threadRow(d).state !== "resolved") };
+        return { threadId: id, title, deliveryId, citedMessageIds: cited, state: "queued", modelReason, waitingFor: dependsOn.filter((d) => this.store.threadRow(d).state !== "resolved") };
     }
     addDependency(threadId, dependsOn) {
         const seen = new Set();

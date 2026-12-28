@@ -226,9 +226,11 @@ export abstract class BaseApp {
     this.pick(head, choices);
   }
   protected reply(threadId: string, title: string): void {
-    this.edit(`reply:${threadId}`, `Reply directly to ${threadId} · ${title}`, (text) => this.sendReply(threadId, title, text));
+    this.edit(`reply:${threadId}`, `Reply directly to ${threadId} · ${title} (or /model <provider/id>)`, (text) => this.sendReply(threadId, title, text));
   }
   private async sendReply(threadId: string, title: string, text: string, reopen = false): Promise<void> {
+    const command = /^\/model(?:\s+([\s\S]*))?$/.exec(text.trim());
+    if (command) { await this.changeModel(threadId, (command[1] ?? "").trim()); return; }
     try {
       await this.request("reply_thread", { threadId, text, reopen });
       this.say(`Sent to ${threadId}`);
@@ -236,6 +238,27 @@ export abstract class BaseApp {
       if ((error as { code?: string }).code !== "TARGET_RESOLVED") throw error;
       this.confirm(`${threadId} · ${title} is resolved. Reopen it and send?`, () => this.sendReply(threadId, title, text, true));
     }
+  }
+  /** A viewer pane is the user's own keyboard, so this changes the model directly and never sends the command to the thread. */
+  private async changeModel(threadId: string, rest: string): Promise<void> {
+    const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    const parts = rest.split(/\s+/).filter(Boolean);
+    if (!parts.length) {
+      const t = this.snapshot?.threads.find((x) => x.id === threadId);
+      const name = t?.model ?? this.snapshot?.project.defaultModel ?? "Pi's default model";
+      this.say(`${threadId} uses ${name} (${t?.thinkingLevel ?? "medium"}). Type /model <provider/id> [${levels.join("|")}], or /model default.`);
+      return;
+    }
+    const [first, second, ...more] = parts;
+    if (more.length || (second && !levels.includes(second)))
+      throw new Error(`Usage: /model <provider/id> [${levels.join("|")}], or /model default`);
+    let model: string;
+    if (first === "default") model = "default";
+    else if (/^[^/\s]+\/.+$/.test(first ?? "")) model = first!;
+    else throw new Error(`Usage: /model <provider/id> [${levels.join("|")}], or /model default`);
+    const result = await this.request("set_thread_model", { threadId, model, ...(second ? { thinkingLevel: second } : {}) });
+    this.say(`${result.threadId} now uses ${result.model} (${result.thinkingLevel}) ${result.applies}`);
+    await this.refresh();
   }
   protected stateKeys(t: ThreadView | undefined, stop: string): string[] {
     if (!t || t.state === "stopping") return [];

@@ -178,6 +178,8 @@ export async function coordinator(w, options = {}) {
         if (!["confirm", "select", "input", "editor"].includes(event.method))
             return;
         dialogs.push(event);
+        if (options.ignore?.(event))
+            return;
         const reply = options.answer?.(event) ?? (event.method === "confirm" ? true : event.options?.includes("Yes") ? "Yes" : undefined);
         pi.write({ type: "extension_ui_response", id: event.id, ...(reply === undefined ? { cancelled: true } : typeof reply === "boolean" ? { confirmed: reply } : { value: reply }) });
     });
