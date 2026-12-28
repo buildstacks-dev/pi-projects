@@ -419,7 +419,10 @@ export class Daemon {
           if (!Number.isInteger(n) || n < 1 || n > 16) throw new WireError("BAD_REQUEST", "maxConcurrentWorkers must be 1 to 16");
           store.run("UPDATE projects SET max_concurrent_workers=? WHERE id=?", n, store.projectId);
         }
-        if (b.defaultModel !== undefined) store.run("UPDATE projects SET default_model=?, updated_at=? WHERE id=?", b.defaultModel === null || b.defaultModel === "" ? null : modelName(b.defaultModel), Date.now(), store.projectId);
+        if (b.defaultModel !== undefined) {
+          store.run("UPDATE projects SET default_model=?, updated_at=? WHERE id=?", b.defaultModel === null || b.defaultModel === "" ? null : modelName(b.defaultModel), Date.now(), store.projectId);
+          for (const t of store.all("SELECT id FROM threads WHERE model IS NULL")) this.runner.reconfigure(String(t.id));
+        }
         store.emit("project_updated", null, {});
         return { defaultModel: store.projectRow().default_model };
       }

@@ -732,9 +732,7 @@ export default function piProjectsExtension(pi) {
                     choices.set("Pi's default model", null);
                     for (const model of knownModels(ctx))
                         choices.set(model, model);
-                    if (now && !choices.has(now))
-                        choices.set(`${now} (currently set)`, now);
-                    const picked = await ctx.ui.select(`Default model for threads (now: ${now ?? "Pi's default model"})`, [...choices.keys()]);
+                    const picked = await ctx.ui.select(`Default model for threads (now: ${now ?? "Pi's default model"}${now && !choices.has(now) ? " · not available" : ""})`, [...choices.keys()]);
                     if (!picked)
                         return;
                     const next = choices.get(picked);

@@ -163,11 +163,26 @@ export class WorkerRunner {
         await w.proc.send({ type: "set_auto_retry", enabled: true });
         await w.proc.send({ type: "set_auto_compaction", enabled: true });
     }
+    /** Pi's own default model from the agent's settings, used when neither the thread nor the project names one. */
+    piDefaultModel(cwd) {
+        const read = (file) => { try {
+            return JSON.parse(readFileSync(file, "utf8"));
+        }
+        catch {
+            return {};
+        } };
+        const global = read(path.join(this.core.agentDir, "settings.json"));
+        // Project settings are only loaded by Pi when the project is trusted.
+        const project = this.store.state("coordinator_trusted") === "1" ? read(path.join(cwd, ".pi", "settings.json")) : {};
+        const provider = project.defaultProvider ?? global.defaultProvider;
+        const model = project.defaultModel ?? global.defaultModel;
+        return typeof provider === "string" && provider && typeof model === "string" && model ? `${provider}/${model}` : null;
+    }
     async configure(w) {
         // The thread's settings may change while Pi applies them, so read them again until nothing differs.
         for (;;) {
             const thread = this.store.threadRow(w.threadId);
-            const model = thread.model ?? this.store.projectRow().default_model;
+            const model = thread.model ?? this.store.projectRow().default_model ?? this.piDefaultModel(thread.cwd);
             if (model && model !== w.model) {
                 const slash = model.indexOf("/");
                 const selected = await w.proc.send({ type: "set_model", provider: model.slice(0, slash), modelId: model.slice(slash + 1) }).catch((error) => {
