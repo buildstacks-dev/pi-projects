@@ -38,6 +38,10 @@ const APPROVAL_PREFIXES = [
 function normalizeText(value: string): string {
   return String(value).toLowerCase().replace(/,/g, " ").replace(/\s+/g, " ").trim().replace(/[\s.!;:]+$/, "");
 }
+/** The original strict normalization, kept for exact non-approval matching. */
+function legacyText(value: string): string {
+  return String(value).toLowerCase().replace(/\s+/g, " ").trim().replace(/[\s.!]+$/, "");
+}
 /** Exact wordings the user might use, including one approval word before another ("yes, allow once") or a trailing please. */
 function wordingVariants(words: string): string[] {
   const variants = new Set<string>([normalizeText(words)]);
@@ -54,30 +58,58 @@ function wordingVariants(words: string): string[] {
 function isPlainApproval(words: string): boolean {
   return wordingVariants(words).some((variant) => YES_WORDS.has(variant));
 }
-/** A label as the user might type it, without its number, decorations or bracketed kind. */
-function optionWords(label: string): string {
-  return normalizeText(label).replace(/^[\W\d_]+/, "").replace(/\s*\[[^\]]*\]\s*$/, "").trim();
+function normalizeId(value: string): string {
+  return value.toLowerCase().replace(/^([a-z]+)0*/, "$1");
 }
-function matchesOption(words: string, label: string): boolean {
-  return wordingVariants(words).some((variant) => variant === normalizeText(label) || variant === optionWords(label));
-}
-/** How broad an allow option is. Plain approval only ever picks the narrowest one unless the user names a wider one. */
-function allowRank(label: string): number {
-  const text = `${optionWords(label)} ${label.toLowerCase()}`;
-  if (/\bonce\b|\bthis time\b|\bjust this\b|\bonly this\b|\[allow[_ -]?once\]/.test(text)) return 0;
-  if (/\bsession\b|\btemporar|\bthis conversation\b|\[allow[_ -]?session\]/.test(text)) return 2;
-  if (/\balways\b|\bpermanent|\bforever\b|\bnever ask\b|\bevery time\b|\[allow[_ -]?always\]/.test(text)) return 3;
-  return 1;
-}
-function narrowestAllow(options: string[]): string | undefined {
-  const allow = options.filter((label) => permissionChoice(label) === "allow");
-  if (!allow.length) return undefined;
-  let best = allow[0]!, rank = allowRank(best);
-  for (const label of allow.slice(1)) {
-    const next = allowRank(label);
-    if (next < rank) { best = label; rank = next; }
+interface LabelInfo { label: string; choice: string | undefined; scope: "once" | "generic" | "session" | "always" | "unknown" | "conflict"; phrases: string[]; }
+/** Reads an option label's words, brackets and scope without dropping unknown bracketed text. */
+function labelInfo(label: string): LabelInfo {
+  const raw = String(label);
+  const brackets = [...raw.matchAll(/\[([^\]]*)\]/g)].map((m) => m[1]!.toLowerCase().replace(/[_-]+/g, " ").trim());
+  const scopes = new Set<string>();
+  let unknown = false, conflict = false;
+  for (const b of brackets) {
+    const isAllow = /\b(allow|approve|yes)\b/.test(b);
+    const isReject = /\b(deny|block|reject|refuse|no)\b/.test(b);
+    if (isAllow && isReject) conflict = true;
+    let found = false;
+    if (/\bonce\b|\bthis time\b|\bjust this\b|\bonly this\b/.test(b)) { scopes.add("once"); found = true; }
+    if (/\bsession\b|\btemporar|\bthis conversation\b/.test(b)) { scopes.add("session"); found = true; }
+    if (/\balways\b|\bpermanent\b|\bforever\b|\bnever ask\b/.test(b)) { scopes.add("always"); found = true; }
+    if (!found && !isAllow && !isReject) unknown = true;
   }
-  return best;
+  const base = normalizeText(raw.replace(/\[[^\]]*\]/g, " ")).replace(/^[\W\d_]+/, "").trim();
+  if (/\bonce\b|\bthis time\b|\bjust this\b|\bonly this\b/.test(base)) scopes.add("once");
+  if (/\bsession\b|\btemporar|\bthis conversation\b/.test(base)) scopes.add("session");
+  if (/\balways\b|\bpermanent\b|\bforever\b|\bnever ask\b|\bevery time\b/.test(base)) scopes.add("always");
+  if (scopes.size > 1) conflict = true;
+  const choice = permissionChoice(label);
+  if (choice === "conflict") conflict = true;
+  const scope: LabelInfo["scope"] = conflict ? "conflict" : unknown ? "unknown" : (([...scopes][0] as LabelInfo["scope"]) ?? "generic");
+  const phrases = new Set<string>();
+  const full = normalizeText(raw);
+  phrases.add(full);
+  phrases.add(full.replace(/^[\W\d_]+/, "").trim());
+  if (!unknown && !conflict) {
+    phrases.add(base);
+    const extra = scope === "once" ? ["once"] : scope === "session" ? ["session", "for this session"] : scope === "always" ? ["always"] : [];
+    for (const e of extra) {
+      if (!base.includes(e)) phrases.add(`${base} ${e}`.trim());
+      phrases.add(e);
+    }
+  }
+  return { label, choice, scope, phrases: [...phrases].filter(Boolean) };
+}
+function validAllow(info: LabelInfo): boolean {
+  return info.choice === "allow" && (info.scope === "once" || info.scope === "generic" || info.scope === "session" || info.scope === "always");
+}
+/** Plain approval only ever maps to a clearly one-off option, or a simple unqualified Allow/Approve. */
+function safeAllow(options: LabelInfo[]): LabelInfo | undefined {
+  const allow = options.filter(validAllow);
+  return allow.find((o) => o.scope === "once") ?? allow.find((o) => o.scope === "generic");
+}
+function matchesLabel(info: LabelInfo, variants: string[]): boolean {
+  return info.phrases.some((phrase) => variants.includes(phrase));
 }
 
 export interface DeliveryInput {
@@ -317,31 +349,62 @@ export class Router {
     if (message.created_at < decision.created_at) throw new WireError("BAD_REQUEST", `${message.id} was written before ${decision.id} was asked`);
     return message;
   }
-  /** Splits off a leading or trailing thread/decision name. Null means the message names a different or ambiguous one. */
-  private addressed(decision: Row, message: Row): { words: string; named: boolean } | null {
-    const words = normalizeText(message.body);
+  /** Splits off a leading or trailing thread/decision name without deciding whether it binds yet. */
+  private addressed(message: Row): { words: string; named: { kind: "decision" | "thread"; name: string } | null } {
+    const words = legacyText(message.body);
     const id = "(t0*\\d+|dec0*\\d+)";
-    const named = new RegExp(`^${id}[ :,]+(.+)$`).exec(words) ?? new RegExp(`^(.+?),? (?:to |for |on )?${id}$`).exec(words)?.map((part, i, all) => all[[0, 2, 1][i]!]!);
-    if (named) {
-      const name = named[1]!.replace(/^([a-z]+)0*/, "$1");
-      const same = (value: string) => value.toLowerCase().replace(/^([a-z]+)0*/, "$1") === name;
-      if (!same(decision.id) && !(same(decision.thread_id) && this.store.pendingDecisions(decision.thread_id).length <= 1)) return null;
-      return { words: normalizeText(named[2]!), named: true };
+    const start = new RegExp(`^${id}[ :,]+(.+)$`).exec(words);
+    if (start) return { words: start[2]!.trim(), named: { kind: start[1]!.startsWith("dec") ? "decision" : "thread", name: normalizeId(start[1]!) } };
+    const end = new RegExp(`^(.+?),? (?:to |for |on )?${id}$`).exec(words);
+    if (end) return { words: end[1]!.trim(), named: { kind: end[2]!.startsWith("dec") ? "decision" : "thread", name: normalizeId(end[2]!) } };
+    return { words, named: null };
+  }
+  /** Decisions still open in the ledger when this message was recorded, in event order so equal timestamps are safe. */
+  private openAt(message: Row): { id: string; threadId: string }[] {
+    const event = this.store.get("SELECT seq FROM events WHERE type='chat_message_recorded' AND json_extract(payload_json,'$.id')=? ORDER BY seq LIMIT 1", message.id);
+    if (event) {
+      const open = new Map<string, string>();
+      for (const row of this.store.all("SELECT type, payload_json FROM events WHERE seq <= ? AND type IN ('decision_requested','decision_answered') ORDER BY seq", event.seq)) {
+        const p = JSON.parse(row.payload_json);
+        if (row.type === "decision_requested") open.set(p.id, p.threadId);
+        else open.delete(p.id);
+      }
+      return [...open].map(([id, threadId]) => ({ id, threadId }));
     }
-    return { words, named: false };
+    return this.store.all("SELECT id, thread_id AS threadId FROM decisions WHERE created_at <= ? AND (answered_at IS NULL OR answered_at > ?)",
+      message.created_at, message.created_at);
+  }
+  private isBound(decision: Row, message: Row, parsed: { words: string; named: { kind: "decision" | "thread"; name: string } | null }, allowSinglePending: boolean): boolean {
+    if (decision.id && this.store.state(`answers:${message.id}`) === decision.id) return true;
+    const real = !!decision.id && !!this.store.get("SELECT 1 AS x FROM decisions WHERE id=? AND status='pending'", decision.id);
+    const open = real ? this.openAt(message) : null;
+    const contains = !!open?.some((d) => d.id === decision.id);
+    if (parsed.named) {
+      const same = (value: string) => normalizeId(value) === parsed.named!.name;
+      if (parsed.named.kind === "decision") return same(decision.id) && (!open || contains);
+      if (!same(decision.thread_id)) return false;
+      if (open) return contains && open.filter((d) => d.threadId === decision.thread_id).length === 1;
+      // A synthetic worktree decision has no pending row of its own; keep the old named-thread binding.
+      return this.store.pendingDecisions(decision.thread_id).length <= 1;
+    }
+    if (!real || !contains) return false;
+    if (message.thread_id !== null)
+      return message.thread_id === decision.thread_id && open!.filter((d) => d.threadId === decision.thread_id).length === 1;
+    return allowSinglePending && open!.length === 1;
   }
   /**
-   * True when the message, taken word for word, says one of these things about this very question. A bare "yes" in project chat
-   * is only clear when it is the only open question there, or when the message names the thread or the question. Deliberately
-   * strict: when this says no, the user is asked to press a key, so nothing here has to guess what loose wording means.
+   * True when the message, taken word for word, says one of these things about this very question. Approval wording is flexible;
+   * exact paths (inputs, ordinary selects, worktree actions) keep the old strict comparison. A bare project-chat approval is only
+   * clear when the user wrote it while this was the only open question, or when the message names the thread or the question.
    */
-  plainlySays(decision: Row, message: Row, wanted: string[]): boolean {
-    const parsed = this.addressed(decision, message);
-    if (!parsed) return false;
-    const bound = parsed.named || this.store.state(`answers:${message.id}`) === decision.id
-      || (message.thread_id === null && this.store.pendingDecisions().length === 1);
-    if (!bound) return false;
-    return wordingVariants(parsed.words).some((variant) => wanted.some((w) => variant === normalizeText(w)));
+  plainlySays(decision: Row, message: Row, wanted: string[], mode: "approval" | "exact" = "exact"): boolean {
+    const parsed = this.addressed(message);
+    if (!this.isBound(decision, message, parsed, mode === "approval")) return false;
+    if (mode === "approval") {
+      const variants = wordingVariants(parsed.words);
+      return variants.some((variant) => wanted.some((w) => variant === normalizeText(w)));
+    }
+    return wanted.some((w) => w.toLowerCase() === parsed.words);
   }
   private needsConfirm(decision: Row, message: Row, what: string): WireError {
     return new WireError("NEEDS_CONFIRM", `${message.id} does not plainly answer this question, so the user has to confirm it`, {
@@ -349,43 +412,34 @@ export class Router {
     });
   }
   /** The gate for everything that acts on a user's yes. A model may read a message, but it cannot vouch for one. */
-  requireApproval(decision: Row, message: Row, wanted: string[], what: string, confirmed: unknown): void {
-    if (confirmed === true || this.plainlySays(decision, message, wanted)) return;
+  requireApproval(decision: Row, message: Row, wanted: string[], what: string, confirmed: unknown, mode: "approval" | "exact" = "exact"): void {
+    if (confirmed === true || this.plainlySays(decision, message, wanted, mode)) return;
     throw this.needsConfirm(decision, message, what);
   }
   /**
-   * Maps a plain approval to a permission select's option. Plain yes maps to the narrowest allow option; a wider option is used
-   * only when the user's own words name it. Negations and mixed replies are not plain approvals and fall through to confirmation.
+   * Maps an approval to a permission select's option. Plain approval maps only to a clearly one-off option (or a simple
+   * Allow/Deny choice) and never to persistent scope. A wider option is used only when the user's own words name it.
+   * The candidate is deterministic; if confirmation is needed, the exact option shown is the one submitted on retry.
    */
   private mapPermissionSelect(decision: Row, message: Row, requested: string, options: string[], confirmed: unknown): string {
-    const parsed = this.addressed(decision, message);
-    if (!parsed && confirmed !== true) throw this.needsConfirm(decision, message, `answer "${requested.slice(0, 80)}"`);
-    const variants = parsed ? wordingVariants(parsed.words) : [];
-    const optionNamed = (label: string) => variants.some((variant) => variant === normalizeText(label) || variant === optionWords(label));
-    const named = options.find((label) => permissionChoice(label) === "allow" && optionNamed(label)) ?? options.find(optionNamed);
-    if (named) {
-      const bound = confirmed === true || !!parsed?.named || this.store.state(`answers:${message.id}`) === decision.id
-        || (message.thread_id === null && this.store.pendingDecisions().length === 1);
-      if (!bound) throw this.needsConfirm(decision, message, `answer "${requested.slice(0, 80)}"`);
-      return named;
+    const parsed = this.addressed(message);
+    const infos = options.map(labelInfo);
+    const variants = wordingVariants(parsed.words);
+    const plain = isPlainApproval(parsed.words);
+    const requestedInfo = infos.find((i) => legacyText(i.label) === legacyText(requested) || normalizeText(i.label) === normalizeText(requested));
+    let candidate: LabelInfo | undefined;
+    if (plain) {
+      candidate = requestedInfo?.choice === "reject" ? requestedInfo : safeAllow(infos);
+    } else {
+      const matched = infos.filter((i) => matchesLabel(i, variants));
+      if (matched.some((i) => i.scope === "conflict" || i.choice === "conflict")) throw new WireError("BAD_REQUEST", "This option has conflicting permission labels");
+      const named = matched.filter((i) => i.scope !== "unknown");
+      if (named.length === 1) candidate = named[0];
     }
-    const plain = isPlainApproval(parsed?.words ?? "");
-    if (confirmed === true) {
-      const picked = options.find((label) => normalizeText(label) === normalizeText(requested) || optionWords(label) === normalizeText(requested));
-      if (picked) return picked;
-      const narrow = (plain || isPlainApproval(requested)) ? narrowestAllow(options) : undefined;
-      return narrow ?? requested;
-    }
-    // An explicit denial from the coordinator stays a denial; a plain yes never widens it into an allow.
-    const requestedDenial = options.find((label) => (normalizeText(label) === normalizeText(requested) || optionWords(label) === normalizeText(requested))
-      && permissionChoice(label) !== "allow");
-    if (requestedDenial) return requestedDenial;
-    const bound = !!parsed?.named || this.store.state(`answers:${message.id}`) === decision.id
-      || (message.thread_id === null && this.store.pendingDecisions().length === 1);
-    if (!bound || !plain) throw this.needsConfirm(decision, message, `answer "${requested.slice(0, 80)}"`);
-    const narrow = narrowestAllow(options);
-    if (!narrow) throw new WireError("BAD_REQUEST", "A permission approval must select an allow option");
-    return narrow;
+    if (!candidate) throw this.needsConfirm(decision, message, "approve with a specific option");
+    if (confirmed !== true && !this.isBound(decision, message, parsed, true))
+      throw this.needsConfirm(decision, message, `answer "${candidate.label.slice(0, 80)}"`);
+    return candidate.label;
   }
   requestDecision(threadId: string, runId: string | null, b: Row): Row {
     const question = text(b.question, "question", 500);
@@ -439,8 +493,9 @@ export class Router {
       }
       else if (source === "rpc_ui" ? outcome !== "declined" : outcome === "approved") {
         if (source === "rpc_ui" && method !== "confirm") dialogResponse(decision, outcome, answer); // Refuse an unusable answer before asking.
-        this.requireApproval(decision, message, source === "rpc_ui" && method !== "confirm" ? (options.length ? options.filter((o) => normalizeText(o) === normalizeText(answer)) : [answer]) : YES,
-          method === "select" || method === "input" || method === "editor" ? `answer "${answer.slice(0, 80)}"` : "approve", b.confirmed);
+        const approval = source === "tool" || (source === "rpc_ui" && method === "confirm");
+        this.requireApproval(decision, message, source === "rpc_ui" && method !== "confirm" ? (options.length ? options.filter((o) => o.toLowerCase() === answer.trim().toLowerCase()) : [answer]) : YES,
+          method === "select" || method === "input" || method === "editor" ? `answer "${answer.slice(0, 80)}"` : "approve", b.confirmed, approval ? "approval" : "exact");
       }
     }
     if (decision.source === "rpc_ui") {
@@ -482,8 +537,7 @@ export class Router {
     const message = b.outcome === "withdrawn" && !b.userMessageId ? null : this.userReplyAfter(decision, b.userMessageId);
     if (message && (b.outcome === "approved" || (decision.source === "worktree" && !/^\s*keep\b/i.test(String(b.answer))))) {
       // A worker cannot ask for a key press here, so only the user's plain words to this thread count.
-      if (message.thread_id === threadId && this.store.pendingDecisions(threadId).length === 1) this.store.setState(`answers:${message.id}`, decision.id);
-      if (!this.plainlySays(decision, message, decision.source === "worktree" ? worktreeWords(String(b.answer)) : YES))
+      if (!this.plainlySays(decision, message, decision.source === "worktree" ? worktreeWords(String(b.answer)) : YES, decision.source === "worktree" ? "exact" : "approval"))
         throw new WireError("BAD_REQUEST", decision.source === "worktree" ? `${message.id} does not plainly say that. Ask the user to pick an option in the question`
           : `${message.id} is not a plain yes to ${decision.id}. Record it as answered with what the user said, or ask again`);
     }
@@ -580,17 +634,25 @@ export function dialogResponse(decision: Row, outcome: string, answer: string): 
     // Declines bypass the approval gate, so never submit a choice for them, even on older, misclassified dialogs.
     if (outcome !== "approved" && outcome !== "answered") return { cancelled: true };
     const options: { id: string; label: string }[] = JSON.parse(decision.options_json ?? "[]");
-    let picked = options.find((o) => normalizeText(o.label) === normalizeText(answer));
+    let picked = options.find((o) => o.label.trim().toLowerCase() === answer.trim().toLowerCase());
     if (!picked && decision.kind === "permission") {
-      const allow = options.filter((o) => permissionChoice(o.label) === "allow");
-      const named = allow.find((o) => matchesOption(answer, o.label));
-      const narrow = named?.label ?? (isPlainApproval(answer) ? narrowestAllow(options.map((o) => o.label)) : undefined);
-      if (narrow) picked = options.find((o) => o.label === narrow);
+      const infos = options.map((o) => labelInfo(o.label));
+      const variants = wordingVariants(answer);
+      if (isPlainApproval(answer)) {
+        const safe = safeAllow(infos);
+        if (safe) picked = options.find((o) => o.label === safe.label);
+      } else {
+        const matched = infos.filter((i) => matchesLabel(i, variants));
+        if (matched.some((i) => i.scope === "conflict" || i.choice === "conflict")) throw new WireError("BAD_REQUEST", "This option has conflicting permission labels");
+        const named = matched.filter((i) => i.scope !== "unknown");
+        if (named.length === 1) picked = options.find((o) => o.label === named[0]!.label);
+      }
     }
     if (!picked) throw new WireError("BAD_REQUEST", `answer must be one of: ${options.map((o) => o.label).join(" | ")}`);
     if (decision.kind === "permission") {
-      const choice = permissionChoice(picked.label);
-      if (choice === "conflict") throw new WireError("BAD_REQUEST", "This option has conflicting permission labels");
+      const info = labelInfo(picked.label);
+      const choice = info.choice;
+      if (choice === "conflict" || info.scope === "conflict") throw new WireError("BAD_REQUEST", "This option has conflicting permission labels");
       if (outcome === "approved" && choice !== "allow") throw new WireError("BAD_REQUEST", "A permission approval must select an allow option");
     }
     return { value: picked.label };
