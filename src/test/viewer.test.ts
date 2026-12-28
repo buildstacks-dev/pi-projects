@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, test } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import type { Terminal } from "@earendil-works/pi-tui";
+import { readLock } from "../protocol/launch.js";
 import type { BaseApp } from "../viewer/base-app.js";
 import { OverviewApp } from "../viewer/overview-app.js";
 import { throttle } from "../viewer/render-throttle.js";
@@ -36,6 +37,21 @@ function open(w: World, threadId?: string, columns = 60) {
 }
 
 describe("viewer", { concurrency: 4 }, () => {
+test("closing viewers quits the pane and a reopened viewer connects again", async () => {
+  const w = await world((ask) => (ask.lastRole === "tool" ? done : call("post_update", { text: "Done" })));
+  const v = open(w);
+  let again: ReturnType<typeof open> | undefined;
+  try {
+    await v.shows(/No threads yet/);
+    await w.client.request("close_viewers");
+    await until("the viewer to quit", () => v.exited() === 0);
+    assert.ok(readLock(w.projectsRoot, w.projectId), "the supervisor stays running");
+    assert.equal((await w.snapshot()).project.name, "Test");
+    again = open(w);
+    await again.shows(/No threads yet/);
+  } finally { v.app.quit(); again?.app.quit(); await w.close(); }
+});
+
 test("overview: resolve, reopen and retry the selected thread", async () => {
   const w = await world((ask) => ask.lastRole === "tool" ? done : call("post_update", { text: "Reported" }));
   const v = open(w);

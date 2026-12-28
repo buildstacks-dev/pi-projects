@@ -30,12 +30,12 @@ interface Client {
 
 const COORDINATOR_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "record_chat_message", "start_task", "route_message", "reply_thread",
   "answer_decision", "decision_text", "stop_task", "retry_task", "set_thread_model", "resolve_task", "inspect_task", "list_tasks", "list_messages", "stop_job", "job_output",
-  "attach_context", "pin_artifact", "update_memory", "open_rex_view", "close_overview", "ack_events", "ack_wakes", "set_project", "shutdown", "check_worktree", "init_repo", "finish_worktree", "write_logs"]);
+  "attach_context", "pin_artifact", "update_memory", "open_rex_view", "close_overview", "close_viewers", "ack_events", "ack_wakes", "set_project", "shutdown", "check_worktree", "init_repo", "finish_worktree", "write_logs"]);
 const WORKER_OPS = new Set(["worker_checklist", "worker_post", "worker_decision", "worker_react", "worker_list_peers", "worker_peer_send",
   "worker_publish_artifact", "worker_resolve", "worker_no_reply", "worker_close_decision", "worker_update_memory", "worker_start_job", "worker_list_jobs",
   "worker_job_output", "worker_stop_job", "worker_dialog", "worker_unshowable", "worker_screen", "get_worker_context"]);
 const READ_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "inspect_task", "list_tasks", "list_messages", "job_output", "worker_list_peers",
-  "worker_list_jobs", "worker_job_output", "worker_dialog", "worker_screen", "get_worker_context", "open_rex_view", "close_overview", "ack_events", "shutdown", "check_worktree", "init_repo", "write_logs"]);
+  "worker_list_jobs", "worker_job_output", "worker_dialog", "worker_screen", "get_worker_context", "open_rex_view", "close_overview", "close_viewers", "ack_events", "shutdown", "check_worktree", "init_repo", "write_logs"]);
 
 interface GitFacts { repo?: string; work?: Work | null }
 
@@ -437,6 +437,13 @@ export class Daemon {
       }
       case "write_logs": return (b.threadId ? this.logs.thread(store.requireThread(b.threadId).id) : this.logs.all()).then((file) => ({ path: file }));
       case "close_overview": this.closeViewers((c) => c.scope === "overview"); return {};
+      case "close_viewers": {
+        if (role !== "coordinator") throw new WireError("BAD_REQUEST", "close_viewers is only available to the coordinator");
+        // Quitting Pi closes the project's panes, but the supervisor, threads and jobs keep running.
+        this.closeViewers();
+        void this.rex.closeAll().catch((error: Error) => this.log.write(`rex: could not close panes: ${error.message}`));
+        return {};
+      }
       case "shutdown": {
         const running = this.jobs.running();
         if (running.length && !b.stopJobs) throw new WireError("JOBS_RUNNING", `${running.length} background job(s) are still running`, running.map((j) => ({ id: j.id, description: j.description, threadId: j.thread_id })));
