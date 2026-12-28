@@ -362,9 +362,11 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     // Conversations from before Pi moved to the project's folder. Only a command may move Pi.
     if (realOrSelf(ctx.cwd) !== row.workspace_root) notify(ctx, `Pi is in ${ctx.cwd}, but ${row.name} works in ${row.workspace_root}. Use /project open ${row.project_id} to move there.`, "warning");
   });
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (event) => {
     const b = bound;
     if (!b) return;
+    // A reload or a session switch keeps the project's panes; only quitting Pi closes them. The supervisor stays up.
+    if (event.reason === "quit") await b.client?.request("close_viewers", {}, 1000).catch(() => {});
     unbind(false);
     const { IndexDb } = await load();
     IndexDb.use(projectsRoot, (db) => db.release(b.projectId));

@@ -87,3 +87,28 @@ test("opening a thread switches the app that owns the pane where the key was pre
         rmSync(dir, { recursive: true, force: true });
     }
 });
+test("closeAll closes every remembered pane and reopening opens fresh ones", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "pi-projects-rex-"));
+    const bin = path.join(dir, "rex.cjs"), state = path.join(dir, "state.json");
+    const read = () => JSON.parse(readFileSync(state, "utf8"));
+    writeFileSync(bin, REX);
+    chmodSync(bin, 0o755);
+    writeFileSync(state, JSON.stringify({ n: 0, opened: [], panes: { chat: { window: "w0", front: null }, overview: { window: "w1", front: null } } }));
+    let saved = { overview: { blockId: "overview", windowId: "w1" }, T01: { blockId: "tab1", windowId: "w2" } };
+    writeFileSync(state, JSON.stringify({ n: 0, opened: [], panes: { chat: { window: "w0", front: null }, overview: { window: "w1", front: null }, tab1: { window: "w2", front: null } } }));
+    const rex = new RexReconciler({ node: "node", script: "/x/pi-project-view.js", args: [], hostModules: "/m" }, () => { }, { load: () => saved, save: (views) => { saved = JSON.parse(JSON.stringify(views)); } });
+    try {
+        rex.setCoordinator(bin, "chat");
+        await rex.closeAll();
+        assert.deepEqual(saved, {});
+        assert.deepEqual(Object.keys(read().panes), ["chat"]);
+        await rex.open("overview", "Overview", false);
+        assert.deepEqual(read().opened, ["new1"]);
+        assert.deepEqual(Object.keys(saved), ["overview"]);
+        assert.deepEqual(Object.keys(read().panes).sort(), ["chat", "new1"]);
+    }
+    finally {
+        rex.dispose();
+        rmSync(dir, { recursive: true, force: true });
+    }
+});

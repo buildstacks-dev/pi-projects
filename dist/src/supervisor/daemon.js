@@ -20,12 +20,12 @@ import { LogWriter } from "./log-writer.js";
 import { parseAction, WorktreeManager } from "./worktree-manager.js";
 const COORDINATOR_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "record_chat_message", "start_task", "route_message", "reply_thread",
     "answer_decision", "decision_text", "stop_task", "retry_task", "set_thread_model", "resolve_task", "inspect_task", "list_tasks", "list_messages", "stop_job", "job_output",
-    "attach_context", "pin_artifact", "update_memory", "open_rex_view", "close_overview", "ack_events", "ack_wakes", "set_project", "shutdown", "check_worktree", "init_repo", "finish_worktree", "write_logs"]);
+    "attach_context", "pin_artifact", "update_memory", "open_rex_view", "close_overview", "close_viewers", "ack_events", "ack_wakes", "set_project", "shutdown", "check_worktree", "init_repo", "finish_worktree", "write_logs"]);
 const WORKER_OPS = new Set(["worker_checklist", "worker_post", "worker_decision", "worker_react", "worker_list_peers", "worker_peer_send",
     "worker_publish_artifact", "worker_resolve", "worker_no_reply", "worker_close_decision", "worker_update_memory", "worker_start_job", "worker_list_jobs",
     "worker_job_output", "worker_stop_job", "worker_dialog", "worker_unshowable", "worker_screen", "get_worker_context"]);
 const READ_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "inspect_task", "list_tasks", "list_messages", "job_output", "worker_list_peers",
-    "worker_list_jobs", "worker_job_output", "worker_dialog", "worker_screen", "get_worker_context", "open_rex_view", "close_overview", "ack_events", "shutdown", "check_worktree", "init_repo", "write_logs"]);
+    "worker_list_jobs", "worker_job_output", "worker_dialog", "worker_screen", "get_worker_context", "open_rex_view", "close_overview", "close_viewers", "ack_events", "shutdown", "check_worktree", "init_repo", "write_logs"]);
 export class Daemon {
     options;
     paths;
@@ -495,6 +495,12 @@ export class Daemon {
             case "close_overview":
                 this.closeViewers((c) => c.scope === "overview");
                 return {};
+            case "close_viewers": {
+                // Quitting Pi closes the project's panes, but the supervisor, threads and jobs keep running.
+                this.closeViewers();
+                void this.rex.closeAll().catch((error) => this.log.write(`rex: could not close panes: ${error.message}`));
+                return {};
+            }
             case "shutdown": {
                 const running = this.jobs.running();
                 if (running.length && !b.stopJobs)

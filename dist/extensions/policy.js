@@ -135,7 +135,7 @@ export const HELP = `Pi Projects
 /project goal <text>          Describe what the project is for
 /project workers <n>          How many threads may run at once (default 2)
 /project status               Summary of threads, questions and jobs
-/project close                Stop workers and leave the project
+/project close                Stop workers and leave the project (panes close; quitting Pi also closes them and keeps the project running)
 /project archive              Close the project and set it aside, so this folder can start a new one
 /project model [provider/id|default]  Show or pick the default model for threads that do not name one
 /newtask [--worktree] [--model <provider/id>] <brief>
@@ -161,4 +161,5 @@ Known limits
 - A worktree gets copies of .env files, of files listed in .worktreeinclude and, where the disk can clone them, node_modules. The thread installs anything else it needs.
 - A thread cannot show an extension that draws its own screen, so that step is stopped and you are told. One thread at a time uses the screen or a browser.
 - Outside Rex there are no panes; use /project status.
+- Quitting Pi closes the project's Overview and thread panes, while the supervisor, threads and background jobs keep running. /project open brings the panes back.
 - Workers run as you, without a sandbox. The approval rules guide honest agents; they do not contain a malicious one.`;

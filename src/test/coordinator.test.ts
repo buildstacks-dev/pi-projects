@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, test } from "node:test";
 import { IndexDb } from "../db/index-db.js";
+import { WireClient } from "../protocol/client.js";
 import { readLock } from "../protocol/launch.js";
 import { type Ask, coordinator, register, type Say, sleep, until, world } from "./helpers.js";
 
@@ -702,6 +703,92 @@ test("the coordinator cannot approve a command with an unrelated message", async
     await host.say("the weather again");
     await until("the command", () => existsSync(path.join(w.workspace, "ran.txt")));
   } finally { await host.close(); await w.close(); }
+});
+
+const FAKE_REX = `#!${process.execPath}
+const fs = require("node:fs"), file = __dirname + "/rex-state.json", a = process.argv.slice(2);
+const s = JSON.parse(fs.readFileSync(file, "utf8")), out = (v) => console.log(typeof v === "string" ? v : JSON.stringify(v)), save = () => fs.writeFileSync(file, JSON.stringify(s));
+const pane = s.panes[a[0] === "block" && a[1] === "inspect" ? a[4] : a[0] === "block" && a[1] === "call" ? a[3] : a[0] === "capture" ? a[2] : s.cur];
+if (a[0] === "whoami") out({ ok: true });
+else if (a[0] === "version") out({ api_revision: 31 });
+else if (a[0] === "events") setInterval(() => {}, 1000);
+else if (a[0] === "split") { const win = s.panes[s.cur]?.window ?? "w0", id = "new" + ++s.n; s.panes[id] = { window: win, owner: "client:mac", front: null }; s.opened.push(id); save(); out({ block_ids: [id], window_id: win }); }
+else if (a[0] === "window" && a[1] === "new") { const id = "new" + ++s.n; s.panes[id] = { window: "w" + s.n, owner: "client:mac", front: null }; s.opened.push(id); save(); out({ block_ids: [id], window_id: "w" + s.n }); }
+else if (a[0] === "window") {}
+else if (a[0] === "-C") { (s.shown ??= []).push(a.join(" ")); save(); }
+else if (a[0] === "block" && a[1] === "inspect") { if (!pane) process.exit(1); out({ session_id: "s1", block: { window_id: pane.window, owner: pane.owner } }); }
+else if (a[0] === "block" && a[1] === "close") { delete s.panes[a[4]]; save(); }
+else if (a[0] === "block" && a[1] === "call") { if (!pane) process.exit(1); out({ foreground: pane.front }); }
+else if (a[0] === "block" && a[1] === "focus") {}
+else if (a[0] === "capture") out(pane?.screen ?? "");
+else if (a[0] === "window" && a[1] === "focus") {}
+else process.exit(1);
+`;
+test("quitting closes project panes but keeps the supervisor; reload keeps the panes", async () => {
+  const w = await world(() => done);
+  register(w);
+  const bin = path.join(w.dir, "rex.cjs"), state = path.join(w.dir, "rex-state.json");
+  writeFileSync(bin, FAKE_REX); chmodSync(bin, 0o755);
+  writeFileSync(state, JSON.stringify({ n: 0, opened: [], shown: [], cur: "chat", panes: { chat: { window: "w0", owner: "client:mac", front: null } } }));
+  const read = () => JSON.parse(readFileSync(state, "utf8"));
+  const extra = path.join(w.dir, "lifecycle.js");
+  writeFileSync(extra, `export default (pi) => { pi.registerCommand("reload-now", { description: "test", handler: (_a, ctx) => ctx.reload() }); pi.registerCommand("quit-now", { description: "test", handler: (_a, ctx) => ctx.shutdown() }); };`);
+  const host = await coordinator(w, { extensions: [extra], env: { REX_BIN: bin, REX_BLOCK: "chat" } });
+  const viewers: WireClient[] = [];
+  const closedFrames: string[] = [];
+  try {
+    await host.send("/project open Test");
+    await until("the Overview pane", () => read().opened.length === 1);
+    const lock = readLock(w.projectsRoot, w.projectId)!;
+    const overview = await WireClient.connect(lock.socketPath, 1000);
+    viewers.push(overview);
+    overview.onEphemeral = (frame) => closedFrames.push(`overview:${frame.type}`);
+    await overview.hello({ role: "viewer", projectId: w.projectId, scope: "overview", rexBlock: "new1" });
+    await host.send("/newtask Stay open");
+    await w.client.request("open_rex_view", { scope: "T01" });
+    await until("the thread tab", () => read().opened.length === 2);
+    const tab = await WireClient.connect(lock.socketPath, 1000);
+    viewers.push(tab);
+    tab.onEphemeral = (frame) => closedFrames.push(`tab:${frame.type}`);
+    await tab.hello({ role: "viewer", projectId: w.projectId, scope: "T01", rexBlock: "new2" });
+    const pid = w.supervisorPid();
+
+    await host.send("/reload-now");
+    await sleep(600);
+    assert.deepEqual(read().opened, ["new1", "new2"], "reload does not reopen or close panes");
+    assert.ok(!overview.closed && !tab.closed, "reload keeps viewers connected");
+    await host.say("still here");
+    assert.match(w.asks.filter((a) => a.thread === "coordinator").at(-1)!.last, /still here/);
+
+    await host.send("/quit-now").catch(() => {});
+    await until("Pi to quit", () => host.pi.exited, 5000);
+    await until("the panes to close", () => Object.keys(read().panes).join() === "chat");
+    await until("both viewers to be told", () => closedFrames.length === 2);
+    assert.deepEqual(closedFrames.sort(), ["overview:project_closed", "tab:project_closed"]);
+    assert.equal(w.supervisorPid(), pid, "quitting Pi does not stop the supervisor");
+    assert.equal(IndexDb.use(w.projectsRoot, (db) => db.leaseHolder(w.projectId)) ?? null, null);
+    assert.equal((await w.snapshot()).threads[0]!.id, "T01");
+  } finally { for (const v of viewers) v.close(); await host.close(); await w.close(); }
+});
+
+test("quitting stays quick when the supervisor is unreachable", async () => {
+  const w = await world(() => done);
+  register(w);
+  const extra = path.join(w.dir, "quit.js");
+  writeFileSync(extra, `export default (pi) => pi.registerCommand("quit-now", { description: "test", handler: (_a, ctx) => ctx.shutdown() });`);
+  const host = await coordinator(w, { extensions: [extra] });
+  try {
+    await host.send("/project open Test");
+    process.kill(w.supervisorPid(), "SIGKILL");
+    const started = Date.now();
+    await host.send("/quit-now").catch(() => {});
+    await until("Pi to quit", () => host.pi.exited, 5000);
+    assert.ok(Date.now() - started < 3000, "did not wait long for the dead supervisor");
+    assert.equal(IndexDb.use(w.projectsRoot, (db) => db.leaseHolder(w.projectId)) ?? null, null);
+  } finally {
+    rmSync(path.join(w.projectsRoot, w.projectId, "run", "supervisor.lock"), { force: true });
+    await host.close(); await w.close();
+  }
 });
 
 test("reloading leaves one connection, and work continues while the coordinator is away", async () => {

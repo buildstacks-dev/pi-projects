@@ -15,6 +15,8 @@ export class RexReconciler {
     stopEvents;
     rex;
     block;
+    /** Bumped when panes are closed, so an open that was already in flight closes what it made. */
+    epoch = 0;
     constructor(command, log, saved) {
         this.command = command;
         this.log = log;
@@ -142,6 +144,7 @@ export class RexReconciler {
         const { rex, block } = this;
         if (!rex || !block)
             throw new WireError("REX_UNAVAILABLE", "Rex panes are not available for this coordinator");
+        const epoch = this.epoch;
         let view = this.views.get(scope);
         if (view) {
             const info = await rex.inspect(block, view.blockId);
@@ -165,15 +168,34 @@ export class RexReconciler {
             }
             this.forget(scope);
         }
+        if (this.epoch !== epoch)
+            return;
         const { node, script, args, hostModules } = this.command;
         const command = [node, script, ...args, ...(scope === "overview" ? [] : ["--thread", scope])];
         const env = { PI_HOST_NODE_MODULES: hostModules, REX_BIN: rex.bin };
         const opened = scope === "overview" ? await rex.openOverview(block, label, env, command) : await rex.openTab(block, label, env, command);
+        if (this.epoch !== epoch) {
+            await rex.closeBlock(block, opened.blockId);
+            return;
+        }
         view = this.views.get(scope);
         this.set(scope, { ...opened, attached: view?.attached ?? false, seenAt: Date.now() });
         this.log(`rex: opened ${scope} in ${opened.blockId}`);
         if (scope === "overview" && focus)
             await rex.focusBlock(block, opened.blockId);
+    }
+    /** Closes every pane this reconciler opened, for example when Pi quits. The supervisor stays alive; reopening opens new panes. */
+    async closeAll() {
+        ++this.epoch;
+        const { rex, block } = this;
+        const views = [...this.views.values()];
+        this.views.clear();
+        this.save();
+        // An open already in flight sees the new epoch and closes its own pane, so the two never leave a pane behind.
+        await Promise.allSettled([...this.opening.values()]);
+        if (!rex || !block)
+            return;
+        await Promise.all(views.map((view) => rex.closeBlock(block, view.blockId)));
     }
     dispose() { this.stopEvents?.(); }
 }

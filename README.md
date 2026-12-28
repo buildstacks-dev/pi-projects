@@ -78,7 +78,7 @@ Project data is in `~/.pi/agent/projects/<project-id>/`. The plugin's own log is
 ps -axo pid,rss,etime,command | grep "[p]i-project-"
 ```
 
-This lists the supervisor (one per open project) and the panes (one each), with memory in KB and how long they have run. A supervisor ends with `/project close`, or by itself 10 minutes after Pi and the panes are gone, unless a thread or job is still running. Each Pi worker has its own `pi` process.
+This lists the supervisor (one per open project) and the panes (one each), with memory in KB and how long they have run. A supervisor ends with `/project close`, or by itself 10 minutes after Pi and the panes are gone, unless a thread or job is still running. Quitting Pi closes its project panes without stopping the supervisor. Each Pi worker has its own `pi` process.
 
 ## Read the logs
 
@@ -91,7 +91,7 @@ To keep the data elsewhere, set `PI_PROJECTS_ROOT`. The folder has its own `.git
 ## Good to know
 
 - Workers run as you, without a sandbox. The approval rules guide honest agents; they do not contain a malicious one.
-- `/project close` stops workers and background jobs. Quitting Pi does not.
+- `/project close` stops workers and background jobs. Quitting Pi closes the project's Overview and thread panes, but the supervisor, threads and background jobs keep running; `/project open` brings the panes back.
 - If the Mac sleeps mid-run, the thread is marked interrupted. Use `/retry T01`.
 - Threads share the project folder and can change the same files, unless you ask for a worktree.
 - Threads that do not name a model use the project's default. `/project model` shows it and opens a picker, `/project model <provider/id>` sets it, and `/project model default` resets it to Pi's default for threads that inherit it, including on their next run and in restored sessions. `/project status` and the Overview show the project default. A thread started with `/newtask --model <provider/id>` (or changed with `set_thread_model` or `/retry T01 --model <provider/id>`) keeps its own model, and its tab header and start receipt show the model that will run. If a thread's model is no longer available, use `/retry T01 --model <provider/id>`.
