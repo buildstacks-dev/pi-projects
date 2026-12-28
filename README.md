@@ -7,7 +7,7 @@ Run several Pi agents from one conversation. You talk to a coordinator; it start
 ![A coordinator and its Overview](https://raw.githubusercontent.com/buildstacks-dev/pi-projects/main/docs/screenshot.png)
 *Demo data: the coordinator on the left, the Overview on the right.*
 
-Needs macOS or Linux, Pi 1.11 or later, and Node 22.19 or later. Rex is optional but recommended. On Linux, everything except Rex itself has been tested.
+Needs macOS or Linux, Pi 1.11 or later, Node 22.19 or later, and [Rex](https://www.superlogical.com/rex). On Linux, everything except Rex itself has been tested.
 
 ## Install
 
@@ -22,6 +22,8 @@ PI_PROJECTS_ROOT=/tmp/pi-projects-try pi -e git:github.com/buildstacks-dev/pi-pr
 ```
 
 Then type `/project init` and say what you want done. `/project help` lists every command.
+
+Rex is required: `/project init` and `/project open` only run when Rex is installed, running, and Pi was started inside a Rex pane. Without Rex they explain what is needed and leave the project and its data untouched.
 
 ## One project per folder
 
@@ -98,6 +100,7 @@ To keep the data elsewhere, set `PI_PROJECTS_ROOT`. The folder has its own `.git
 - For new threads the coordinator may pick a model and thinking level to fit the work, choosing only from the available models in its state; a specific model or effort you ask for takes priority. It records a one-line reason, shown in the start receipt, its state and the thread header, and leaves the project defaults in place when they fit. If it is unsure about the model or effort, it may ask you; without a reply in about 10 seconds it starts with its proposal anyway, but cancelling the prompt does not start the thread. You can always override the model or effort afterwards: ask in chat (`set_thread_model`), type `/model <provider/id> [thinking level]` or `/model default` in the reply box (`r`) of a thread's tab or Overview, or use `/retry T01 --model <provider/id>` or `/newtask --model <provider/id>`. The `/model` command in the reply box changes the thread directly and is never sent to the worker. That ask-and-proceed timeout applies only to model or effort choice, never to permissions, approvals or pending questions.
 - An approval counts when you press a key for it or plainly say it, such as "yes" when only one question is open or "yes T03". A plain yes picks a one-off or simple allow option; name a wider or persistent option to choose it. Negations, mixed replies and looser wording are asked to confirm.
 - After a sudden shutdown, open Pi in the same folder and type `/project open`, then `/retry` for each interrupted thread.
+- Pi Projects requires Rex. A saved project session started outside Rex declines to reopen the project, prints the same install/start/pane steps, and leaves existing project data untouched.
 
 ## Permission prompts
 

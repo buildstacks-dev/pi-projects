@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -144,6 +144,48 @@ export async function world(respond, options = {}) {
     }
     return self;
 }
+/** A stand-in for the rex command. Its panes live in a file; a lock keeps parallel calls from overwriting each other. */
+export const FAKE_REX = `#!${process.execPath}
+const fs = require("node:fs"), file = __dirname + "/rex-state.json", lock = file + ".lock", a = process.argv.slice(2);
+const out = (v) => console.log(typeof v === "string" ? v : JSON.stringify(v));
+const spin = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const acquire = () => { for (;;) { try { fs.mkdirSync(lock); return; } catch (e) { if (e.code !== "EEXIST") throw e; spin(2); } } };
+const release = () => { try { fs.rmdirSync(lock); } catch {} };
+const writeState = (s) => { const tmp = file + "." + process.pid + ".tmp"; fs.writeFileSync(tmp, JSON.stringify(s)); fs.renameSync(tmp, file); };
+if (a[0] === "whoami") out({ ok: true });
+else if (a[0] === "version") out({ api_revision: 31 });
+else if (a[0] === "events") setInterval(() => {}, 1000);
+else {
+  let code = 0;
+  acquire();
+  try {
+    const s = JSON.parse(fs.readFileSync(file, "utf8"));
+    const pane = s.panes[a[0] === "block" && a[1] === "inspect" ? a[4] : a[0] === "block" && a[1] === "call" ? a[3] : a[0] === "capture" ? a[2] : s.cur];
+    let write = false;
+    if (a[0] === "split") { const win = s.panes[s.cur]?.window ?? "w0", id = "new" + ++s.n; s.panes[id] = { window: win, owner: "client:mac", front: null }; s.opened.push(id); write = true; out({ block_ids: [id], window_id: win }); }
+    else if (a[0] === "window" && a[1] === "new") { const id = "new" + ++s.n; s.panes[id] = { window: "w" + s.n, owner: "client:mac", front: null }; s.opened.push(id); write = true; out({ block_ids: [id], window_id: "w" + s.n }); }
+    else if (a[0] === "window") {}
+    else if (a[0] === "-C") { (s.shown ??= []).push(a.join(" ")); write = true; }
+    else if (a[0] === "block" && a[1] === "inspect") { if (!pane) code = 1; else out({ session_id: "s1", block: { window_id: pane.window, owner: pane.owner } }); }
+    else if (a[0] === "block" && a[1] === "close") { delete s.panes[a[4]]; write = true; }
+    else if (a[0] === "block" && a[1] === "call") { if (!pane) code = 1; else out({ foreground: pane.front }); }
+    else if (a[0] === "block" && a[1] === "focus") {}
+    else if (a[0] === "capture") out(pane?.screen ?? "");
+    else code = 1;
+    if (write) writeState(s);
+  } finally { release(); }
+  process.exit(code);
+}
+`;
+/** Installs the Rex stand-in in a test folder and returns its paths. The state file is only created once. */
+export function fakeRex(dir) {
+    const bin = path.join(dir, "rex.cjs"), state = path.join(dir, "rex-state.json");
+    writeFileSync(bin, FAKE_REX);
+    chmodSync(bin, 0o755);
+    if (!existsSync(state))
+        writeFileSync(state, JSON.stringify({ n: 0, opened: [], shown: [], cur: "chat", panes: { chat: { window: "w0", owner: "client:mac", front: null } } }));
+    return { bin, state };
+}
 export function alive(pid) { try {
     process.kill(pid, 0);
     return true;
@@ -161,8 +203,14 @@ export function run(command, args, options = {}) {
 /** The coordinator: real Pi with the built extension, driven over RPC. `answer` replies to dialogs. */
 export async function coordinator(w, options = {}) {
     const env = { ...process.env, HOME: homeOf(w), PI_CODING_AGENT_DIR: w.agentDir, PI_OFFLINE: "1", PI_PROJECTS_TIMINGS: JSON.stringify({ jobBatchMs: 100, jobPollMs: 100, stopGraceMs: 1500, stopKillMs: 1000 }) };
-    for (const name of ["REX_BLOCK", "PI_PROJECT_ROLE", "PI_PROJECTS_ROOT"])
+    for (const name of ["REX_BIN", "REX_BLOCK", "PI_PROJECT_ROLE", "PI_PROJECTS_ROOT"])
         delete env[name];
+    // CI has no Rex. Unless a test asks for none or supplies its own, use a stand-in that passes verification.
+    if (options.rex !== false) {
+        const { bin } = fakeRex(w.dir);
+        env.REX_BIN = bin;
+        env.REX_BLOCK = "chat";
+    }
     Object.assign(env, options.env);
     const events = [], notices = [], dialogs = [];
     const extension = fileURLToPath(new URL("../../extensions/projects.js", import.meta.url));

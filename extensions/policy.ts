@@ -158,6 +158,6 @@ Known limits
 - Threads share the project's files. Ask for a worktree to give a thread its own copy. It starts from the last commit, so uncommitted changes are not in it.
 - A worktree gets copies of .env files, of files listed in .worktreeinclude and, where the disk can clone them, node_modules. The thread installs anything else it needs.
 - A thread cannot show an extension that draws its own screen, so that step is stopped and you are told. One thread at a time uses the screen or a browser.
-- Outside Rex there are no panes; use /project status.
+- Rex is required. /project init and /project open need Rex installed, running, and Pi started inside a Rex pane. Without Rex they refuse without starting a supervisor or binding the project.
 - Quitting Pi closes the project's Overview and thread panes, while the supervisor, threads and background jobs keep running. /project open brings the panes back.
 - Workers run as you, without a sandbox. The approval rules guide honest agents; they do not contain a malicious one.`;
