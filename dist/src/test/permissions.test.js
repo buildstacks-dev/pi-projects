@@ -83,6 +83,60 @@ test("permission approvals must match an allow option, not a reject or an unrela
         assert.throws(() => dialogResponse(decision, "approved", label), { code: "BAD_REQUEST" });
     }
 });
+test("plain approvals map to the narrowest allow option, and only a wider option named by the user widens it", () => {
+    const decision = select("permission", ["Allow once", "Allow for this session", "Allow always", "Deny"]);
+    for (const text of ["yes", "Yes.", "agree", "I agree", "approve it", "allow", "I approve", "yes please", "ok, approve it"])
+        assert.deepEqual(dialogResponse(decision, "approved", text), { value: "Allow once" }, text);
+    assert.deepEqual(dialogResponse(decision, "approved", "allow for this session"), { value: "Allow for this session" });
+    assert.deepEqual(dialogResponse(decision, "approved", "yes, allow for this session"), { value: "Allow for this session" });
+    assert.deepEqual(dialogResponse(decision, "approved", "Allow always"), { value: "Allow always" });
+    for (const text of ["no", "not yes", "don't approve", "I don't approve", "yes but no", "yes or no", "allow for this session, not always", "yes T01?"])
+        assert.throws(() => dialogResponse(decision, "approved", text), { code: "BAD_REQUEST" }, text);
+    const decorated = select("permission", ["1. Allow once [allow once]", "2. Allow for this session [allow session]", "3. Reject once [reject once]"]);
+    assert.deepEqual(dialogResponse(decorated, "approved", "yes"), { value: "1. Allow once [allow once]" });
+    assert.deepEqual(dialogResponse(decorated, "approved", "allow for this session"), { value: "2. Allow for this session [allow session]" });
+});
+test("a plain approval in project chat answers the only open permission with the narrowest allow option; negations and mixed replies do not", async () => {
+    const w = await world(runs("touch ran.txt"), gate(`const chosen = await ctx.ui.select("Run it?", ["Allow once", "Allow for this session", "Deny"]); if (chosen !== "Allow once") return { block: true, reason: "chose " + chosen };`));
+    try {
+        const id = await w.start("Gate");
+        await w.state(id, "waiting_user");
+        const decision = (await w.snapshot()).decisions[0];
+        assert.deepEqual([decision.source, decision.kind, decision.method, decision.options?.map((o) => o.label)], ["rpc_ui", "permission", "select", ["Allow once", "Allow for this session", "Deny"]]);
+        const approve = async (text, answer = "Allow once") => w.client.request("answer_decision", {
+            decisionId: decision.id, userMessageId: await w.ask(text), outcome: "approved", answer,
+        });
+        for (const text of ["no", "not yes", "don't approve", "I don't approve", "do not allow", "yes but no", "yes, not this one", "yes or no", "maybe", "approve it but wait"])
+            await assert.rejects(approve(text), { code: "NEEDS_CONFIRM" }, text);
+        assert.equal(existsSync(path.join(w.workspace, "ran.txt")), false);
+        assert.equal((await w.snapshot()).decisions.length, 1, "the permission is still open");
+        // The coordinator asks for the wider option, but the user only said a plain yes, so the narrowest allow option is used.
+        await approve("I approve", "Allow for this session");
+        await until("the command", () => existsSync(path.join(w.workspace, "ran.txt")));
+        assert.equal(JSON.parse(w.store((s) => s.get("SELECT answer_json FROM decisions WHERE id=?", decision.id).answer_json)), "Allow once");
+        await w.state(id, "idle");
+    }
+    finally {
+        await w.close();
+    }
+});
+test("a wider allow option is used only when the user's own message names it", async () => {
+    const w = await world(runs("touch ran.txt"), gate(`const chosen = await ctx.ui.select("Run it?", ["Allow once", "Allow for this session", "Deny"]); if (chosen !== "Allow for this session") return { block: true, reason: "chose " + chosen };`));
+    try {
+        const id = await w.start("Gate");
+        await w.state(id, "waiting_user");
+        const decision = (await w.snapshot()).decisions[0];
+        await w.client.request("answer_decision", {
+            decisionId: decision.id, userMessageId: await w.ask("yes, allow for this session"), outcome: "approved", answer: "Allow once",
+        });
+        await until("the command", () => existsSync(path.join(w.workspace, "ran.txt")));
+        assert.equal(JSON.parse(w.store((s) => s.get("SELECT answer_json FROM decisions WHERE id=?", decision.id).answer_json)), "Allow for this session");
+        await w.state(id, "idle");
+    }
+    finally {
+        await w.close();
+    }
+});
 test("threads waiting for an answer leave room for others, and choices to allow or deny are permissions", async () => {
     const w = await world((ask) => (ask.all.includes("Brief for Free") ? (ask.lastRole === "user" ? call("post_update", { text: "free ran" }) : done) : runs("true")(ask)), gate(`if ((await ctx.ui.select("Run it?", ["Allow once", "Deny"])) !== "Allow once") return { block: true, reason: "no" };`));
     try {

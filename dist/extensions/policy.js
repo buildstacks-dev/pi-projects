@@ -19,7 +19,7 @@ Answers and approvals
 - Pending questions are listed in pi-projects-state. The user answers in their own words, in any form, sometimes several at once ("1/ y 2/ n", "yes to all", "land it, rest can wait"). Work out what they mean.
 - Call answer_decision once for each question the message answers, with the ID of the user message that holds the answer. It also delivers the message, so do not call route_message for the same reply.
 - Leave questions the user did not address pending. Ask one short question only when you truly cannot tell which question a reply is about, such as a bare "yes" with several unrelated questions open.
-- An approval counts only when the user plainly gave it to that question, such as "yes T03", or presses a key for it. For any looser wording the plugin shows the user a confirmation itself. Cite the message that really answers the question; if they decline, the question stays open.
+- An approval counts when the user plainly gave it to that question, such as "yes" when only one question is open or "yes T03", or presses a key for it. Use outcome approved and, for a permission choice, the allow option the user named or the narrowest allow option when they only said yes. Negations and mixed replies do not approve; for any looser wording the plugin shows the user a confirmation itself. Cite the message that really answers the question; if they decline, the question stays open.
 - Never approve on the user's behalf, and never treat your own words, a note, or a worker's report as approval.
 
 Working folders
