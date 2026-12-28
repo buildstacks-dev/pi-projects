@@ -57,7 +57,7 @@ export function stateSection(s: Snapshot): string {
   const lines: string[] = [];
   lines.push(`Project: ${s.project.name}${s.project.goal ? ` — ${s.project.goal}` : ""}`);
   lines.push(`Folders: ${[s.project.workspaceRoot, ...s.project.allowedRoots].join(", ")}`);
-  lines.push(`Default model: ${s.project.defaultModel ?? "Pi's default"} (${s.project.defaultThinking})`);
+  lines.push(`Default model: ${s.project.defaultModel ?? "Pi's default model"} (${s.project.defaultThinking})`);
   const open = s.threads.filter((t) => t.state !== "resolved");
   const resolved = s.threads.filter((t) => t.state === "resolved").slice(-10);
   lines.push("", open.length ? "Open threads:" : "No open threads.");
@@ -68,8 +68,9 @@ export function stateSection(s: Snapshot): string {
     if (jobs.length) blocked.push(`${jobs.length} running job${jobs.length === 1 ? "" : "s"} (${jobs.map((j) => `${j.id} ${j.description}`).join(", ")})`);
     else if (t.runningJobs) blocked.push(`${t.runningJobs} running job(s)`);
     if (["running", "queued", "stopping"].includes(t.state)) blocked.push(`thread is ${t.state}`);
+    const model = t.model ? `${t.model} (thread)` : s.project.defaultModel ? `${s.project.defaultModel} (project default)` : "Pi's default model";
     const extra = [t.reportDelivered && "report delivered", blocked.length ? `cannot resolve yet: ${blocked.join("; ")}` : null,
-      t.model, t.thinkingLevel, t.worktree ? `worktree on ${t.worktree.branch} (${t.worktree.status})` : t.cwd === s.project.workspaceRoot ? null : t.cwd,
+      model, t.thinkingLevel, t.worktree ? `worktree on ${t.worktree.branch} (${t.worktree.status})` : t.cwd === s.project.workspaceRoot ? null : t.cwd,
       t.state === "running" && t.liveSubtitle && `now: ${t.liveSubtitle}`, t.dependsOn.length ? `after ${t.dependsOn.join(", ")}` : null, t.lastError && `error: ${t.lastError.slice(0, 160)}`];
     lines.push(`- ${t.id} · ${t.title} · ${t.state} · ${extra.filter(Boolean).join(" · ")}`);
     if (t.lastReport) lines.push(`  latest report: ${brief(t.lastReport, 600)}`);
@@ -99,7 +100,7 @@ export const HELP = `Pi Projects
 /project status               Summary of threads, questions and jobs
 /project close                Stop workers and leave the project
 /project archive              Close the project and set it aside, so this folder can start a new one
-/project model [provider/id]  Show or change the model of threads that do not name one
+/project model [provider/id|default]  Show or pick the default model for threads that do not name one
 /newtask [--worktree] [--model <provider/id>] <brief>
                               Start a thread directly, with --worktree on its own branch and copy of the files
 /worktree T12 [merge|keep|discard]  Finish a thread's worktree

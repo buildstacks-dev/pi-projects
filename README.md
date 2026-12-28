@@ -27,7 +27,7 @@ Then type `/project init` and say what you want done. `/project help` lists ever
 
 A folder has one project, and threads run several pieces of work side by side in it.
 
-- `/project init` starts this folder's project, or opens it if there is one.
+- `/project init` starts this folder's project, or opens it if there is one. New projects do not copy the coordinator's model: threads use Pi's default model until you choose a project default with `/project model`.
 - `/project open` opens this folder's project, or the nearest one above it. Add a name or ID to open another; Pi moves to that project's folder.
 - `/project list` shows every project with its ID and folder.
 - `/project archive` sets the project aside, without deleting anything, so the folder can start a new one.
@@ -94,7 +94,7 @@ To keep the data elsewhere, set `PI_PROJECTS_ROOT`. The folder has its own `.git
 - `/project close` stops workers and background jobs. Quitting Pi does not.
 - If the Mac sleeps mid-run, the thread is marked interrupted. Use `/retry T01`.
 - Threads share the project folder and can change the same files, unless you ask for a worktree.
-- Threads that do not name a model use the project's default. `/project model <provider/id>` changes it. If a thread's model is no longer available, use `/retry T01 --model <provider/id>`.
+- Threads that do not name a model use the project's default. `/project model` shows it and opens a picker, `/project model <provider/id>` sets it, and `/project model default` resets it to Pi's default for threads that inherit it, including on their next run and in restored sessions. `/project status` and the Overview show the project default. A thread started with `/newtask --model <provider/id>` (or changed with `set_thread_model` or `/retry T01 --model <provider/id>`) keeps its own model, and its tab header and start receipt show the model that will run. If a thread's model is no longer available, use `/retry T01 --model <provider/id>`.
 - An approval counts when you press a key for it or plainly say it, such as "yes" when only one question is open or "yes T03". A plain yes picks a one-off or simple allow option; name a wider or persistent option to choose it. Negations, mixed replies and looser wording are asked to confirm.
 - After a sudden shutdown, open Pi in the same folder and type `/project open`, then `/retry` for each interrupted thread.
 

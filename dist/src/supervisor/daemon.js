@@ -356,7 +356,9 @@ export class Daemon {
                 return router.recordMessage({ author: b.author, text: String(b.text ?? ""), images: b.images });
             }
             case "start_task": {
-                return { ...router.startTask(b, git.repo ? (id, title, cwd) => this.worktrees.plan(id, title, cwd, git.repo) : undefined), worktree: !!git.repo };
+                const result = router.startTask(b, git.repo ? (id, title, cwd) => this.worktrees.plan(id, title, cwd, git.repo) : undefined);
+                const project = store.projectRow();
+                return { ...result, worktree: !!git.repo, model: b.model ?? project.default_model ?? null, thinkingLevel: b.thinkingLevel ?? project.default_thinking };
             }
             case "check_worktree": return inspectRepo(this.taskFolder(b.cwd)).then(async (repo) => {
                 const preview = repo.state === "ready" ? null : await previewFirstCommit(repo.root);
@@ -470,8 +472,11 @@ export class Daemon {
                         throw new WireError("BAD_REQUEST", "maxConcurrentWorkers must be 1 to 16");
                     store.run("UPDATE projects SET max_concurrent_workers=? WHERE id=?", n, store.projectId);
                 }
-                if (b.defaultModel !== undefined)
-                    store.run("UPDATE projects SET default_model=?, updated_at=? WHERE id=?", modelName(b.defaultModel), Date.now(), store.projectId);
+                if (b.defaultModel !== undefined) {
+                    store.run("UPDATE projects SET default_model=?, updated_at=? WHERE id=?", b.defaultModel === null || b.defaultModel === "" ? null : modelName(b.defaultModel), Date.now(), store.projectId);
+                    for (const t of store.all("SELECT id FROM threads WHERE model IS NULL"))
+                        this.runner.reconfigure(String(t.id));
+                }
                 store.emit("project_updated", null, {});
                 return { defaultModel: store.projectRow().default_model };
             }

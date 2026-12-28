@@ -37,7 +37,7 @@ test("stateSection names what blocks a thread from resolving", () => {
   assert.match(text, /- T01 · Ask · waiting_user · report delivered · cannot resolve yet: open question DEC001/);
   assert.match(text, /- T02 · Jobs · idle · cannot resolve yet: 1 running job \(J001 Server\)/);
   assert.match(text, /- T03 · Branch · waiting_user · cannot resolve yet: worktree decision DEC002/);
-  assert.match(text, /^- T04 · Done · idle · report delivered · low$/m, "a finished thread with no blocker can be resolved");
+  assert.match(text, /^- T04 · Done · idle · report delivered · Pi's default model · low$/m, "a finished thread with no blocker can be resolved");
   assert.match(text, /^  latest report: All checks passed\. Ready to merge\.$/m, "the coordinator sees the latest report without the full card history");
 });
 

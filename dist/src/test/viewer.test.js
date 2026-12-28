@@ -96,6 +96,7 @@ describe("viewer", { concurrency: 4 }, () => {
         const v = open(w);
         try {
             await v.shows(/No threads yet/);
+            await v.shows(/Default model +fake\/script · low/);
             await w.start("Design workflow");
             await w.start("Add harnesses");
             await v.shows(/NEEDS YOU \(1\)\n❯ ! T01 {2}Design workflow *\n +Run the data migration\?/);
@@ -192,7 +193,7 @@ describe("viewer", { concurrency: 4 }, () => {
         const id = await w.start("Serve it");
         const v = open(w, id);
         try {
-            await v.shows(/T01 · Serve it +○ idle\n.*fake\/script · medium|T01 · Serve it +○ idle/);
+            await v.shows(/T01 · Serve it +○ idle\n.*fake\/script \(project default\) · /);
             await v.shows(/New thread from project chat · M001[\s\S]*│ Please do: Serve it[\s\S]*Brief for Serve it[\s\S]*Result[\s\S]*Bold move/);
             await v.shows(/⚙ Dev server/);
             v.terminal.type("J", "1");
