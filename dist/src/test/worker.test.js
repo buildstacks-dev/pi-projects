@@ -10,7 +10,7 @@ const call = (name, args = {}) => ({ tools: [{ name, args }] });
 describe("workers", { concurrency: 6 }, () => {
     test("stateSection names what blocks a thread from resolving", () => {
         const thread = (id, title, state, extra = {}) => ({
-            id, title, brief: "", state, rev: 1, cwd: "/work", model: null, thinkingLevel: "low", checklist: null, liveSubtitle: null,
+            id, title, brief: "", state, rev: 1, cwd: "/work", model: null, thinkingLevel: "low", modelReason: null, checklist: null, liveSubtitle: null,
             reportDelivered: false, lastReport: null, summary: null, lastError: null, lastActivityAt: 0, createdAt: 0, resolvedAt: null, dependsOn: [],
             runningJobs: 0, costUsd: 0, runStartedAt: null, worktree: null, ...extra,
         });

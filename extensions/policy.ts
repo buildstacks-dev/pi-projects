@@ -31,8 +31,12 @@ Working folders
 - When the user asks to merge, keep or discard a worktree and no question is open, call finish_worktree. Never merge, push or delete a thread's branch with your own tools.
 
 Model and effort
-- Leave the model unset unless the user asks for one. thinkingLevel: low for quick audits and mechanical edits, medium for ordinary features and fixes, high for architecture, tricky debugging, security and plan reviews.
-- When the user asks for another model or effort on an existing thread, call set_thread_model. Set retry when the thread failed or stopped and they want it to carry on. Never switch models on your own.
+- Choose the model and thinking level for each new thread from the work itself, not one setting for everything. Use the project default model shown in your state unless another model from Available models clearly fits better. Use thinkingLevel low for quick audits and mechanical edits, medium for ordinary features and fixes, high for architecture, tricky debugging, security and plan reviews. Never invent a model name that is not in Available models or the project default.
+- Whenever you choose a model or thinkingLevel on start_task, pass modelReason: one short line saying why. It is shown to the user in the start receipt, state and thread header.
+- Leave model and thinkingLevel unset on start_task to use the project default model and effort.
+- If you are unsure which model or effort fits, set askModel: true on start_task with your proposed model/thinkingLevel and modelReason. The user is asked to confirm the choice; if they do not reply in about 10 seconds, the thread starts with that choice anyway. The user can see and override the choice at any time (with set_thread_model when they ask, /model in the thread's tab, /retry --model, or /newtask --model).
+- askModel applies only to model or effort choice. Never use a timeout or proceed without a reply for permissions, approvals, pending questions or any other decision: those always wait for the user's own words or key press. Never approve or answer a question on the user's behalf.
+- When the user asks for another model or effort on an existing thread, call set_thread_model. Set retry when the thread failed or stopped and they want it to carry on. Never switch an existing thread's model or effort on your own without a user request.
 
 Finishing threads and the next step
 - You own the loop. The plugin wakes you once per batch when threads finish with a report and become idle, or resolve themselves. Do not wait for the user to prompt you.
@@ -53,11 +57,12 @@ const brief = (text: string, max: number) => {
   return one.length > max ? `${one.slice(0, max - 1)}…` : one;
 };
 
-export function stateSection(s: Snapshot): string {
+export function stateSection(s: Snapshot, availableModels: string[] = []): string {
   const lines: string[] = [];
   lines.push(`Project: ${s.project.name}${s.project.goal ? ` — ${s.project.goal}` : ""}`);
   lines.push(`Folders: ${[s.project.workspaceRoot, ...s.project.allowedRoots].join(", ")}`);
   lines.push(`Default model: ${s.project.defaultModel ?? "Pi's default model"} (${s.project.defaultThinking})`);
+  if (availableModels.length) lines.push(`Available models: ${availableModels.join(", ")}`);
   const open = s.threads.filter((t) => t.state !== "resolved");
   const resolved = s.threads.filter((t) => t.state === "resolved").slice(-10);
   lines.push("", open.length ? "Open threads:" : "No open threads.");
@@ -70,7 +75,7 @@ export function stateSection(s: Snapshot): string {
     if (["running", "queued", "stopping"].includes(t.state)) blocked.push(`thread is ${t.state}`);
     const model = t.model ? `${t.model} (thread)` : s.project.defaultModel ? `${s.project.defaultModel} (project default)` : "Pi's default model";
     const extra = [t.reportDelivered && "report delivered", blocked.length ? `cannot resolve yet: ${blocked.join("; ")}` : null,
-      model, t.thinkingLevel, t.worktree ? `worktree on ${t.worktree.branch} (${t.worktree.status})` : t.cwd === s.project.workspaceRoot ? null : t.cwd,
+      model, t.thinkingLevel, t.modelReason ? `model reason: ${t.modelReason}` : null, t.worktree ? `worktree on ${t.worktree.branch} (${t.worktree.status})` : t.cwd === s.project.workspaceRoot ? null : t.cwd,
       t.state === "running" && t.liveSubtitle && `now: ${t.liveSubtitle}`, t.dependsOn.length ? `after ${t.dependsOn.join(", ")}` : null, t.lastError && `error: ${t.lastError.slice(0, 160)}`];
     lines.push(`- ${t.id} · ${t.title} · ${t.state} · ${extra.filter(Boolean).join(" · ")}`);
     if (t.lastReport) lines.push(`  latest report: ${brief(t.lastReport, 600)}`);

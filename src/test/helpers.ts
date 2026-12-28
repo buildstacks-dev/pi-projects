@@ -163,7 +163,7 @@ export interface Host {
   close(): Promise<void>;
 }
 /** The coordinator: real Pi with the built extension, driven over RPC. `answer` replies to dialogs. */
-export async function coordinator(w: World, options: { answer?: (request: any) => unknown; session?: string; extensions?: string[]; env?: Record<string, string>; cwd?: string } = {}): Promise<Host> {
+export async function coordinator(w: World, options: { answer?: (request: any) => unknown; ignore?: (request: any) => boolean; session?: string; extensions?: string[]; env?: Record<string, string>; cwd?: string } = {}): Promise<Host> {
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: homeOf(w), PI_CODING_AGENT_DIR: w.agentDir, PI_OFFLINE: "1", PI_PROJECTS_TIMINGS: JSON.stringify({ jobBatchMs: 100, jobPollMs: 100, stopGraceMs: 1500, stopKillMs: 1000 }) };
   for (const name of ["REX_BLOCK", "PI_PROJECT_ROLE", "PI_PROJECTS_ROOT"]) delete env[name];
   Object.assign(env, options.env);
@@ -177,6 +177,7 @@ export async function coordinator(w: World, options: { answer?: (request: any) =
     if (event.method === "notify") notices.push(event.message);
     if (!["confirm", "select", "input", "editor"].includes(event.method)) return;
     dialogs.push(event);
+    if (options.ignore?.(event)) return;
     const reply = options.answer?.(event) ?? (event.method === "confirm" ? true : event.options?.includes("Yes") ? "Yes" : undefined);
     pi.write({ type: "extension_ui_response", id: event.id, ...(reply === undefined ? { cancelled: true } : typeof reply === "boolean" ? { confirmed: reply } : { value: reply }) });
   });

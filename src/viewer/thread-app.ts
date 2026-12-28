@@ -154,6 +154,7 @@ export class ThreadApp extends BaseApp {
       row(bold(`${t.id} · ${oneLine(t.title)}`), state.color(`${state.mark} ${state.label}`), width),
       row(dim(`${model} · ${t.worktree ? `⎇ ${t.worktree.branch}` : t.cwd.replace(process.env.HOME ?? "\0", "~")}`), dim(`$${Math.max(t.costUsd, this.stats?.cost ?? 0).toFixed(2)}${elapsed}`), width),
     ];
+    if (t.modelReason) lines.push(dim(t.modelReason));
     if (this.detailed && this.stats) {
       const { tokens, context } = this.stats;
       const parts = [context?.percent != null ? `context ${Math.round(context.percent)}%` : "", tokens ? `in ${tokens.input ?? 0} · out ${tokens.output ?? 0} · cache ${tokens.cacheRead ?? 0}` : ""].filter(Boolean);

@@ -367,7 +367,7 @@ export class Daemon {
       case "retry_task": {
         const thread = store.requireThread(b.threadId);
         if (this.runner.isBusy(thread.id)) throw new WireError("BAD_REQUEST", `${thread.id} is already running`);
-        if (b.model) store.run("UPDATE threads SET model=?, rev=rev+1 WHERE id=?", modelName(b.model), thread.id);
+        if (b.model) store.run("UPDATE threads SET model=?, model_reason=NULL, rev=rev+1 WHERE id=?", modelName(b.model), thread.id);
         this.retry(thread, "user");
         return { threadId: thread.id, title: thread.title };
       }
@@ -379,7 +379,7 @@ export class Daemon {
         const level = b.thinkingLevel ?? thread.thinking_level;
         if (!LEVELS.includes(level)) throw new WireError("BAD_REQUEST", `Unknown thinking level ${level}`);
         const busy = this.runner.isBusy(thread.id);
-        store.run("UPDATE threads SET model=?, thinking_level=?, rev=rev+1 WHERE id=?", model, level, thread.id);
+        store.run("UPDATE threads SET model=?, thinking_level=?, model_reason=NULL, rev=rev+1 WHERE id=?", model, level, thread.id);
         const again = !busy && b.retry === true && ["failed", "interrupted", "stopped"].includes(thread.state);
         if (again) this.retry(thread);
         store.emit("thread_model_changed", thread.id, { model, thinkingLevel: level });

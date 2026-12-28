@@ -115,6 +115,16 @@ test("overview: groups, answering, replying, stopping, filtering and context", a
   } finally { v.app.quit(); await w.close(); }
 });
 
+test("thread header shows why the coordinator chose the model", async () => {
+  const w = await world((ask) => (ask.lastRole === "tool" ? done : call("post_update", { text: "Done" })));
+  const id = await w.start("Reason shown", { model: "fake/other", thinkingLevel: "high", modelReason: "Needs the stronger model" });
+  const v = open(w, id);
+  try {
+    await v.shows(/fake\/other · high/);
+    await v.shows(/Needs the stronger model/);
+  } finally { v.app.quit(); await w.close(); }
+});
+
 test("overview: files in the Threads view can be selected and opened", async () => {
   const w = await world((ask) => (ask.lastRole === "tool" ? done : call("post_update", { text: "Done" })));
   const v = open(w);
