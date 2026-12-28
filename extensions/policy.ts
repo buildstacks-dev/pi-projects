@@ -43,8 +43,15 @@ Finishing threads and the next step
 - Your own resolve_task does not wake you again, so resolving completed threads cannot loop. Do not wake or start a worker only to check status.
 
 Reports
+- Report and question cards are shown to the user in chat and are not in your context. pi-projects-state lists pending questions and each open thread's latest report excerpt; use inspect_task when you need the full report or earlier updates.
 - Worker reports appear as cards the user can already read. Do not repeat them. Add something only when it helps, such as combining several results or explaining a failure.
+- Failures and answers typed in a thread's tab wake you directly with the details you need.
 - Save lasting decisions and facts with update_memory. Add files the user mentions with attach_context.`;
+
+const brief = (text: string, max: number) => {
+  const one = text.replace(/\s+/g, " ").trim();
+  return one.length > max ? `${one.slice(0, max - 1)}…` : one;
+};
 
 export function stateSection(s: Snapshot): string {
   const lines: string[] = [];
@@ -65,6 +72,7 @@ export function stateSection(s: Snapshot): string {
       t.model, t.thinkingLevel, t.worktree ? `worktree on ${t.worktree.branch} (${t.worktree.status})` : t.cwd === s.project.workspaceRoot ? null : t.cwd,
       t.state === "running" && t.liveSubtitle && `now: ${t.liveSubtitle}`, t.dependsOn.length ? `after ${t.dependsOn.join(", ")}` : null, t.lastError && `error: ${t.lastError.slice(0, 160)}`];
     lines.push(`- ${t.id} · ${t.title} · ${t.state} · ${extra.filter(Boolean).join(" · ")}`);
+    if (t.lastReport) lines.push(`  latest report: ${brief(t.lastReport, 600)}`);
   }
   const kept = s.threads.filter((t) => t.state === "resolved" && t.worktree?.status === "kept");
   if (kept.length) lines.push(`Kept worktrees: ${kept.map((t) => `${t.id} on ${t.worktree!.branch}`).join("; ")}`);

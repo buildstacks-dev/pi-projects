@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Report and question cards are now display-only entries and stay out of the coordinator's model context. The coordinator state carries pending questions and the start of each open thread's latest report (with `inspect_task` for the full report). Failures and answers typed in a thread's tab still wake the coordinator with the details, and the batched finish or self-resolve wake keeps its behaviour.
 - Plain approvals in project chat now answer a sole pending permission or question, binding to the questions open when the user wrote the message, and map to a one-off or simple allow option. Session, always, project and time-limited scopes are used only when the user names them. Negations, mixed replies and approvals attributed to anyone but the user still need confirmation or are refused.
 - The coordinator is now woken in one batched turn when threads finish with a report and become idle, or resolve themselves. Wakes are tracked durably by the supervisor: stale wakes are cancelled when a thread is resolved or starts another run, pending wakes survive a coordinator reload or reconnect, and a running older supervisor is handled until it restarts. Its policy owns the loop: it checks finished threads, resolves complete ones with `resolve_task`, routes follow-up work, and leaves threads open while another thread is still reviewing or waiting on them. The coordinator state marks why a thread cannot be resolved yet, such as an open question, running job, or worktree choice.
 

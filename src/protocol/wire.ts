@@ -37,6 +37,7 @@ export interface ThreadView {
   id: string; title: string; brief: string; state: ThreadState; rev: number; cwd: string;
   model: string | null; thinkingLevel: ThinkingLevel; checklist: Checklist | null; liveSubtitle: string | null;
   reportDelivered: boolean;
+  lastReport: string | null;
   summary: string | null; lastError: string | null; lastActivityAt: number; createdAt: number;
   resolvedAt: number | null; dependsOn: string[]; runningJobs: number; costUsd: number; runStartedAt: number | null;
   worktree: WorktreeView | null;

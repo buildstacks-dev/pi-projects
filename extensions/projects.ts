@@ -15,13 +15,13 @@ import type { RexCheck } from "../src/rex/adapter.js";
 import { COORDINATOR_POLICY, HELP, stateSection } from "./policy.js";
 import { artifactIds, memorySchema, StringEnum, thinkingLevels, Type } from "./schemas.js";
 
-const RECEIPT = "pi-projects-receipt", REPORT = "pi-projects-report", STATUS = "pi-projects-status", WIDGET = "pi-projects", WAKE = "pi-projects-wake";
+const RECEIPT = "pi-projects-receipt", REPORT = "pi-projects-report", TRIGGER = "pi-projects-report-trigger", STATUS = "pi-projects-status", WIDGET = "pi-projects", WAKE = "pi-projects-wake";
 const WAKE_BATCH_MS = 1500;
 const EMOJI: Record<string, string> = { "+1": "👍", eyes: "👀", check: "✅", heart: "❤️" };
 const SECTIONS = ["pi-projects-policy", "project-instructions", "project-memory", "pi-projects-state"];
 
 interface Receipt { kind: "delivery" | "peer"; deliveryId?: string; messageId?: string; threadId: string; title: string; status?: string; text?: string }
-interface Report { threadId: string; title: string; kind: "update" | "decision" | "failed" | "interrupted" | "resolved" | "reply"; decisionId?: string }
+interface Report { threadId: string; title: string; kind: "update" | "decision" | "failed" | "interrupted" | "resolved" | "reply"; decisionId?: string; body: string }
 
 export default function piProjectsExtension(pi: ExtensionAPI): void {
   // Workers load this package too, through the user's own settings.
@@ -218,9 +218,13 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
   // Events from the supervisor -----------------------------------------------------------------------------------------------------------
   function report(kind: Report["kind"], event: DurableEvent, title: string, body: string, trigger: boolean, decisionId?: string): void {
     const label = { update: "", decision: " needs the user's answer", failed: " failed", interrupted: " was interrupted", resolved: " is resolved", reply: "" }[kind];
-    pi.sendMessage<Report>(
-      { customType: REPORT, content: `[${event.threadId} · ${title}]${label}${decisionId ? ` (${decisionId})` : ""}\n${body}`, display: true, details: { threadId: event.threadId!, title, kind, decisionId } },
-      trigger ? { triggerTurn: true, deliverAs: "followUp" } : { triggerTurn: false });
+    const content = `[${event.threadId} · ${title}]${label}${decisionId ? ` (${decisionId})` : ""}\n${body}`;
+    // The card is display-only: custom entries stay out of the coordinator's LLM context.
+    pi.appendEntry<Report>(REPORT, { threadId: event.threadId!, title, kind, decisionId, body });
+    // Failures and answers typed in a thread's tab still need a turn, and only that turn gets the details.
+    if (trigger) pi.sendMessage<Report>(
+      { customType: TRIGGER, content, display: false, details: { threadId: event.threadId!, title, kind, decisionId, body } },
+      { triggerTurn: true, deliverAs: "followUp" });
   }
   /** One coordinator turn for a batch of finished or self-resolved threads, never one turn per thread. */
   function upsertWake(b: Binding, item: WakeView): void {
@@ -323,16 +327,15 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     },
   }));
   pi.registerEntryRenderer<{ text: string }>(STATUS, (entry) => new Text(entry.data?.text ?? "", 1, 1));
-  pi.registerMessageRenderer<Report>(REPORT, (message, { outputPad }, theme) => {
-    const d = message.details;
-    const content = typeof message.content === "string" ? message.content : "";
+  pi.registerEntryRenderer<Report>(REPORT, (entry, _options, theme) => {
+    const d = entry.data;
     if (!d) return undefined;
     const color = d.kind === "failed" ? "error" : d.kind === "decision" || d.kind === "interrupted" ? "warning" : d.kind === "resolved" ? "success" : "accent";
     const suffix = { update: "", decision: "  needs you", failed: "  failed", interrupted: "  interrupted", resolved: "  resolved", reply: "  reply" }[d.kind];
-    const box = new Box(outputPad, 1, (line) => theme.bg("customMessageBg", line));
+    const box = new Box(1, 1, (line) => theme.bg("customMessageBg", line));
     const inner = new Container();
     inner.addChild(new Text(theme.fg(color, theme.bold(`↩ ${d.threadId} · ${d.title}${suffix}`)), 0, 0));
-    inner.addChild(new Markdown(content.slice(content.indexOf("\n") + 1), 0, 0, getMarkdownTheme()));
+    inner.addChild(new Markdown(d.body, 0, 0, getMarkdownTheme()));
     box.addChild(inner);
     return box;
   });

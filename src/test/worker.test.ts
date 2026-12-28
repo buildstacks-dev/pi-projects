@@ -14,7 +14,7 @@ describe("workers", { concurrency: 6 }, () => {
 test("stateSection names what blocks a thread from resolving", () => {
   const thread = (id: string, title: string, state: ThreadView["state"], extra: Partial<ThreadView> = {}): ThreadView => ({
     id, title, brief: "", state, rev: 1, cwd: "/work", model: null, thinkingLevel: "low", checklist: null, liveSubtitle: null,
-    reportDelivered: false, summary: null, lastError: null, lastActivityAt: 0, createdAt: 0, resolvedAt: null, dependsOn: [],
+    reportDelivered: false, lastReport: null, summary: null, lastError: null, lastActivityAt: 0, createdAt: 0, resolvedAt: null, dependsOn: [],
     runningJobs: 0, costUsd: 0, runStartedAt: null, worktree: null, ...extra,
   });
   const decision = (id: string, threadId: string, source: DecisionView["source"]): DecisionView => ({
@@ -28,7 +28,7 @@ test("stateSection names what blocks a thread from resolving", () => {
       thread("T01", "Ask", "waiting_user", { reportDelivered: true }),
       thread("T02", "Jobs", "idle", { runningJobs: 1 }),
       thread("T03", "Branch", "waiting_user"),
-      thread("T04", "Done", "idle", { reportDelivered: true }),
+      thread("T04", "Done", "idle", { reportDelivered: true, lastReport: "All checks passed.\nReady to merge." }),
     ],
     decisions: [decision("DEC001", "T01", "tool"), decision("DEC002", "T03", "worktree")],
     jobs: [{ id: "J001", threadId: "T02", description: "Server", command: "sleep 30", cwd: "/work", status: "running", exitCode: null, startedAt: 0, endedAt: null, logTruncated: false }],
@@ -38,6 +38,7 @@ test("stateSection names what blocks a thread from resolving", () => {
   assert.match(text, /- T02 · Jobs · idle · cannot resolve yet: 1 running job \(J001 Server\)/);
   assert.match(text, /- T03 · Branch · waiting_user · cannot resolve yet: worktree decision DEC002/);
   assert.match(text, /^- T04 · Done · idle · report delivered · low$/m, "a finished thread with no blocker can be resolved");
+  assert.match(text, /^  latest report: All checks passed\. Ready to merge\.$/m, "the coordinator sees the latest report without the full card history");
 });
 
 test("a real worker gets its context, reports progress and settles", async () => {
@@ -76,6 +77,7 @@ test("a real worker gets its context, reports progress and settles", async () =>
     assert.equal(detail.timeline.find((i) => i.kind === "task")!.status, "applied");
     assert.ok(w.events.some((e) => e.type === "delivery_applied"));
     assert.match(stateSection(await w.snapshot()), /idle · report delivered/);
+    assert.match(stateSection(await w.snapshot()), /latest report: \*\*Finished\*\* the work\./);
     await w.client.request("reply_thread", { threadId: id, text: "PRIVATE" });
     await w.state(id, "idle");
     assert.doesNotMatch(stateSection(await w.snapshot()), /report delivered/);

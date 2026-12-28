@@ -44,7 +44,7 @@ test("init, message tags, two threads, receipts and reports", async () => {
     const turns = () => w.asks.filter((a) => a.thread === "coordinator").length;
     const started = turns();
     await until("both reports", async () => (await host.entries("pi-projects-report")).length === 2);
-    assert.deepEqual((await host.entries("pi-projects-report")).map((e) => e.details.threadId).sort(), ["T01", "T02"]);
+    assert.deepEqual((await host.entries("pi-projects-report")).map((e) => e.data.threadId).sort(), ["T01", "T02"]);
     assert.equal((await host.entries("pi-projects-receipt")).filter((e) => e.data.kind === "delivery").length, 2);
     await until("the finished-thread wake turn", () => turns() > started);
     await sleep(500);
@@ -52,6 +52,7 @@ test("init, message tags, two threads, receipts and reports", async () => {
     const wake = w.asks.filter((a) => a.thread === "coordinator").at(-1)!;
     assert.match(wake.all, /\[T01 · Task One\] finished with a report and is idle/);
     assert.match(wake.all, /\[T02 · Task Two\] finished with a report and is idle/);
+    assert.match(wake.all, /latest report: Report from T01/, "the wake turn carries the latest report it needs to act on");
     await host.say("status?");
     const last = w.asks.at(-1)!;
     assert.match(last.all, /T01 · Task One · idle/);
@@ -64,6 +65,48 @@ test("init, message tags, two threads, receipts and reports", async () => {
     await host.say("after closing");
     assert.ok(!w.asks.at(-1)!.tools.includes("start_task"));
     assert.ok(!/\[M\d+\]$/.test(w.asks.at(-1)!.last));
+  } finally { await host.close(); await w.close(); }
+});
+
+test("report cards stay out of the coordinator context while its state carries the latest report and question", async () => {
+  const w = await world((ask) => {
+    if (ask.thread === "coordinator") {
+      if (ask.last.includes("start the long task")) return call("start_task", { title: "Long task", brief: "b", citedMessageIds: [tagOf(ask.last)!] });
+      return done;
+    }
+    if (ask.turn === 0) return call("post_update", { text: "OLD REPORT: this must not stay in the coordinator context." });
+    if (ask.turn === 1) return call("post_update", { text: "LATEST REPORT: all checks passed." });
+    if (ask.turn === 2) return call("request_decision", { question: "Ship the release?", options: [{ id: "y", label: "Yes, ship" }, { id: "n", label: "No, wait" }] });
+    return done;
+  });
+  register(w);
+  const host = await coordinator(w);
+  try {
+    await host.send("/project open Test");
+    await host.say("start the long task");
+    await until("the question", async () => (await w.snapshot()).decisions.length === 1);
+    await until("the three cards", async () => (await host.entries("pi-projects-report")).length === 3);
+    const cards = await host.entries("pi-projects-report");
+    assert.deepEqual(cards.map((e) => e.data.kind), ["update", "update", "decision"]);
+    assert.match(cards[0].data.body, /OLD REPORT/);
+    assert.match(cards[1].data.body, /LATEST REPORT/);
+    assert.match(cards[2].data.body, /Ship the release\?\n- Yes, ship\n- No, wait/);
+    assert.equal((await host.entries("pi-projects-report-trigger")).length, 0, "quiet reports do not trigger turns");
+
+    await host.say("status?");
+    const status = w.asks.filter((a) => a.thread === "coordinator").at(-1)!;
+    assert.match(status.all, /latest report: LATEST REPORT: all checks passed\./);
+    assert.match(status.all, /Questions waiting for the user:\n1\. DEC001 \(T01 · Long task\): Ship the release\? \[options: Yes, ship \| No, wait\]/);
+    assert.ok(!status.all.includes("OLD REPORT"), "older report cards are not re-sent to the model");
+    assert.ok(!status.all.includes("[T01 · Long task]"), "report cards are display-only custom entries");
+
+    // An answer typed at a question in the thread tab still wakes the coordinator with what it needs.
+    const { messageId } = await w.client.request("decision_text", { decisionId: "DEC001", text: "Yes, ship it" });
+    const reply = await until("the reply wake turn", () => w.asks.filter((a) => a.thread === "coordinator").find((a) => a.all.includes("The user answered DEC001")), 15_000);
+    assert.match(reply.all, new RegExp(`The user answered DEC001 in the thread's tab with ${messageId}: "Yes, ship it"`));
+    assert.match(reply.all, /Interpret it and call answer_decision with userMessageId M\d+/);
+    const replyCard = (await host.entries("pi-projects-report")).find((e) => e.data.kind === "reply")!;
+    assert.match(replyCard.data.body, new RegExp(`The user answered DEC001 in the thread's tab with ${messageId}: "Yes, ship it"`));
   } finally { await host.close(); await w.close(); }
 });
 
@@ -90,8 +133,8 @@ test("finished and self-resolved threads wake the coordinator once per batch", a
     assert.match(wake.all, /\[T02 · Report two\] finished with a report and is idle/);
     assert.match(wake.all, /\[T03 · Self resolve\] resolved itself: Checked and resolved/);
     const cards = await host.entries("pi-projects-report");
-    assert.equal(cards.filter((e) => e.details.kind === "resolved").length, 1);
-    assert.ok(!cards.some((e) => /finished with a report/.test(e.content)), "the wake message stays out of report cards");
+    assert.equal(cards.filter((e) => e.data.kind === "resolved").length, 1);
+    assert.ok(!cards.some((e) => /finished with a report/.test(e.data.body)), "the wake message stays out of report cards");
 
     // One self-resolve on its own wakes the coordinator too, without needing a batched pair.
     const afterBatch = turns();
@@ -164,7 +207,7 @@ test("a report delivered before a delayed finish still wakes after a reconnect",
     const wake = w.asks.filter((a) => a.thread === "coordinator").at(-1)!;
     assert.match(wake.all, /\[T01 · Long report\] finished with a report and is idle/);
     const cards = await host.entries("pi-projects-report");
-    assert.equal(cards.filter((e) => /Early report/.test(e.content)).length, 1, "the report card is not duplicated");
+    assert.equal(cards.filter((e) => /Early report/.test(e.data.body)).length, 1, "the report card is not duplicated");
     await sleep(500);
     assert.equal(turns(), before + 1, "the coordinator is woken once");
   } finally { await host.close(); await w.close(); }
@@ -193,13 +236,13 @@ test("a wake and self-resolve card survive a reload shortly after the thread fin
     await until("the recovered wake", () => turns() > 1, 10_000);
     let wake = w.asks.filter((a) => a.thread === "coordinator").at(-1)!;
     assert.match(wake.all, /\[T01 · Report task\] finished with a report and is idle/);
-    assert.equal((await host.entries("pi-projects-report")).filter((e) => /Ready report/.test(e.content)).length, 1, "the report card is shown once after reload");
+    assert.equal((await host.entries("pi-projects-report")).filter((e) => /Ready report/.test(e.data.body)).length, 1, "the report card is shown once after reload");
     assert.equal((await w.snapshot()).pendingWakes.length, 0, "the delivered wake is cleared");
     await sleep(1800);
     assert.equal(turns(), 2, "no duplicate wake after reload");
 
     await host.send("/newtask Self resolve");
-    await until("the self-resolve card", async () => (await host.entries("pi-projects-report")).some((e) => e.details.kind === "resolved"));
+    await until("the self-resolve card", async () => (await host.entries("pi-projects-report")).some((e) => e.data.kind === "resolved"));
     await w.state("T02", "resolved");
     await sleep(420); // resolved event is acked, while its wake is still pending
     const session2 = host.sessionFile;
@@ -208,7 +251,7 @@ test("a wake and self-resolve card survive a reload shortly after the thread fin
     await until("the recovered self-resolve wake", () => turns() > 2, 10_000);
     wake = w.asks.filter((a) => a.thread === "coordinator").at(-1)!;
     assert.match(wake.all, /\[T02 · Self resolve\] resolved itself: Resolved after checks/);
-    assert.equal((await host.entries("pi-projects-report")).filter((e) => e.details.kind === "resolved").length, 1, "the self-resolve card is preserved once");
+    assert.equal((await host.entries("pi-projects-report")).filter((e) => e.data.kind === "resolved").length, 1, "the self-resolve card is preserved once");
     assert.equal((await w.snapshot()).pendingWakes.length, 0, "the self-resolve wake is cleared after delivery");
     await sleep(1800);
     assert.equal(turns(), 3, "one wake for the self-resolve after reload");
@@ -520,7 +563,7 @@ test("a correction typed while the coordinator works is tagged and routed; direc
     await w.state("T01", "idle");
     await until("both user notices", async () => {
       const reports = await host.entries("pi-projects-report");
-      return reports.some((e) => /The user resolved T01/.test(e.content)) && reports.some((e) => /The user reopened T01/.test(e.content));
+      return reports.some((e) => /The user resolved T01/.test(e.data.body)) && reports.some((e) => /The user reopened T01/.test(e.data.body));
     });
     assert.deepEqual(w.events.filter((e) => ["thread_resolved", "thread_reopened"].includes(e.type)).map((e) => e.payload.by), ["user", "user"]);
     await host.send("/resolve T01");
@@ -556,7 +599,8 @@ test("one reply answers several questions, once each, and only the user's words 
     await host.send("/project workers 3");
     for (const name of ["alpha", "beta", "gamma"]) { await host.send(`/newtask Task ${name}`); await until(name, async () => (await w.snapshot()).decisions.some((d) => d.question.includes(`T0${["alpha", "beta", "gamma"].indexOf(name) + 1}`))); }
     await until("three cards", async () => (await host.entries("pi-projects-report")).length === 3);
-    assert.match((await host.entries("pi-projects-report"))[0].content, /T01 · Task alpha\] needs the user's answer \(DEC001\)\nShip T01\?/);
+    const decisionCard = (await host.entries("pi-projects-report")).find((e) => e.data.threadId === "T01")!;
+    assert.deepEqual([decisionCard.data.kind, decisionCard.data.decisionId, decisionCard.data.body], ["decision", "DEC001", "Ship T01?"]);
     await host.say("1/ y  2/ n");
     assert.match(w.asks.find((a) => a.last.includes("1/ y"))!.all, /1\. DEC001 \(T01 · Task alpha\): Ship T01\?/);
     await w.state("T01", "idle"); await w.state("T02", "idle");
@@ -651,7 +695,7 @@ test("reloading leaves one connection, and work continues while the coordinator 
     await w.state("T01", "idle");
     host = await coordinator(w, { session });
     await until("the missed report", async () => (await host.entries("pi-projects-report")).length === 1);
-    assert.match((await host.entries("pi-projects-report"))[0].content, /Finished while you were out/);
+    assert.match((await host.entries("pi-projects-report"))[0].data.body, /Finished while you were out/);
     await host.close();
     host = await coordinator(w, { session });
     await sleep(500);
