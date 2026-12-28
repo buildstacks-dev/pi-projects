@@ -93,7 +93,7 @@ To keep the data elsewhere, set `PI_PROJECTS_ROOT`. The folder has its own `.git
 - If the Mac sleeps mid-run, the thread is marked interrupted. Use `/retry T01`.
 - Threads share the project folder and can change the same files, unless you ask for a worktree.
 - Threads that do not name a model use the project's default. `/project model <provider/id>` changes it. If a thread's model is no longer available, use `/retry T01 --model <provider/id>`.
-- An approval counts when you press a key for it or plainly say it, such as "yes T03". For looser wording you are asked to confirm.
+- An approval counts when you press a key for it or plainly say it, such as "yes" when only one question is open or "yes T03". A plain yes picks a one-off or simple allow option; name a wider or persistent option to choose it. Negations, mixed replies and looser wording are asked to confirm.
 - After a sudden shutdown, open Pi in the same folder and type `/project open`, then `/retry` for each interrupted thread.
 
 ## Permission prompts

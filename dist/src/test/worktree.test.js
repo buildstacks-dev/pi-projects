@@ -54,6 +54,31 @@ describe("worktrees", { concurrency: 5 }, () => {
             await w.close();
         }
     });
+    test("a bare discard cannot ride on an unrelated pending question", async () => {
+        const w = await world((ask) => {
+            if (ask.lastRole !== "user")
+                return done;
+            if (ask.all.includes("Brief for Question"))
+                return call("request_decision", { question: "Ship it?" });
+            return call("post_update", { text: "Ready" });
+        }, { setup: ({ workspace }) => repo(workspace) });
+        try {
+            const tree = await w.start("Tree", { worktree: true });
+            await w.state(tree, "idle");
+            const branch = (await view(w, tree)).branch;
+            const ask = await w.start("Question");
+            await w.state(ask, "waiting_user");
+            assert.equal((await w.snapshot()).decisions.length, 1);
+            const bare = await w.ask("discard");
+            await assert.rejects(w.client.request("finish_worktree", { threadId: tree, action: "discard", userMessageId: bare }), { code: "NEEDS_CONFIRM" });
+            assert.ok(branches(w.workspace).includes(branch), "the branch is still there");
+            await choose(w, tree, "discard");
+            await until("the branch to go", async () => !branches(w.workspace).includes(branch));
+        }
+        finally {
+            await w.close();
+        }
+    });
     test("a thread works on its own branch, and nothing changes in the folder until the user merges", async () => {
         const w = await world(works("pwd > where.txt; cat .env > seen.txt; echo two > a.txt; git add -A; git commit -qm change"), { setup: ({ workspace }) => { repo(workspace); put(path.join(workspace, "b.txt"), "mine\n"); } });
         try {

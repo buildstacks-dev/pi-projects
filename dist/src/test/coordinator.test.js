@@ -634,6 +634,40 @@ describe("coordinator", { concurrency: 5 }, () => {
             await w.close();
         }
     });
+    test("a bare yes in project chat answers the only pending question without a confirm dialog", async () => {
+        const w = await world((ask) => {
+            if (ask.thread !== "coordinator") {
+                if (ask.last.includes("<decision-answer"))
+                    return call("post_update", { text: "Done" });
+                if (ask.lastRole === "user")
+                    return call("request_decision", { question: "Ship T01?", options: [{ id: "y", label: "Yes" }, { id: "n", label: "No" }] });
+                return done;
+            }
+            if (ask.lastRole === "tool")
+                return done;
+            if (ask.last.includes("yes"))
+                return call("answer_decision", { decisionId: "DEC001", userMessageId: tagOf(ask.last), outcome: "approved", answer: "yes" });
+            return done;
+        });
+        register(w);
+        const host = await coordinator(w);
+        try {
+            await host.send("/project open");
+            await host.send("/newtask Ship it");
+            await w.state("T01", "waiting_user");
+            assert.equal((await w.snapshot()).decisions[0].question, "Ship T01?");
+            await host.say("yes");
+            await w.state("T01", "idle");
+            assert.equal(host.dialogs.length, 0, "no confirmation is needed for a sole pending question");
+            const decision = w.store((s) => s.get("SELECT outcome, answer_json FROM decisions WHERE id='DEC001'"));
+            assert.deepEqual([decision.outcome, JSON.parse(decision.answer_json)], ["approved", "Yes"]);
+            assert.ok(w.asks.some((a) => a.thread === "T01" && a.last.includes("<decision-answer") && /outcome="approved"/.test(a.last) && a.last.includes("yes")));
+        }
+        finally {
+            await host.close();
+            await w.close();
+        }
+    });
     test("the coordinator cannot approve a command with an unrelated message", async () => {
         const w = await world((ask) => {
             if (ask.thread !== "coordinator")
