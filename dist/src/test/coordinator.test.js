@@ -792,23 +792,35 @@ describe("coordinator", { concurrency: 5 }, () => {
         }
     });
     const FAKE_REX = `#!${process.execPath}
-const fs = require("node:fs"), file = __dirname + "/rex-state.json", a = process.argv.slice(2);
-const s = JSON.parse(fs.readFileSync(file, "utf8")), out = (v) => console.log(typeof v === "string" ? v : JSON.stringify(v)), save = () => fs.writeFileSync(file, JSON.stringify(s));
-const pane = s.panes[a[0] === "block" && a[1] === "inspect" ? a[4] : a[0] === "block" && a[1] === "call" ? a[3] : a[0] === "capture" ? a[2] : s.cur];
+const fs = require("node:fs"), file = __dirname + "/rex-state.json", lock = file + ".lock", a = process.argv.slice(2);
+const out = (v) => console.log(typeof v === "string" ? v : JSON.stringify(v));
+const spin = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const acquire = () => { for (;;) { try { fs.mkdirSync(lock); return; } catch (e) { if (e.code !== "EEXIST") throw e; spin(2); } } };
+const release = () => { try { fs.rmdirSync(lock); } catch {} };
 if (a[0] === "whoami") out({ ok: true });
 else if (a[0] === "version") out({ api_revision: 31 });
 else if (a[0] === "events") setInterval(() => {}, 1000);
-else if (a[0] === "split") { const win = s.panes[s.cur]?.window ?? "w0", id = "new" + ++s.n; s.panes[id] = { window: win, owner: "client:mac", front: null }; s.opened.push(id); save(); out({ block_ids: [id], window_id: win }); }
-else if (a[0] === "window" && a[1] === "new") { const id = "new" + ++s.n; s.panes[id] = { window: "w" + s.n, owner: "client:mac", front: null }; s.opened.push(id); save(); out({ block_ids: [id], window_id: "w" + s.n }); }
-else if (a[0] === "window") {}
-else if (a[0] === "-C") { (s.shown ??= []).push(a.join(" ")); save(); }
-else if (a[0] === "block" && a[1] === "inspect") { if (!pane) process.exit(1); out({ session_id: "s1", block: { window_id: pane.window, owner: pane.owner } }); }
-else if (a[0] === "block" && a[1] === "close") { delete s.panes[a[4]]; save(); }
-else if (a[0] === "block" && a[1] === "call") { if (!pane) process.exit(1); out({ foreground: pane.front }); }
-else if (a[0] === "block" && a[1] === "focus") {}
-else if (a[0] === "capture") out(pane?.screen ?? "");
-else if (a[0] === "window" && a[1] === "focus") {}
-else process.exit(1);
+else {
+  let code = 0;
+  acquire();
+  try {
+    const s = JSON.parse(fs.readFileSync(file, "utf8"));
+    const pane = s.panes[a[0] === "block" && a[1] === "inspect" ? a[4] : a[0] === "block" && a[1] === "call" ? a[3] : a[0] === "capture" ? a[2] : s.cur];
+    let write = false;
+    if (a[0] === "split") { const win = s.panes[s.cur]?.window ?? "w0", id = "new" + ++s.n; s.panes[id] = { window: win, owner: "client:mac", front: null }; s.opened.push(id); write = true; out({ block_ids: [id], window_id: win }); }
+    else if (a[0] === "window" && a[1] === "new") { const id = "new" + ++s.n; s.panes[id] = { window: "w" + s.n, owner: "client:mac", front: null }; s.opened.push(id); write = true; out({ block_ids: [id], window_id: "w" + s.n }); }
+    else if (a[0] === "window") {}
+    else if (a[0] === "-C") { (s.shown ??= []).push(a.join(" ")); write = true; }
+    else if (a[0] === "block" && a[1] === "inspect") { if (!pane) code = 1; else out({ session_id: "s1", block: { window_id: pane.window, owner: pane.owner } }); }
+    else if (a[0] === "block" && a[1] === "close") { delete s.panes[a[4]]; write = true; }
+    else if (a[0] === "block" && a[1] === "call") { if (!pane) code = 1; else out({ foreground: pane.front }); }
+    else if (a[0] === "block" && a[1] === "focus") {}
+    else if (a[0] === "capture") out(pane?.screen ?? "");
+    else code = 1;
+    if (write) fs.writeFileSync(file, JSON.stringify(s));
+  } finally { release(); }
+  process.exit(code);
+}
 `;
     test("quitting closes project panes but keeps the supervisor; reload keeps the panes", async () => {
         const w = await world(() => done);

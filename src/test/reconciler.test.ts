@@ -7,20 +7,38 @@ import { test } from "node:test";
 import { RexReconciler } from "../rex/reconciler.js";
 import { sleep, until } from "./helpers.js";
 
-/** A stand-in for the rex command. It keeps its panes in a file. */
+/** A stand-in for the rex command. Its panes live in a file; a lock keeps parallel calls from overwriting each other. */
+const LOCK = `
+const fs = require("node:fs");
+const file = __dirname + "/state.json", lock = file + ".lock";
+const spin = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const acquire = () => { for (;;) { try { fs.mkdirSync(lock); return; } catch (e) { if (e.code !== "EEXIST") throw e; spin(2); } } };
+const release = () => { try { fs.rmdirSync(lock); } catch {} };
+`;
 const REX = `#!${process.execPath}
-const fs = require("node:fs"), file = __dirname + "/state.json", a = process.argv.slice(2);
-const s = JSON.parse(fs.readFileSync(file, "utf8")), out = (v) => console.log(typeof v === "string" ? v : JSON.stringify(v));
-const pane = s.panes[a.includes("-b") ? a[a.indexOf("-b") + 1] : a[4]];
+${LOCK}
+const a = process.argv.slice(2), out = (v) => console.log(typeof v === "string" ? v : JSON.stringify(v));
 if (a[0] === "events") setInterval(() => {}, 1000);
-else if (a[1] === "focus") {}
-else if (a[0] === "split" || a[0] === "window") { const id = "new" + ++s.n; s.panes[id] = { window: "w1", front: null }; s.opened.push(id); fs.writeFileSync(file, JSON.stringify(s)); out({ block_ids: [id], window_id: "w1" }); }
-else if (a[0] === "-C") { if (s.refuse) { console.error("Remote Control is off"); process.exit(1); } (s.shown ??= []).push(a.join(" ")); fs.writeFileSync(file, JSON.stringify(s)); }
-else if (!pane) process.exit(1);
-else if (a[0] === "capture") out(pane.screen);
-else if (a[1] === "inspect") out({ session_id: "s1", block: { window_id: pane.window, owner: pane.owner } });
-else if (a[1] === "call") out({ foreground: pane.front });
-else if (a[1] === "close") { delete s.panes[a[4]]; fs.writeFileSync(file, JSON.stringify(s)); }
+else {
+  let code = 0;
+  acquire();
+  try {
+    const s = JSON.parse(fs.readFileSync(file, "utf8"));
+    const pane = s.panes[a.includes("-b") ? a[a.indexOf("-b") + 1] : a[4]];
+    let write = false;
+    if (a[1] === "focus") {}
+    else if (a[0] === "split" || a[0] === "window") { const id = "new" + ++s.n; s.panes[id] = { window: "w1", front: null }; s.opened.push(id); write = true; out({ block_ids: [id], window_id: "w1" }); }
+    else if (a[0] === "-C") { if (s.refuse) { console.error("Remote Control is off"); code = 1; } else (s.shown ??= []).push(a.join(" ")); write = true; }
+    else if (!pane) code = 1;
+    else if (a[0] === "capture") out(pane.screen);
+    else if (a[1] === "inspect") out({ session_id: "s1", block: { window_id: pane.window, owner: pane.owner } });
+    else if (a[1] === "call") out({ foreground: pane.front });
+    else if (a[1] === "close") { delete s.panes[a[4]]; write = true; }
+    else code = 1;
+    if (write) fs.writeFileSync(file, JSON.stringify(s));
+  } finally { release(); }
+  process.exit(code);
+}
 `;
 
 test("panes that Rex restored as empty shells are closed; used ones and live viewers stay", async () => {
