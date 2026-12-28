@@ -253,12 +253,15 @@ describe("coordinator", { concurrency: 5 }, () => {
             process.kill(w.supervisorPid(), "SIGKILL");
             await sleep(400); // the 1.5s timer expires while the coordinator is offline
             await w.reconnect();
-            await until("the recovered wake after reconnect", () => turns() > 0, 15_000);
-            const wake = w.asks.filter((a) => a.thread === "coordinator").at(-1);
-            assert.match(wake.all, /\[T01 · Wait for reconnect\] finished with a report and is idle/);
+            const wake = await until("the recovered wake after reconnect", () => w.asks.find((a) => a.thread === "coordinator"), 15_000);
+            assert.match(wake.last, /\[T01 · Wait for reconnect\] finished with a report and is idle/);
             await until("the delivered wake to be cleared", async () => (await w.snapshot()).pendingWakes.length === 0);
+            // The wake request and its acknowledgement can arrive before Pi settles that turn.
+            await until("the recovered wake turn to settle", () => host.events.some((e) => e.type === "agent_settled"));
             await host.say("still tagged?");
-            assert.match(w.asks.at(-1).last, /\[M\d+(?: · previous coordinator message M\d+)?\]$/);
+            const userAsk = w.asks.find((a) => a.thread === "coordinator" && a.last.startsWith("still tagged?"));
+            assert.ok(userAsk, "the coordinator receives the user's prompt");
+            assert.match(userAsk.last, /^still tagged\?\n\[M\d+(?: · previous coordinator message M\d+)?\]$/);
             await sleep(1800);
             assert.equal(turns(), 2, "one recovered wake and one user turn, with no duplicate wake");
         }
