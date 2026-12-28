@@ -496,6 +496,8 @@ export class Daemon {
                 this.closeViewers((c) => c.scope === "overview");
                 return {};
             case "close_viewers": {
+                if (role !== "coordinator")
+                    throw new WireError("BAD_REQUEST", "close_viewers is only available to the coordinator");
                 // Quitting Pi closes the project's panes, but the supervisor, threads and jobs keep running.
                 this.closeViewers();
                 void this.rex.closeAll().catch((error) => this.log.write(`rex: could not close panes: ${error.message}`));

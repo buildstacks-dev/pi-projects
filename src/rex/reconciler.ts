@@ -15,7 +15,7 @@ export interface ViewerCommand { node: string; script: string; args: string[]; h
 /** Keeps at most one pane or tab per scope. An attached viewer socket is the only proof that a viewer is alive. */
 export class RexReconciler {
   private views = new Map<string, View>();
-  private opening = new Map<string, Promise<void>>();
+  private opening = new Map<string, { epoch: number; work: Promise<void> }>();
   private stopEvents?: () => void;
   private rex?: RexAdapter;
   private block?: string;
@@ -69,9 +69,13 @@ export class RexReconciler {
   }
   open(scope: string, label: string, focus: boolean): Promise<void> {
     const running = this.opening.get(scope);
-    if (running) return running;
-    const work = this.ensure(scope, label, focus).finally(() => this.opening.delete(scope));
-    this.opening.set(scope, work);
+    if (running && running.epoch === this.epoch) return running.work;
+    const epoch = this.epoch;
+    const work = this.ensure(scope, label, focus, epoch).finally(() => {
+      // A newer open for the same scope may have replaced this entry after a closeAll.
+      if (this.opening.get(scope)?.work === work) this.opening.delete(scope);
+    });
+    this.opening.set(scope, { epoch, work });
     if (scope === "overview") void this.sweep();
     return work;
   }
@@ -92,10 +96,10 @@ export class RexReconciler {
    * What is in a pane whose viewer is not connected. After a restart, Rex fills it with a new shell, which the user may
    * have started to use. Only a shell that shows nothing but its first prompt counts as empty.
    */
-  private async leftover(rex: RexAdapter, view: View): Promise<"viewer" | "empty" | "used"> {
+  private async leftover(rex: RexAdapter, view: View, attached = view.attached): Promise<"viewer" | "empty" | "used"> {
     for (let tries = 0; ; tries++) {
       const front = await rex.foreground(view.blockId);
-      if (view.attached) return "viewer";
+      if (attached) return "viewer";
       if (front === null) return "empty";
       if (front) {
         if (commandOf(front.pid).includes(path.basename(this.command.script))) return "viewer";
@@ -105,26 +109,31 @@ export class RexReconciler {
           const fresh = Date.now() - Date.parse(pidStartedAt(front.pid) ?? "") < 120_000;
           return lines.length <= (fresh ? 3 : 1) ? "empty" : "used";
         }
+        // Another program is in front of the pane, so it is in use.
+        return "used";
       }
-      // The shell may still be starting.
+      // Rex could not say yet what is in the pane.
       if (tries === 5) return "used";
       await pause(500);
     }
   }
-  private async ensure(scope: string, label: string, focus: boolean): Promise<void> {
+  private async ensure(scope: string, label: string, focus: boolean, epoch: number): Promise<void> {
     const { rex, block } = this;
     if (!rex || !block) throw new WireError("REX_UNAVAILABLE", "Rex panes are not available for this coordinator");
-    const epoch = this.epoch;
+    const stale = () => this.epoch !== epoch;
     let view = this.views.get(scope);
     if (view) {
       const info = await rex.inspect(block, view.blockId);
+      if (stale()) return;
       if (info) {
         // A viewer that just started may still be connecting.
         const left = await this.leftover(rex, view);
-        while (left === "viewer" && !view.attached && Date.now() - view.seenAt < 5000) await pause(100);
+        if (stale()) return;
+        while (left === "viewer" && !view.attached && Date.now() - view.seenAt < 5000) { await pause(100); if (stale()) return; }
         if (view.attached) {
           const windowId = info.block?.window_id ?? view.windowId;
           const home = scope === "overview" ? (await rex.inspect(block, block))?.block?.window_id : windowId;
+          if (stale()) return;
           if (windowId === home) {
             if (focus) await (scope === "overview" ? rex.focusBlock(block, view.blockId) : rex.focusWindow(block, windowId));
             return;
@@ -132,31 +141,52 @@ export class RexReconciler {
         }
         // Dead viewer, or an Overview left beside the coordinator's previous pane. A shell that is in use stays.
         if (view.attached || left !== "used") await rex.closeBlock(block, view.blockId);
+        if (stale()) return;
       }
       this.forget(scope);
     }
-    if (this.epoch !== epoch) return;
+    if (stale()) return;
     const { node, script, args, hostModules } = this.command;
     const command = [node, script, ...args, ...(scope === "overview" ? [] : ["--thread", scope])];
     const env = { PI_HOST_NODE_MODULES: hostModules, REX_BIN: rex.bin };
     const opened: { blockId: string; windowId?: string } = scope === "overview" ? await rex.openOverview(block, label, env, command) : await rex.openTab(block, label, env, command);
-    if (this.epoch !== epoch) { await rex.closeBlock(block, opened.blockId); return; }
+    if (stale()) { await rex.closeBlock(block, opened.blockId); return; }
     view = this.views.get(scope);
     this.set(scope, { ...opened, attached: view?.attached ?? false, seenAt: Date.now() });
     this.log(`rex: opened ${scope} in ${opened.blockId}`);
-    if (scope === "overview" && focus) await rex.focusBlock(block, opened.blockId);
+    if (scope === "overview" && focus && !stale()) await rex.focusBlock(block, opened.blockId);
   }
-  /** Closes every pane this reconciler opened, for example when Pi quits. The supervisor stays alive; reopening opens new panes. */
+  /**
+   * Closes this project's panes, for example when Pi quits. The supervisor stays alive; reopening opens new panes.
+   * A pane that now holds another program or a shell the user has used is left alone.
+   */
   async closeAll(): Promise<void> {
     ++this.epoch;
     const { rex, block } = this;
-    const views = [...this.views.values()];
+    const pending = [...this.opening.values()].map((entry) => entry.work);
+    const entries = [...this.views].map(([scope, view]) => ({ scope, view }));
     this.views.clear();
     this.save();
-    // An open already in flight sees the new epoch and closes its own pane, so the two never leave a pane behind.
-    await Promise.allSettled([...this.opening.values()]);
+    // An open already in flight sees the new epoch and closes what it opened.
+    await Promise.allSettled(pending);
     if (!rex || !block) return;
-    await Promise.all(views.map((view) => rex.closeBlock(block, view.blockId)));
+    const closing = new Set<string>();
+    await Promise.all(entries.map(async ({ scope, view }) => {
+      // The coordinator's own pane is never ours to close.
+      if (view.blockId === block) return;
+      // Check what is in the pane now, in case the viewer exited and the user started using the shell or another app.
+      if (!await rex.inspect(block, view.blockId)) return;
+      const left = await this.leftover(rex, view, false);
+      if (left === "used") { this.log(`rex: left the pane of ${scope} open because it is in use`); return; }
+      closing.add(view.blockId);
+      await rex.closeBlock(block, view.blockId);
+      this.log(`rex: closed the pane of ${scope}`);
+    }));
+    // A viewer that reattached to a pane while it was closing must not keep that old pane open or remembered.
+    for (const [scope, view] of [...this.views]) {
+      if (!closing.has(view.blockId)) continue;
+      if (this.views.get(scope) === view) this.forget(scope);
+    }
   }
   dispose(): void { this.stopEvents?.(); }
 }

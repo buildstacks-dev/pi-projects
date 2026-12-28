@@ -850,6 +850,7 @@ else {
             viewers.push(tab);
             tab.onEphemeral = (frame) => closedFrames.push(`tab:${frame.type}`);
             await tab.hello({ role: "viewer", projectId: w.projectId, scope: "T01", rexBlock: "new2" });
+            await assert.rejects(tab.request("close_viewers"), /only available to the coordinator/);
             const pid = w.supervisorPid();
             await host.send("/reload-now");
             await sleep(600);
@@ -869,6 +870,33 @@ else {
         finally {
             for (const v of viewers)
                 v.close();
+            await host.close();
+            await w.close();
+        }
+    });
+    test("an old coordinator whose lease was taken over does not close the new coordinator's panes", async () => {
+        const w = await world(() => done);
+        register(w);
+        const bin = path.join(w.dir, "rex.cjs"), state = path.join(w.dir, "rex-state.json");
+        writeFileSync(bin, FAKE_REX);
+        chmodSync(bin, 0o755);
+        writeFileSync(state, JSON.stringify({ n: 0, opened: [], shown: [], cur: "chat", panes: { chat: { window: "w0", owner: "client:mac", front: null } } }));
+        const read = () => JSON.parse(readFileSync(state, "utf8"));
+        const extra = path.join(w.dir, "quit.js");
+        writeFileSync(extra, `export default (pi) => pi.registerCommand("quit-now", { description: "test", handler: (_a, ctx) => ctx.shutdown() });`);
+        const host = await coordinator(w, { extensions: [extra], env: { REX_BIN: bin, REX_BLOCK: "chat" } });
+        try {
+            await host.send("/project open Test");
+            await until("the Overview pane", () => read().opened.length === 1);
+            assert.equal(IndexDb.use(w.projectsRoot, (db) => db.get(w.projectId)?.active_coordinator_pid), host.pi.pid);
+            IndexDb.use(w.projectsRoot, (db) => db.acquire(w.projectId, "another-session", process.pid));
+            await host.send("/quit-now").catch(() => { });
+            await until("Pi to quit", () => host.pi.exited, 5000);
+            await sleep(300);
+            assert.ok(read().panes.new1, "the old Pi left the new coordinator's pane open");
+            assert.equal(IndexDb.use(w.projectsRoot, (db) => db.get(w.projectId)?.active_coordinator_pid), process.pid);
+        }
+        finally {
             await host.close();
             await w.close();
         }

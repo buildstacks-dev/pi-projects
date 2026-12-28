@@ -430,11 +430,13 @@ export default function piProjectsExtension(pi) {
         const b = bound;
         if (!b)
             return;
+        const { IndexDb } = await load();
+        // Another session may have taken over the project's lease, so this old Pi must not close the new coordinator's panes.
+        const owner = IndexDb.use(projectsRoot, (db) => db.get(b.projectId)?.active_coordinator_pid);
         // A reload or a session switch keeps the project's panes; only quitting Pi closes them. The supervisor stays up.
-        if (event.reason === "quit")
+        if (event.reason === "quit" && owner === process.pid)
             await b.client?.request("close_viewers", {}, 1000).catch(() => { });
         unbind(false);
-        const { IndexDb } = await load();
         IndexDb.use(projectsRoot, (db) => db.release(b.projectId));
     });
     // Ledger --------------------------------------------------------------------------------------------------------------------------------------

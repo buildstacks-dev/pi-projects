@@ -133,7 +133,7 @@ export const HELP = `Pi Projects
 /project goal <text>          Describe what the project is for
 /project workers <n>          How many threads may run at once (default 2)
 /project status               Summary of threads, questions and jobs
-/project close                Stop workers and leave the project (panes close; quitting Pi also closes them and keeps the project running)
+/project close                Stop workers and leave the project
 /project archive              Close the project and set it aside, so this folder can start a new one
 /project model [provider/id|default]  Show or pick the default model for threads that do not name one
 /newtask [--worktree] [--model <provider/id>] <brief>
