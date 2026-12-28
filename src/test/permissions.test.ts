@@ -275,6 +275,57 @@ test("a permission-style request_decision cannot widen a bare yes", async () => 
   } finally { await w.close(); }
 });
 
+test("an approved request_decision delivers only what the user's own words grant", async () => {
+  const three = ["Allow once", "Allow for this session", "Deny"], pair = ["Allow once", "Allow for this session"], yes = ["Yes, once", "Yes, always", "No"];
+  // options, user's words, coordinator's answer, then the answer delivered, or the error and what it shows
+  const cases: [string[], string, string, string | { code: string; shows?: string }][] = [
+    [three, "Deny", three[1]!, { code: "BAD_REQUEST" }], [three, "yes, deny", three[1]!, { code: "BAD_REQUEST" }], [three, "no", three[1]!, { code: "BAD_REQUEST" }],
+    [yes, "No", yes[1]!, { code: "BAD_REQUEST" }], [yes, "yes no", yes[1]!, { code: "BAD_REQUEST" }],
+    [[...three, "More information"], "More information", three[0]!, { code: "BAD_REQUEST" }],
+    [three, "no, wait", three[1]!, { code: "NEEDS_CONFIRM", shows: 'answer "Allow once"' }],
+    [pair, "yes", pair[1]!, "Allow once"], [[...pair].reverse(), "I approve", pair[1]!, "Allow once"], [pair, "allow for this session", pair[0]!, pair[1]!],
+    [yes, "yes", yes[1]!, "Yes, once"], [yes, "yes, always", yes[0]!, "Yes, always"],
+    [["Proceed once", "Proceed always", "Cancel"], "yes", "Proceed always", "Proceed once"],
+    [["Allow once", "Always allow"], "yes", "Always allow", "Allow once"], [["Allow once", "Always allow"], "always allow", "Allow once", "Always allow"],
+    [["Allow for this session", "Allow always"], "yes", "Allow always", { code: "BAD_REQUEST" }],
+    [["Allow for this project", "Deny"], "yes", "Allow for this project", { code: "NEEDS_CONFIRM", shows: 'answer "Allow for this project"' }],
+    [["This file", "Whole repo"], "yes", "Whole repo", { code: "NEEDS_CONFIRM", shows: 'the answer "Whole repo"' }],
+    [["Run it", "Skip"], "yes", "yes", "yes"], [["Yes", "No"], "yes", "yes", "Yes"], [["Yes", "No"], "no", "yes", { code: "BAD_REQUEST" }],
+    [[], "yes", "yes, and delete the backups too", "yes"], [[], "no", "yes", { code: "NEEDS_CONFIRM" }],
+  ];
+  let next: string[] = [];
+  const w = await world((ask) => {
+    if (ask.lastRole !== "user") return done;
+    if (ask.last.includes("<decision-answer")) return call("post_update", { text: "seen" });
+    return call("request_decision", { question: "Go on?", ...(next.length ? { options: next.map((label, i) => ({ id: String(i), label })) } : {}) });
+  });
+  try {
+    for (const [options, words, reading, expected] of cases) {
+      const name = `${options.join(" | ")} <- ${words}`;
+      next = options;
+      const id = await w.start("Ask");
+      await w.state(id, "waiting_user");
+      const body = { decisionId: (await w.snapshot()).decisions[0]!.id, userMessageId: await w.ask(words), outcome: "approved", answer: reading };
+      const error = await w.client.request("answer_decision", body).then(() => undefined, (e) => e);
+      let delivered = typeof expected === "string" ? expected : undefined;
+      if (typeof expected !== "string") {
+        assert.equal(error?.code, expected.code, name);
+        assert.equal((await w.snapshot()).decisions.length, 1, name);
+        if (expected.code === "BAD_REQUEST") await assert.rejects(w.client.request("answer_decision", { ...body, confirmed: true }), { code: "BAD_REQUEST" }, name);
+        if (expected.shows) {
+          assert.ok(error.data.title.includes(expected.shows), `${name}: ${error.data.title}`);
+          await w.client.request("answer_decision", { ...body, confirmed: true });
+          delivered = /"(.*)"/.exec(expected.shows)![1];
+        } else await w.client.request("answer_decision", { ...body, outcome: "declined", answer: "no" });
+      } else assert.equal(error, undefined, name);
+      const seen = await until("the decision answer", () => w.asks.find((a) => a.thread === id && a.last.includes("<decision-answer")));
+      assert.match(seen.last, new RegExp(`outcome="${delivered ? "approved" : "declined"}"`), name);
+      assert.equal(/<answer>\s*([\s\S]*?)\s*<\/answer>/.exec(seen.last)![1], delivered ?? "no", name);
+      await w.state(id, "idle");
+    }
+  } finally { await w.close(); }
+});
+
 test("confirmation shows the exact option it submits, and a vague yes never widens to persistent scope", async () => {
   const w = await world(runs("touch ran.txt"),
     gate(`const chosen = await ctx.ui.select("Run it?", ["Allow once", "Allow for this session", "Deny"]); if (chosen !== "Allow for this session") return { block: true, reason: "chose " + chosen };`));

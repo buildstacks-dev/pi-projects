@@ -592,7 +592,7 @@ test("a bare yes in project chat answers the only pending question without a con
     await w.state("T01", "idle");
     assert.equal(host.dialogs.length, 0, "no confirmation is needed for a sole pending question");
     const decision = w.store((s) => s.get("SELECT outcome, answer_json FROM decisions WHERE id='DEC001'")!);
-    assert.deepEqual([decision.outcome, JSON.parse(decision.answer_json)], ["approved", "yes"]);
+    assert.deepEqual([decision.outcome, JSON.parse(decision.answer_json)], ["approved", "Yes"]);
     assert.ok(w.asks.some((a) => a.thread === "T01" && a.last.includes("<decision-answer") && /outcome="approved"/.test(a.last) && a.last.includes("yes")));
   } finally { await host.close(); await w.close(); }
 });

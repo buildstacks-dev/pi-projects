@@ -153,12 +153,11 @@ function optionLabels(decision: Row): string[] {
     return Array.isArray(raw) ? raw.map((o: any) => typeof o === "string" ? o : String(o?.label ?? "")).filter(Boolean) : [];
   } catch { return []; }
 }
-function permissionStyleQuestion(options: string[]): boolean {
-  const text = options.join(" ");
-  const hasAllow = /\b(allow|approve|proceed|continue)\b|\[allow/i.test(text);
-  const hasReject = /\b(deny|reject|refuse|block|no)\b|\[reject/i.test(text);
-  return hasAllow && hasReject;
+/** An option that grants something. Labels such as "Proceed once" count too, although they do not start with allow or yes. */
+function grants(info: LabelInfo): boolean {
+  return info.choice === "allow" || (info.choice === undefined && ["once", "generic", "session", "always"].includes(info.scope));
 }
+const NO_WORDS = new Set(["n", "no", "nope", "no thanks", "deny", "denied", "reject", "refuse", "decline", "don't", "do not", "stop"]);
 
 export interface DeliveryInput {
   threadId: string; origin: string; cited?: string[]; sourceRef?: string | null; note?: string | null; artifactIds?: string[];
@@ -507,6 +506,43 @@ export class Router {
     }
     return candidate.label;
   }
+  /**
+   * The answer to pass on when a worker's own question is approved. It comes from the user's words, or from the exact text the user
+   * confirmed, never from the coordinator's wording alone. A refusal or an option that grants nothing is not an approval.
+   */
+  private approvedToolAnswer(decision: Row, message: Row, requested: string, confirmed: unknown): string {
+    const parsed = this.addressed(message);
+    const options = optionLabels(decision);
+    const infos = options.map(labelInfo);
+    const variants = wordingVariants(parsed.words);
+    const plain = isPlainApproval(parsed.words);
+    const bound = this.isBound(decision, message, parsed, true);
+    const allow = infos.filter(grants);
+    if (!allow.length) {
+      // An open question, or a choice that is not about permission: a yes says yes, but does not pick what the coordinator names.
+      const vague = isPlainApproval(requested);
+      if (confirmed === true) return requested;
+      if (plain && bound && (vague || !options.length)) return vague ? requested : String(message.body).trim();
+      throw this.needsConfirm(decision, message, vague ? "approve" : `approve with the answer "${requested}"`);
+    }
+    const notApproval = () => new WireError("BAD_REQUEST", `${message.id} does not approve ${decision.id}. Use outcome declined for a refusal, or answered for anything else`);
+    const picked = pickNamedOption(infos, variants);
+    let candidate: LabelInfo | undefined;
+    let ask = !bound;
+    if (plain) candidate = allow.find((o) => o.scope === "once") ?? allow.find((o) => o.scope === "generic");
+    else {
+      if (picked.conflict) throw new WireError("BAD_REQUEST", "This option has conflicting permission labels");
+      if (picked.ambiguous) throw this.clarifyOption(decision, message, options);
+      if (picked.candidate ? !grants(picked.candidate) : variants.some((v) => NO_WORDS.has(v))) throw notApproval();
+      candidate = picked.candidate;
+      if (!candidate) { ask = true; candidate = allow.find((o) => o.scope === "once") ?? allow.find((o) => o.scope === "generic"); }
+    }
+    // Only one option grants anything, but it is not clearly one-off: the user has to see it before it counts.
+    if (!candidate && allow.length === 1 && allow[0]!.scope !== "conflict") { ask = true; candidate = allow[0]; }
+    if (!candidate) throw this.clarifyOption(decision, message, options);
+    if (ask && confirmed !== true) throw this.needsConfirm(decision, message, `answer "${candidate.label}"`);
+    return candidate.label;
+  }
   requestDecision(threadId: string, runId: string | null, b: Row): Row {
     const question = text(b.question, "question", 500);
     const options = Array.isArray(b.options) && b.options.length ? b.options : null;
@@ -557,14 +593,13 @@ export class Router {
         answer = this.mapPermissionSelect(decision, message, answer, options, b.confirmed);
         dialogResponse(decision, outcome, answer);
       }
-      else if (source === "tool" && outcome === "approved" && permissionStyleQuestion(options)) {
-        answer = this.mapPermissionSelect(decision, message, answer, options, b.confirmed);
+      else if (source === "tool") {
+        if (outcome === "approved") answer = this.approvedToolAnswer(decision, message, answer, b.confirmed);
       }
-      else if (source === "rpc_ui" ? outcome !== "declined" : outcome === "approved") {
-        if (source === "rpc_ui" && method !== "confirm") dialogResponse(decision, outcome, answer); // Refuse an unusable answer before asking.
-        const approval = source === "tool" || (source === "rpc_ui" && method === "confirm");
-        this.requireApproval(decision, message, source === "rpc_ui" && method !== "confirm" ? (options.length ? options.filter((o) => o.toLowerCase() === answer.trim().toLowerCase()) : [answer]) : YES,
-          method === "select" || method === "input" || method === "editor" ? `answer "${answer.slice(0, 80)}"` : "approve", b.confirmed, approval ? "approval" : "exact");
+      else if (outcome !== "declined") {
+        if (method !== "confirm") dialogResponse(decision, outcome, answer); // Refuse an unusable answer before asking.
+        this.requireApproval(decision, message, method !== "confirm" ? (options.length ? options.filter((o) => o.toLowerCase() === answer.trim().toLowerCase()) : [answer]) : YES,
+          method === "select" || method === "input" || method === "editor" ? `answer "${answer.slice(0, 80)}"` : "approve", b.confirmed, method === "confirm" ? "approval" : "exact");
       }
     }
     if (decision.source === "rpc_ui") {
