@@ -8,6 +8,34 @@ const done = { text: "ok" };
 const call = (name, args = {}) => ({ tools: [{ name, args }] });
 // Each test has its own folder, supervisor and model, so they can run side by side.
 describe("workers", { concurrency: 6 }, () => {
+    test("stateSection names what blocks a thread from resolving", () => {
+        const thread = (id, title, state, extra = {}) => ({
+            id, title, brief: "", state, rev: 1, cwd: "/work", model: null, thinkingLevel: "low", checklist: null, liveSubtitle: null,
+            reportDelivered: false, summary: null, lastError: null, lastActivityAt: 0, createdAt: 0, resolvedAt: null, dependsOn: [],
+            runningJobs: 0, costUsd: 0, runStartedAt: null, worktree: null, ...extra,
+        });
+        const decision = (id, threadId, source) => ({
+            id, threadId, source, method: null, kind: "question", question: "What now?", options: null, allowFreeform: true,
+            status: "pending", outcome: null, answer: null, createdAt: 0,
+        });
+        const snapshot = {
+            seq: 1, version: "0", coordinatorAttached: true, rexAvailable: false, memory: [], artifacts: [], deliveries: [],
+            project: { id: "P-test0001", name: "Test", goal: "", workspaceRoot: "/work", allowedRoots: [], defaultModel: null, defaultThinking: "low", maxConcurrentWorkers: 2, dir: "/data" },
+            threads: [
+                thread("T01", "Ask", "waiting_user", { reportDelivered: true }),
+                thread("T02", "Jobs", "idle", { runningJobs: 1 }),
+                thread("T03", "Branch", "waiting_user"),
+                thread("T04", "Done", "idle", { reportDelivered: true }),
+            ],
+            decisions: [decision("DEC001", "T01", "tool"), decision("DEC002", "T03", "worktree")],
+            jobs: [{ id: "J001", threadId: "T02", description: "Server", command: "sleep 30", cwd: "/work", status: "running", exitCode: null, startedAt: 0, endedAt: null, logTruncated: false }],
+        };
+        const text = stateSection(snapshot);
+        assert.match(text, /- T01 · Ask · waiting_user · report delivered · cannot resolve yet: open question DEC001/);
+        assert.match(text, /- T02 · Jobs · idle · cannot resolve yet: 1 running job \(J001 Server\)/);
+        assert.match(text, /- T03 · Branch · waiting_user · cannot resolve yet: worktree decision DEC002/);
+        assert.match(text, /^- T04 · Done · idle · report delivered · low$/m, "a finished thread with no blocker can be resolved");
+    });
     test("a real worker gets its context, reports progress and settles", async () => {
         const w = await world((ask) => {
             if (ask.turn === 0)

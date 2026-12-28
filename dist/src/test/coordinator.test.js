@@ -37,15 +37,21 @@ describe("coordinator", { concurrency: 5 }, () => {
             assert.match(first.last, /^hi there\n\[M001\]$/);
             assert.ok(first.tools.includes("start_task"));
             assert.match(first.all, /You coordinate a Pi project/);
+            assert.match(first.all, /You own the loop/);
+            assert.match(first.all, /Do not resolve a thread while another thread is still reviewing it/);
             await host.say("Please do both");
             assert.match(w.asks.find((a) => a.last.includes("both")).last, /\[M003 · previous coordinator message M002\]$/);
+            const turns = () => w.asks.filter((a) => a.thread === "coordinator").length;
+            const started = turns();
             await until("both reports", async () => (await host.entries("pi-projects-report")).length === 2);
             assert.deepEqual((await host.entries("pi-projects-report")).map((e) => e.details.threadId).sort(), ["T01", "T02"]);
             assert.equal((await host.entries("pi-projects-receipt")).filter((e) => e.data.kind === "delivery").length, 2);
-            const turns = () => w.asks.filter((a) => a.thread === "coordinator").length;
-            const asked = turns();
+            await until("the finished-thread wake turn", () => turns() > started);
             await sleep(500);
-            assert.equal(turns(), asked, "a plain report must not start a coordinator turn");
+            assert.equal(turns(), started + 1, "both finished threads share one batched coordinator turn");
+            const wake = w.asks.filter((a) => a.thread === "coordinator").at(-1);
+            assert.match(wake.all, /\[T01 · Task One\] finished with a report and is idle/);
+            assert.match(wake.all, /\[T02 · Task Two\] finished with a report and is idle/);
             await host.say("status?");
             const last = w.asks.at(-1);
             assert.match(last.all, /T01 · Task One · idle/);
@@ -58,6 +64,46 @@ describe("coordinator", { concurrency: 5 }, () => {
             await host.say("after closing");
             assert.ok(!w.asks.at(-1).tools.includes("start_task"));
             assert.ok(!/\[M\d+\]$/.test(w.asks.at(-1).last));
+        }
+        finally {
+            await host.close();
+            await w.close();
+        }
+    });
+    test("finished and self-resolved threads wake the coordinator once per batch", async () => {
+        const w = await world((ask) => {
+            if (ask.thread === "coordinator")
+                return done;
+            if (ask.last.includes("Self resolve") || ask.last.includes("Resolve later"))
+                return call("resolve_self", { summary: "Checked and resolved" });
+            return worker(ask);
+        });
+        register(w);
+        const host = await coordinator(w);
+        const turns = () => w.asks.filter((a) => a.thread === "coordinator").length;
+        try {
+            await host.send("/project open Test");
+            await host.send("/project workers 3");
+            const before = turns();
+            for (const name of ["Report one", "Report two", "Self resolve"])
+                await host.send(`/newtask ${name}`);
+            await until("the three result cards", async () => (await host.entries("pi-projects-report")).length === 3);
+            await until("the batched wake turn", () => turns() > before);
+            await sleep(1800);
+            assert.equal(turns(), before + 1, "all three finished threads share one coordinator turn");
+            const wake = w.asks.filter((a) => a.thread === "coordinator").at(-1);
+            assert.match(wake.all, /\[T01 · Report one\] finished with a report and is idle/);
+            assert.match(wake.all, /\[T02 · Report two\] finished with a report and is idle/);
+            assert.match(wake.all, /\[T03 · Self resolve\] resolved itself: Checked and resolved/);
+            const cards = await host.entries("pi-projects-report");
+            assert.equal(cards.filter((e) => e.details.kind === "resolved").length, 1);
+            assert.ok(!cards.some((e) => /finished with a report/.test(e.content)), "the wake message stays out of report cards");
+            // One self-resolve on its own wakes the coordinator too, without needing a batched pair.
+            const afterBatch = turns();
+            await host.send("/newtask Resolve later");
+            await until("the single-resolve wake turn", () => turns() > afterBatch, 15_000);
+            const single = w.asks.filter((a) => a.thread === "coordinator").at(-1);
+            assert.match(single.all, /\[T04 · Resolve later\] resolved itself: Checked and resolved/);
         }
         finally {
             await host.close();
@@ -328,7 +374,10 @@ describe("coordinator", { concurrency: 5 }, () => {
             if (ask.thread !== "coordinator") {
                 if (ask.last.includes("<relay"))
                     return call("react_to_message", { messageId: /cited id="(M\d+)" author="user"[^>]*>\nSorry/.exec(ask.last)[1], emoji: "+1" });
-                return ask.lastRole === "tool" ? done : call("post_update", { text: "Hi" });
+                // Answer without a report so this test isolates resolve, reopen and direct-message notices.
+                if (ask.last.includes("<task") || ask.last.includes("<direct-message"))
+                    return call("no_reply_needed", { reason: "ready" });
+                return done;
             }
             if (ask.last.includes("Sorry"))
                 return call("route_message", { threadId: "T01", citedMessageIds: [tagOf(ask.last)], delivery: "steer", reason: "terminology" });

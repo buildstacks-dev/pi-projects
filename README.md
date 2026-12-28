@@ -45,6 +45,8 @@ Select the thread first in Overview. Stopping leaves background jobs running unl
 
 The coordinator sees your resolve and reopen actions in chat on its next turn. Neither action starts a model turn. An idle thread can have delivered a report without being resolved.
 
+When threads finish with a report and become idle, or resolve themselves, the coordinator is woken in one batched turn. It owns the loop: it checks finished threads, resolves complete ones, routes follow-up work, or tells you what is still blocking a thread. A thread that is waiting on another thread, such as a review round, stays open until that work is done.
+
 ## Separate work with worktrees
 
 Threads share the project's files. To give one its own copy, ask for it ("do this in a worktree") or use `/newtask --worktree <brief>`. The thread works on its own branch, and at the end you choose to merge, keep or discard it. `/worktree T03` asks again at any time. Nothing is merged without your yes, and nothing is pushed.

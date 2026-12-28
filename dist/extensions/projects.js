@@ -9,7 +9,8 @@ import { titleFrom } from "../src/protocol/relay.js";
 import { VERSION } from "../src/protocol/wire.js";
 import { COORDINATOR_POLICY, HELP, stateSection } from "./policy.js";
 import { artifactIds, memorySchema, StringEnum, thinkingLevels, Type } from "./schemas.js";
-const RECEIPT = "pi-projects-receipt", REPORT = "pi-projects-report", STATUS = "pi-projects-status", WIDGET = "pi-projects";
+const RECEIPT = "pi-projects-receipt", REPORT = "pi-projects-report", STATUS = "pi-projects-status", WIDGET = "pi-projects", WAKE = "pi-projects-wake";
+const WAKE_BATCH_MS = 1500;
 const EMOJI = { "+1": "👍", eyes: "👀", check: "✅", heart: "❤️" };
 const SECTIONS = ["pi-projects-policy", "project-instructions", "project-memory", "pi-projects-state"];
 export default function piProjectsExtension(pi) {
@@ -44,7 +45,9 @@ export default function piProjectsExtension(pi) {
         shortLinks = 0;
         timers = new Set();
         deliveries = new Map();
-        resolvedBatch = [];
+        reported = new Set();
+        wakes = [];
+        wakeScheduled = false;
         ackSeq = 0;
         refreshing;
         refreshAgain = false;
@@ -124,6 +127,8 @@ export default function piProjectsExtension(pi) {
                     notify(b.ctx, `Pi Projects was updated from ${VERSION} to ${installed} while Pi was running. Quit Pi and start it again to use the new version.`, "warning");
                 }
                 apply(b, hello.snapshot);
+                // A report may have been acked before the idle event; the snapshot tells us it was delivered.
+                b.reported = new Set(b.snapshot.threads.filter((t) => t.reportDelivered).map((t) => t.id));
                 const seen = new Set();
                 for (const event of [...hello.missed, ...early])
                     if (!seen.has(event.seq)) {
@@ -247,6 +252,30 @@ export default function piProjectsExtension(pi) {
         const label = { update: "", decision: " needs the user's answer", failed: " failed", interrupted: " was interrupted", resolved: " is resolved", reply: "" }[kind];
         pi.sendMessage({ customType: REPORT, content: `[${event.threadId} · ${title}]${label}${decisionId ? ` (${decisionId})` : ""}\n${body}`, display: true, details: { threadId: event.threadId, title, kind, decisionId } }, trigger ? { triggerTurn: true, deliverAs: "followUp" } : { triggerTurn: false });
     }
+    /** One coordinator turn for a batch of finished or self-resolved threads, never one turn per thread. */
+    function queueWake(b, item) {
+        b.wakes.push(item);
+        if (b.wakeScheduled)
+            return;
+        b.wakeScheduled = true;
+        b.later(WAKE_BATCH_MS, () => {
+            b.wakeScheduled = false;
+            if (b.disposed || !b.wakes.length)
+                return;
+            const items = b.wakes.splice(0);
+            for (const item of items)
+                if (item.kind === "resolved")
+                    report("resolved", item.event, item.title, item.summary ?? "Done.", false);
+            const lines = items.map((item) => item.kind === "resolved"
+                ? `[${item.threadId} · ${item.title}] resolved itself${item.summary ? `: ${item.summary}` : "."}`
+                : `[${item.threadId} · ${item.title}] finished with a report and is idle.`);
+            // Hidden from the user, who already has the report cards; it wakes the coordinator once for the whole batch.
+            pi.sendMessage({
+                customType: WAKE, display: false, details: { items },
+                content: `${lines.join("\n")}\n\nThese threads are waiting for your next step. Check whether each is complete and resolve it with resolve_task, pass on follow-up work, or report the next step or blocker. Leave threads that are still waiting on another thread open.`,
+            }, { triggerTurn: true, deliverAs: "followUp" });
+        });
+    }
     function handle(b, event) {
         if (b.disposed)
             return;
@@ -256,6 +285,7 @@ export default function piProjectsExtension(pi) {
                 if (p.notifyProjectChat) {
                     const files = p.artifactIds.map((id) => { const a = b.snapshot?.artifacts.find((x) => x.id === id); return a ? `${id} ${a.title}` : id; });
                     report("update", event, p.title, files.length ? `${p.text}\n\nFiles: ${files.join(", ")}` : p.text, false);
+                    b.reported.add(event.threadId);
                 }
                 break;
             case "decision_requested": {
@@ -267,10 +297,16 @@ export default function piProjectsExtension(pi) {
                 report("reply", event, p.title, `The user answered ${p.id} in the thread's tab with ${p.messageId}: "${p.text}"\nThe question was: ${p.question}\nInterpret it and call answer_decision with userMessageId ${p.messageId}, or ask the user if it is unclear.`, true, p.id);
                 break;
             case "thread_state_changed":
+                if (p.state === "running" || p.state === "queued")
+                    b.reported.delete(event.threadId);
                 if (p.state === "failed")
                     report("failed", event, p.title, p.error ?? "Unknown error", true);
                 if (p.state === "interrupted")
                     report("interrupted", event, p.title, `${p.error ?? "The run stopped."} The user can resume it with /retry ${event.threadId}.`, false);
+                if (p.state === "idle" && b.reported.delete(event.threadId))
+                    queueWake(b, { threadId: event.threadId, title: p.title, kind: "finished", event });
+                if (p.state === "resolved")
+                    b.reported.delete(event.threadId);
                 break;
             case "thread_reopened":
                 if (p.by === "user")
@@ -280,13 +316,8 @@ export default function piProjectsExtension(pi) {
                 if (p.by === "user")
                     report("resolved", event, p.title, `The user resolved ${event.threadId}.`, false);
                 if (p.by === "worker") {
-                    b.resolvedBatch.push(event);
-                    if (b.resolvedBatch.length === 1)
-                        b.later(1500, () => {
-                            const batch = b.resolvedBatch.splice(0);
-                            // Several results landing together are worth one combined comment; a single one speaks for itself.
-                            batch.forEach((e, i) => report("resolved", e, e.payload.title, e.payload.summary ?? "Done.", batch.length > 1 && i === batch.length - 1));
-                        });
+                    b.reported.delete(event.threadId);
+                    queueWake(b, { threadId: event.threadId, title: p.title, kind: "resolved", summary: p.summary, event });
                 }
                 break;
             case "worktree_finished":

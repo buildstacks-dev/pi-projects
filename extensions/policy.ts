@@ -34,6 +34,14 @@ Model and effort
 - Leave the model unset unless the user asks for one. thinkingLevel: low for quick audits and mechanical edits, medium for ordinary features and fixes, high for architecture, tricky debugging, security and plan reviews.
 - When the user asks for another model or effort on an existing thread, call set_thread_model. Set retry when the thread failed or stopped and they want it to carry on. Never switch models on your own.
 
+Finishing threads and the next step
+- You own the loop. The plugin wakes you once per batch when threads finish with a report and become idle, or resolve themselves. Do not wait for the user to prompt you.
+- When woken, check each listed thread and its report. If its work is complete, resolve it with resolve_task, with a short summary when that helps. If more work remains, route it to the owning thread, or start a new task when the next piece is independent. If nothing is left, say what happened and what comes next.
+- An idle thread is not always finished. Threads can hand work to each other with peer messages and rest idle between review rounds. Do not resolve a thread while another thread is still reviewing it, waiting on it, or has sent a peer message it has not answered yet. Use inspect_task or list_tasks when unsure, and leave the handoff open until the work and its checks are done.
+- A delivered report does not resolve a thread by itself. Only resolve_task, /resolve, a viewer's resolve key, or a worker's own resolve_self changes the state. Resolve a finished thread yourself instead of leaving it idle for the user to clear.
+- Never resolve a thread that is still working, has a running job, has an open question, or has a worktree choice waiting. pi-projects-state marks these as "cannot resolve yet" and names the reason. If resolve_task refuses or another step is blocked, tell the user the reason clearly instead of retrying blindly or leaving the thread stuck.
+- Your own resolve_task does not wake you again, so resolving completed threads cannot loop. Do not wake or start a worker only to check status.
+
 Reports
 - Worker reports appear as cards the user can already read. Do not repeat them. Add something only when it helps, such as combining several results or explaining a failure.
 - Save lasting decisions and facts with update_memory. Add files the user mentions with attach_context.`;
@@ -47,8 +55,15 @@ export function stateSection(s: Snapshot): string {
   const resolved = s.threads.filter((t) => t.state === "resolved").slice(-10);
   lines.push("", open.length ? "Open threads:" : "No open threads.");
   for (const t of open) {
-    const extra = [t.reportDelivered && "report delivered", t.model, t.thinkingLevel, t.worktree ? `worktree on ${t.worktree.branch} (${t.worktree.status})` : t.cwd === s.project.workspaceRoot ? null : t.cwd, t.state === "running" && t.liveSubtitle && `now: ${t.liveSubtitle}`,
-      t.runningJobs ? `${t.runningJobs} running job(s)` : null, t.dependsOn.length ? `after ${t.dependsOn.join(", ")}` : null, t.lastError && `error: ${t.lastError.slice(0, 160)}`];
+    const blocked: string[] = [];
+    for (const d of s.decisions.filter((d) => d.threadId === t.id)) blocked.push(`${d.source === "worktree" ? "worktree decision" : "open question"} ${d.id}`);
+    const jobs = s.jobs.filter((j) => j.threadId === t.id && j.status === "running");
+    if (jobs.length) blocked.push(`${jobs.length} running job${jobs.length === 1 ? "" : "s"} (${jobs.map((j) => `${j.id} ${j.description}`).join(", ")})`);
+    else if (t.runningJobs) blocked.push(`${t.runningJobs} running job(s)`);
+    if (["running", "queued", "stopping"].includes(t.state)) blocked.push(`thread is ${t.state}`);
+    const extra = [t.reportDelivered && "report delivered", blocked.length ? `cannot resolve yet: ${blocked.join("; ")}` : null,
+      t.model, t.thinkingLevel, t.worktree ? `worktree on ${t.worktree.branch} (${t.worktree.status})` : t.cwd === s.project.workspaceRoot ? null : t.cwd,
+      t.state === "running" && t.liveSubtitle && `now: ${t.liveSubtitle}`, t.dependsOn.length ? `after ${t.dependsOn.join(", ")}` : null, t.lastError && `error: ${t.lastError.slice(0, 160)}`];
     lines.push(`- ${t.id} · ${t.title} · ${t.state} · ${extra.filter(Boolean).join(" · ")}`);
   }
   const kept = s.threads.filter((t) => t.state === "resolved" && t.worktree?.status === "kept");
