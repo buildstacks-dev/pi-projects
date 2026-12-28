@@ -211,6 +211,80 @@ describe("viewer", { concurrency: 4 }, () => {
             await w.close();
         }
     });
+    test("overview: progress overflow keeps the active item and breakdown instead of only an overflow count", async () => {
+        const w = await world((ask) => (ask.lastRole === "tool" ? done : call("post_update", { text: "Reported" })));
+        const v = open(w);
+        try {
+            const id = await w.start("Work");
+            await w.state(id, "idle");
+            await v.shows(/IDLE \(1\)/);
+            const long = "Long first item ".repeat(11).trim();
+            await w.client.request("update_progress", { items: [
+                    { status: "done", text: long },
+                    ...Array.from({ length: 9 }, (_, i) => ({ status: "done", text: `Done ${i + 2}` })),
+                    { status: "in_progress", text: "Current active task", threadId: id },
+                    { status: "pending", text: "Next pending task" },
+                ] });
+            // Reviewer's case: 24 columns x 30 rows, a 180-character first item and 10/12 done.
+            v.terminal.resize(24, 30);
+            await v.shows(/PROGRESS +10\/12 done/);
+            await v.shows(/Current active task/);
+            await v.shows(/Next pending task/);
+            await v.shows(/… 3 more/);
+            await v.shows(/Done 10/);
+            const block = v.screen().split("PROGRESS")[1].split("─")[0];
+            assert.ok(block.split("\n").length >= 11, `the block uses the available lines instead of wasting them:\n${v.screen()}`);
+            // A two-line block still shows the current item and an accurate hidden count.
+            await w.client.request("update_progress", { items: [
+                    { status: "done", text: "Earlier done" },
+                    { status: "in_progress", text: "Now working" },
+                    { status: "pending", text: "Later work" },
+                ] });
+            v.terminal.resize(60, 13);
+            await v.shows(/PROGRESS +1\/3 done\n[^\n]*Now working[^\n]*\+2 more/);
+            await v.shows(/IDLE \(1\)/);
+            // The active item stays visible even when it is late in a long list at full height.
+            await w.client.request("update_progress", { items: [
+                    ...Array.from({ length: 10 }, (_, i) => ({ status: "done", text: `Task ${i + 1}` })),
+                    { status: "in_progress", text: "Late active item" },
+                    { status: "pending", text: "After active" },
+                ] });
+            v.terminal.resize(60, 40);
+            await v.shows(/PROGRESS +10\/12 done/);
+            await v.shows(/Late active item/);
+            await v.shows(/After active/);
+            await v.shows(/… 2 more/);
+        }
+        finally {
+            v.app.quit();
+            await w.close();
+        }
+    });
+    test("overview: the selected thread stays visible when the progress block grows in a short pane", async () => {
+        const w = await world((ask) => (ask.lastRole === "tool" ? done : call("post_update", { text: "Reported" })));
+        const v = open(w);
+        try {
+            await w.client.request("set_project", { maxConcurrentWorkers: 6 });
+            const ids = await Promise.all(Array.from({ length: 6 }, (_, i) => w.start(`Task ${i + 1}`)));
+            for (const id of ids)
+                await w.state(id, "idle");
+            v.terminal.resize(60, 16);
+            await v.shows(/IDLE \(6\)/);
+            for (let i = 0; i < 4; i++)
+                v.terminal.type("j");
+            await sleep(100);
+            const chosen = v.screen().split("\n").find((line) => line.includes("❯"));
+            const selectedId = /T\d+/.exec(chosen ?? "")?.[0];
+            assert.ok(selectedId, `a thread is selected:\n${v.screen()}`);
+            await w.client.request("update_progress", { items: Array.from({ length: 12 }, (_, i) => ({ status: "done", text: `Item ${i + 1}` })) });
+            await v.shows(/PROGRESS +12\/12 done/);
+            await until("the selected thread to stay visible", () => v.screen().split("\n").some((line) => line.includes("❯") && line.includes(selectedId)));
+        }
+        finally {
+            v.app.quit();
+            await w.close();
+        }
+    });
     test("thread header shows why the coordinator chose the model", async () => {
         const w = await world((ask) => (ask.lastRole === "tool" ? done : call("post_update", { text: "Done" })));
         const id = await w.start("Reason shown", { model: "fake/other", thinkingLevel: "high", modelReason: "Needs the stronger model" });

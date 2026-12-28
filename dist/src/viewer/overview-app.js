@@ -18,6 +18,8 @@ export class OverviewApp extends BaseApp {
     scroll = new ScrollView(this.body, { primary: true, scrollbar: "auto" });
     rows = new Map();
     reveal = false;
+    progressHeight = 0;
+    revealTimer;
     constructor(options) {
         super(options);
         this.body.handleMouse = (event) => {
@@ -124,43 +126,107 @@ export class OverviewApp extends BaseApp {
      */
     renderProgress(width) {
         const items = this.snapshot?.progress?.items ?? [];
-        if (!items.length)
+        if (!items.length) {
+            if (this.progressHeight) {
+                this.progressHeight = 0;
+                this.reveal = true;
+                clearTimeout(this.revealTimer);
+                // The scroll view learns its new height after this render; reveal the selection once it has.
+                this.revealTimer = setTimeout(() => { this.reveal = true; this.render(); }, 0);
+            }
             return [];
+        }
         const done = items.filter((item) => item.status === "done").length;
         const rows = this.options.terminal.rows || 40;
         // Title, model, tabs, search and separator take 5 lines. Keep at least 3 lines for the thread list.
         const maxLines = Math.min(12, Math.max(0, rows - 5 - this.footer.render(width).length - 3));
-        if (!maxLines)
-            return [];
-        const current = items.find((item) => item.status === "in_progress") ?? items.find((item) => item.status !== "done") ?? items[0];
-        if (maxLines === 1) {
-            const label = current.status === "done" ? dim(oneLine(current.text)) : oneLine(current.text);
-            return [truncateToWidth(`${bold("PROGRESS")} ${dim(`${done}/${items.length}`)}  ${CHECK[current.status]} ${label}${current.threadId ? dim(`  ${current.threadId}`) : ""}`, width)];
-        }
-        const lines = [row(bold("PROGRESS"), dim(`${done}/${items.length} done`), width)];
-        let shown = 0;
-        for (const item of items) {
-            const itemLines = this.progressItemLines(item, width);
-            const remaining = items.length - shown;
-            if (lines.length + itemLines.length + (remaining > 1 ? 1 : 0) > maxLines)
-                break;
-            lines.push(...itemLines);
-            shown++;
-        }
-        const more = items.length - shown;
-        if (more > 0) {
-            if (lines.length < maxLines)
-                lines.push(dim(`  … ${more} more`));
-            else
-                lines[lines.length - 1] = dim(`  … ${more + 1} more`);
+        const lines = maxLines ? this.progressLines(items, width, done, maxLines) : [];
+        if (lines.length !== this.progressHeight) {
+            this.progressHeight = lines.length;
+            if (this.snapshot) {
+                this.reveal = true;
+                clearTimeout(this.revealTimer);
+                // The scroll view learns its new height after this render; reveal the selection once it has.
+                this.revealTimer = setTimeout(() => { this.reveal = true; this.render(); }, 0);
+            }
         }
         return lines;
     }
-    progressItemLines(item, width) {
+    progressLines(items, width, done, maxLines) {
+        const inProgress = items.findIndex((item) => item.status === "in_progress");
+        const next = items.findIndex((item) => item.status !== "done");
+        const active = inProgress >= 0 ? inProgress : next >= 0 ? next : 0;
+        const heading = row(bold("PROGRESS"), dim(`${done}/${items.length} done`), width);
+        const labelOf = (item) => (item.status === "done" ? dim(oneLine(item.text)) : oneLine(item.text));
+        const linkOf = (item) => (item.threadId ? dim(`  ${item.threadId}`) : "");
+        if (maxLines === 1) {
+            const item = items[active];
+            const hidden = items.length - 1;
+            return [truncateToWidth(`${bold("PROGRESS")} ${dim(`${done}/${items.length}`)}  ${CHECK[item.status]} ${labelOf(item)}${linkOf(item)}${hidden ? dim(`  +${hidden}`) : ""}`, width)];
+        }
+        const full = items.map((item) => this.progressItemLines(item, width, Infinity));
+        if (1 + full.reduce((sum, lines) => sum + lines.length, 0) <= maxLines)
+            return [heading, ...full.flat()];
+        // Not everything fits. Keep the active item, then the next items and nearby earlier ones, one line each when space is tight.
+        const compact = maxLines === 2;
+        const itemBudget = maxLines - 1 - (compact ? 0 : 1);
+        const chosen = new Map();
+        let used = 0;
+        const add = (index, cap) => {
+            if (chosen.has(index))
+                return;
+            const limit = Math.min(cap, itemBudget - used);
+            if (limit < 1)
+                return;
+            const lines = this.progressItemLines(items[index], width, limit);
+            chosen.set(index, { lines, cap: limit });
+            used += lines.length;
+        };
+        add(active, Math.min(2, itemBudget));
+        for (let i = active + 1; i < items.length; i++)
+            add(i, 1);
+        for (let i = active - 1; i >= 0; i--)
+            add(i, 1);
+        const hidden = items.length - chosen.size;
+        if (!hidden) {
+            // Every item is present, so no overflow line is needed; give any spare lines to the active item first, then the others.
+            const order = [active, ...Array.from({ length: items.length }, (_, i) => i).filter((i) => i !== active)];
+            let spare = maxLines - 1 - used;
+            for (const index of order) {
+                if (spare <= 0)
+                    break;
+                const entry = chosen.get(index);
+                if (!entry)
+                    continue;
+                const want = Math.min(spare, full[index].length - entry.lines.length);
+                if (want <= 0)
+                    continue;
+                const before = entry.lines.length;
+                entry.cap += want;
+                entry.lines = this.progressItemLines(items[index], width, entry.cap);
+                spare -= entry.lines.length - before;
+            }
+            const sorted = [...chosen.entries()].sort((a, b) => a[0] - b[0]);
+            return [heading, ...sorted.flatMap(([, entry]) => entry.lines)];
+        }
+        const sorted = [...chosen.entries()].sort((a, b) => a[0] - b[0]);
+        if (compact) {
+            if (!sorted.length)
+                return [heading, row("", dim(`+${hidden} more`), width)];
+            const item = items[sorted[0][0]];
+            const line = row(`  ${CHECK[item.status]} ${labelOf(item)}${linkOf(item)}`, dim(`+${hidden} more`), width);
+            return [heading, line];
+        }
+        return [heading, ...sorted.flatMap(([, entry]) => entry.lines), dim(`  … ${hidden} more`)];
+    }
+    progressItemLines(item, width, maxRows = 2) {
         const label = item.status === "done" ? dim(oneLine(item.text)) : oneLine(item.text);
         const link = item.threadId ? dim(`  ${item.threadId}`) : "";
         const wrapped = wrap(`${label}${link}`, Math.max(8, width - 4), "", Infinity);
-        return wrapped.map((line, index) => `${index === 0 ? `  ${CHECK[item.status]} ` : "    "}${line}`);
+        const shown = wrapped.slice(0, maxRows);
+        if (wrapped.length > maxRows && shown.length)
+            shown[shown.length - 1] = truncateToWidth(shown[shown.length - 1], Math.max(1, width - 4), "…");
+        return shown.map((line, index) => `${index === 0 ? `  ${CHECK[item.status]} ` : "    "}${line}`);
     }
     renderBody(width) {
         this.rows.clear();
