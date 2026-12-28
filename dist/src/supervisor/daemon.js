@@ -415,8 +415,13 @@ export class Daemon {
             }
             case "set_thread_model": {
                 const thread = store.requireThread(b.threadId);
-                if (router.message(b.userMessageId).author !== "user")
-                    throw new WireError("BAD_REQUEST", "userMessageId must be the user's own message");
+                // A viewer pane is the user's own keyboard, so its command needs no chat message. A coordinator must cite the user's words.
+                if (role !== "viewer") {
+                    if (!b.userMessageId)
+                        throw new WireError("BAD_REQUEST", "userMessageId is required");
+                    if (router.message(b.userMessageId).author !== "user")
+                        throw new WireError("BAD_REQUEST", "userMessageId must be the user's own message");
+                }
                 if (!b.model && !b.thinkingLevel)
                     throw new WireError("BAD_REQUEST", "Give a model, a thinkingLevel, or both");
                 const model = b.model ? (b.model === "default" ? null : modelName(b.model)) : thread.model;

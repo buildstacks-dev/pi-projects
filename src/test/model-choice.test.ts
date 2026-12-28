@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { stripVTControlCharacters } from "node:util";
+import { receiptLines } from "../../extensions/policy.js";
 import { type Ask, coordinator, register, type Say, sleep, until, world } from "./helpers.js";
 
 const done: Say = { text: "ok" };
 const call = (name: string, args: unknown = {}): Say => ({ tools: [{ name, args }] });
 const tagOf = (text: string) => /\[(M\d+)[^\]]*\]\s*$/.exec(text)?.[1];
+const isModelAsk = (request: any) => request.method === "select" && /Use fake\/other \(high\)/.test(request.title);
 
 test("coordinator picks a model and effort with a reason, shows it, and the user can override it", async () => {
   const w = await world((ask: Ask): Say => {
@@ -33,7 +36,9 @@ test("coordinator picks a model and effort with a reason, shows it, and the user
     assert.deepEqual([receipt.model, receipt.thinkingLevel, receipt.modelReason], ["fake/other", "high", "Security and architecture work"]);
     assert.match(w.asks.filter((a) => a.thread === "coordinator").at(-1)!.last, /Using fake\/other \(high\) — Security and architecture work\./);
     assert.equal(host.dialogs.length, 0, "no model question is asked when the coordinator is not unsure");
-    assert.match(w.asks.find((a) => a.thread === "coordinator")!.all, /askModel applies only to model or effort choice/);
+    const policy = w.asks.find((a) => a.thread === "coordinator")!.all;
+    assert.match(policy, /askModel applies only to model or effort choice/);
+    assert.match(policy, /When the user asks for a specific model or effort for a new thread, use what they asked for/);
 
     await host.say("start it without a reason");
     assert.match(w.asks.filter((a) => a.thread === "coordinator").at(-1)!.last, /Give a one-line modelReason/);
@@ -52,7 +57,7 @@ test("coordinator picks a model and effort with a reason, shows it, and the user
   } finally { await host.close(); await w.close(); }
 });
 
-test("an uncertain model choice asks once, proceeds on timeout, and never auto-approves a pending question", async () => {
+test("an uncertain model choice asks once, proceeds on timeout, cancels cleanly, and never auto-approves a pending question", async () => {
   const w = await world((ask: Ask): Say => {
     if (ask.thread !== "coordinator") {
       if (ask.thread === "T01" && ask.lastRole === "user")
@@ -67,11 +72,11 @@ test("an uncertain model choice asks once, proceeds on timeout, and never auto-a
     return done;
   });
   register(w);
-  let answerModel: string | undefined;
+  let modelAction: "ignore" | "cancel" | "no" = "ignore";
   const host = await coordinator(w, {
     env: { PI_PROJECTS_MODEL_ASK_MS: "400" },
-    ignore: (r) => r.method === "select" && /Use fake\/other/.test(r.title) && answerModel === undefined,
-    answer: (r) => (r.method === "select" && /Use fake\/other/.test(r.title) ? answerModel : r.method === "confirm" ? true : r.options?.includes("Yes") ? "Yes" : undefined),
+    ignore: (r) => isModelAsk(r) && modelAction === "ignore",
+    answer: (r) => (isModelAsk(r) ? (modelAction === "no" ? "No, let me choose" : undefined) : r.method === "confirm" ? true : r.options?.includes("Yes") ? "Yes" : undefined),
   });
   try {
     await host.send("/project open Test");
@@ -80,11 +85,11 @@ test("an uncertain model choice asks once, proceeds on timeout, and never auto-a
     assert.equal((await w.thread(first)).thread.state, "waiting_user");
 
     await host.say("unsure model please");
-    const question = host.dialogs.find((d) => /Use fake\/other \(high\)/.test(d.title))!;
+    const question = host.dialogs.find(isModelAsk)!;
     assert.ok(question, "the coordinator asked about the model");
+    assert.match(question.title, /Use fake\/other \(high\) for "Unsure task"\?/);
     assert.match(question.title, /Not sure whether this needs the stronger model/);
     assert.deepEqual(question.options, ["Yes, use fake/other (high)", "No, let me choose"]);
-    assert.equal(question.timeout, 400);
     await w.state("T02", "idle");
     const t2 = (await w.thread("T02")).thread;
     assert.deepEqual([t2.model, t2.thinkingLevel, t2.modelReason], ["fake/other", "high", "Not sure whether this needs the stronger model"]);
@@ -97,10 +102,30 @@ test("an uncertain model choice asks once, proceeds on timeout, and never auto-a
     assert.equal(snap.decisions[0]!.answer, null);
     assert.equal((await w.thread(first)).thread.state, "waiting_user");
 
-    answerModel = "No, let me choose";
+    modelAction = "no";
     await host.say("unsure model please again");
     assert.match(w.asks.filter((a) => a.thread === "coordinator").at(-1)!.last, /wants to choose the model or effort themselves/);
     assert.equal((await w.snapshot()).threads.length, 2, "an explicit no does not start the thread");
+
+    modelAction = "cancel";
+    await host.say("unsure model please third time");
+    assert.match(w.asks.filter((a) => a.thread === "coordinator").at(-1)!.last, /model choice was cancelled/);
+    await sleep(500);
+    assert.equal((await w.snapshot()).threads.length, 2, "cancelling the model prompt does not start a thread");
     assert.equal((await w.snapshot()).decisions.length, 1, "the pending question is still open");
   } finally { await host.close(); await w.close(); }
+});
+
+test("start receipt wraps so model, effort and reason stay visible at 80 columns", () => {
+  const lines = receiptLines({
+    messageId: "M003", threadId: "T01", title: "Design the authentication architecture", status: "queued",
+    model: "openai-codex/gpt-6.3-astra", thinkingLevel: "high", modelReason: "Security and architecture review needs the stronger model",
+  }, 80).map((line) => stripVTControlCharacters(line));
+  assert.ok(lines.length >= 2, "the model details are split across lines");
+  assert.ok(lines.every((line) => line.length <= 80), "every line fits the pane");
+  const text = lines.join(" ").replace(/\s+/g, " ");
+  assert.match(text, /openai-codex\/gpt-6\.3-astra/);
+  assert.match(text, /\(high\)/);
+  assert.match(text, /Security and architecture review needs the stronger model/);
+  assert.match(text, /queued/);
 });

@@ -125,6 +125,29 @@ test("thread header shows why the coordinator chose the model", async () => {
   } finally { v.app.quit(); await w.close(); }
 });
 
+test("thread tab: /model in the reply box overrides the model without messaging the worker", async () => {
+  const w = await world((ask) => (ask.lastRole === "tool" ? done : call("post_update", { text: "Done" })));
+  const id = await w.start("Switch model");
+  await w.state(id, "idle");
+  const v = open(w, id);
+  try {
+    await v.shows(/fake\/script \(project default\) · low/);
+    v.terminal.type("r");
+    await v.shows(/Reply directly to T01/);
+    v.terminal.type(..."/model fake/other high", ENTER);
+    await v.shows(/fake\/other · high/);
+    const thread = (await w.thread(id)).thread;
+    assert.deepEqual([thread.model, thread.thinkingLevel, thread.modelReason], ["fake/other", "high", null]);
+    assert.ok(!w.asks.some((a) => a.thread === id && a.last.includes("/model")), "the command is not forwarded to the worker");
+    const messages = await w.client.request("list_messages", { threadId: id });
+    assert.ok(!messages.some((m: any) => m.text.includes("/model")), "the command is not recorded as a message");
+    const before = w.asks.filter((a) => a.thread === id).length;
+    await sleep(200);
+    assert.equal(w.asks.filter((a) => a.thread === id).length, before, "no run was started by the model command");
+    await assert.rejects(w.client.request("set_thread_model", { threadId: id, model: "fake/script" }), /userMessageId is required/);
+  } finally { v.app.quit(); await w.close(); }
+});
+
 test("overview: files in the Threads view can be selected and opened", async () => {
   const w = await world((ask) => (ask.lastRole === "tool" ? done : call("post_update", { text: "Done" })));
   const v = open(w);

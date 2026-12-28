@@ -12,7 +12,7 @@ import type { WireClient } from "../src/protocol/client.js";
 import { titleFrom } from "../src/protocol/relay.js";
 import { type DeliveryView, type DurableEvent, type Snapshot, VERSION, type WakeView } from "../src/protocol/wire.js";
 import type { RexCheck } from "../src/rex/adapter.js";
-import { COORDINATOR_POLICY, HELP, stateSection } from "./policy.js";
+import { COORDINATOR_POLICY, HELP, receiptLines, stateSection } from "./policy.js";
 import { artifactIds, memorySchema, StringEnum, thinkingLevels, Type } from "./schemas.js";
 
 const RECEIPT = "pi-projects-receipt", REPORT = "pi-projects-report", TRIGGER = "pi-projects-report-trigger", NOTICE = "pi-projects-notice", STATUS = "pi-projects-status", WIDGET = "pi-projects", WAKE = "pi-projects-wake";
@@ -333,8 +333,8 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
       const live = d.deliveryId ? bound?.deliveries.get(d.deliveryId) : undefined;
       const status = live?.status === "accepted" ? "queued" : live?.status ?? d.status ?? "";
       const reactions = (live?.reactions ?? []).map((e) => EMOJI[e] ?? e).join("");
-      const model = d.model !== undefined ? ` · ${d.model ?? "Pi's default model"}${d.thinkingLevel ? ` (${d.thinkingLevel})` : ""}${d.modelReason ? ` — ${d.modelReason}` : ""}` : "";
-      return [truncateToWidth(theme.fg(status === "failed" ? "error" : "dim", `  ↳ ${d.messageId ?? ""} → ${d.threadId} · ${d.title}${model} · ${status}${reactions ? ` ${reactions}` : ""}`), width)];
+      const lines = receiptLines({ messageId: d.messageId, threadId: d.threadId, title: d.title, status, reactions, model: d.model, thinkingLevel: d.thinkingLevel, modelReason: d.modelReason }, width);
+      return lines.map((line) => truncateToWidth(theme.fg(status === "failed" ? "error" : "dim", line), width));
     },
   }));
   pi.registerEntryRenderer<{ text: string }>(STATUS, (entry) => new Text(entry.data?.text ?? "", 1, 1));
@@ -418,7 +418,7 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
   // Coordinator tools ------------------------------------------------------------------------------------------------------------------------------
   const TOOL_NAMES: string[] = [];
   const tool = (name: string, label: string, op: string, description: string, parameters: any, say: (result: any) => string,
-    prepare?: (params: any, ctx: ExtensionContext) => Promise<any> | any) => {
+    prepare?: (params: any, ctx: ExtensionContext, signal?: AbortSignal) => Promise<any> | any) => {
     TOOL_NAMES.push(name);
     pi.registerTool({
       name, label, description, parameters, defaultActive: false,
@@ -428,9 +428,10 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
         const { client } = need();
         let result: any;
         try {
-          const body = { ...(prepare ? await prepare(params, ctx) : params) } as Record<string, unknown>;
+          const body = { ...(prepare ? await prepare(params, ctx, _signal) : params) } as Record<string, unknown>;
           // Only the dialog below may set this, never the model.
           delete body.confirmed;
+          if (_signal?.aborted) throw new Error("Cancelled before the request was sent. Nothing was done.");
           result = await client.request(op, body).catch(async (error: { code?: string; data?: any }) => {
             if (error.code !== "NEEDS_CONFIRM") throw error;
             if (op === "start_task" && body.scratch === true) {
@@ -508,7 +509,7 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     artifactIds, dependsOn: Type.Optional(Type.Array(Type.String(), { description: "Thread IDs that must resolve first" })),
     worktree: Type.Optional(Type.Boolean({ description: "Work on a separate branch in its own copy of the files. Only when the user asks for it" })),
   }), (r) => `Started ${r.threadId} · ${r.title}${r.waitingFor.length ? `, waiting for ${r.waitingFor.join(", ")}` : ""}${r.worktree ? ", in its own worktree" : ""}. Using ${r.model ?? "Pi's default model"} (${r.thinkingLevel})${r.modelReason ? ` — ${r.modelReason}` : ""}.`,
-  async (params, ctx) => {
+  async (params, ctx, signal) => {
     checkModel(params.model, ctx);
     if (params.worktree && params.scratch) throw new Error("Choose scratch or worktree, not both.");
     if (params.modelReason !== undefined) params.modelReason = String(params.modelReason).replace(/\s+/g, " ").trim();
@@ -520,18 +521,33 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     }
     if (params.worktree) await checkWorktree(ctx, params.cwd);
     if (params.askModel && ctx.hasUI) {
+      if (signal?.aborted) throw new Error("Cancelled. Nothing was started.");
       const project = bound?.snapshot?.project;
       const model = params.model ?? project?.defaultModel ?? "Pi's default model";
       const effort = params.thinkingLevel ?? project?.defaultThinking ?? "medium";
       const timeout = modelAskTimeoutMs();
       const seconds = Math.max(1, Math.round(timeout / 1000));
-      const picked = await ctx.ui.select(
-        `Use ${model} (${effort}) for this thread?\n${params.modelReason}\nThis starts with that choice in about ${seconds}s if you do not reply.`,
-        [`Yes, use ${model} (${effort})`, "No, let me choose"],
-        { timeout },
-      );
+      const controller = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeout);
+      const abortWithTool = () => controller.abort();
+      signal?.addEventListener("abort", abortWithTool, { once: true });
+      let picked: string | undefined;
+      try {
+        picked = await ctx.ui.select(
+          `Use ${model} (${effort}) for "${params.title}"?\n${params.modelReason}\nThis starts with that choice in about ${seconds}s if you do not reply.`,
+          [`Yes, use ${model} (${effort})`, "No, let me choose"],
+          { signal: controller.signal },
+        );
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abortWithTool);
+      }
+      if (signal?.aborted) throw new Error("Cancelled. Nothing was started.");
       if (picked === "No, let me choose")
         throw new Error("The user wants to choose the model or effort themselves. Ask them what to use, then start the thread with it.");
+      if (picked === undefined && !timedOut)
+        throw new Error("The model choice was cancelled, so the thread was not started. Ask again or use the project default.");
     }
     const { askModel: _askModel, ...body } = params;
     return body;

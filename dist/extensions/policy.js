@@ -30,9 +30,10 @@ Working folders
 
 Model and effort
 - Choose the model and thinking level for each new thread from the work itself, not one setting for everything. Use the project default model shown in your state unless another model from Available models clearly fits better. Use thinkingLevel low for quick audits and mechanical edits, medium for ordinary features and fixes, high for architecture, tricky debugging, security and plan reviews. Never invent a model name that is not in Available models or the project default.
+- When the user asks for a specific model or effort for a new thread, use what they asked for, even if another choice seems better to you. Record that request in modelReason (for example, "User asked for X").
 - Whenever you choose a model or thinkingLevel on start_task, pass modelReason: one short line saying why. It is shown to the user in the start receipt, state and thread header.
 - Leave model and thinkingLevel unset on start_task to use the project default model and effort.
-- If you are unsure which model or effort fits, set askModel: true on start_task with your proposed model/thinkingLevel and modelReason. The user is asked to confirm the choice; if they do not reply in about 10 seconds, the thread starts with that choice anyway. The user can see and override the choice at any time (with set_thread_model when they ask, /model in the thread's tab, /retry --model, or /newtask --model).
+- If you are unsure which model or effort fits, set askModel: true on start_task with your proposed model/thinkingLevel and modelReason. The user is asked to confirm the choice; if they do not reply in about 10 seconds, the thread starts with that choice anyway. The user can see and override the choice at any time (with set_thread_model when they ask, /model <provider/id> in a thread's reply box or Overview, /retry --model, or /newtask --model).
 - askModel applies only to model or effort choice. Never use a timeout or proceed without a reply for permissions, approvals, pending questions or any other decision: those always wait for the user's own words or key press. Never approve or answer a question on the user's behalf.
 - When the user asks for another model or effort on an existing thread, call set_thread_model. Set retry when the thread failed or stopped and they want it to carry on. Never switch an existing thread's model or effort on your own without a user request.
 
@@ -96,6 +97,34 @@ export function stateSection(s, availableModels = []) {
         lines.push("", `Pinned files: ${pinned.map((a) => `${a.id} ${a.title} (${a.path})`).join("; ")}`);
     return lines.join("\n");
 }
+/** Wraps a start receipt so the chosen model, effort, reason and status all stay visible on narrow panes. */
+export function receiptLines(d, width) {
+    const block = (text, indent) => {
+        const room = Math.max(8, width - indent.length);
+        const words = text.split(/\s+/).filter(Boolean);
+        const out = [];
+        let line = "";
+        for (const word of words) {
+            if (!line)
+                line = word;
+            else if (line.length + 1 + word.length <= room)
+                line += ` ${word}`;
+            else {
+                out.push(indent + line);
+                line = word;
+            }
+        }
+        out.push(indent + line);
+        return out;
+    };
+    const status = `${d.status ?? ""}${d.reactions ? ` ${d.reactions}` : ""}`.trim();
+    const lines = block(`↳ ${d.messageId ?? ""} → ${d.threadId} · ${d.title} · ${status}`, "  ");
+    if (d.model !== undefined) {
+        const choice = `Using ${d.model ?? "Pi's default model"}${d.thinkingLevel ? ` (${d.thinkingLevel})` : ""}${d.modelReason ? ` — ${d.modelReason}` : ""}`;
+        lines.push(...block(choice, "    "));
+    }
+    return lines;
+}
 export const HELP = `Pi Projects
 
 /project init [name]          Start this folder's project, or open it if there is one
@@ -120,6 +149,7 @@ export const HELP = `Pi Projects
 
 In the Overview and a thread's tab
 D resolves after confirmation. R reopens a resolved thread or retries a stopped, failed or interrupted one. Stop with x in Overview or s in a thread's tab.
+Press r to reply; typing /model <provider/id> [thinking level] there, or /model default, changes that thread's model without sending a message. The user can also ask in project chat.
 Enter goes to the thread's tab. l opens its log in your editor, L opens all logs, E changes the editor. The bottom line lists the other keys.
 
 Known limits
