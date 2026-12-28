@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { projectPaths } from "../config/paths.js";
 import { IndexDb } from "../db/index-db.js";
 import { Store } from "../db/store.js";
+import { scratchIdentity } from "../supervisor/core.js";
 import { coordinator, register, until, world } from "./helpers.js";
 const done = { text: "ok" };
 const reply = (ask) => (ask.thread === "coordinator" ? done : { text: "ok" });
@@ -116,6 +118,86 @@ test("resetting the project default applies Pi's default to inherited threads, i
         assert.equal(asksFor(override).at(-1).model, "script");
     }
     finally {
+        await w.close();
+    }
+});
+test("reset with no stored Pi default learns Pi's default from a fresh session and refuses stale sessions otherwise", async () => {
+    const w = await world(reply);
+    try {
+        writeFileSync(path.join(w.agentDir, "settings.json"), "{}");
+        const id = await w.ask("Please do: No settings");
+        await w.client.request("set_project", { defaultModel: "fake/other" });
+        const t1 = (await w.client.request("start_task", { title: "No settings", brief: "Brief for No settings", citedMessageIds: [id] })).threadId;
+        const asksFor = (threadId) => w.asks.filter((a) => a.thread === threadId);
+        await w.state(t1, "idle");
+        assert.equal(asksFor(t1).at(-1).model, "other");
+        await w.client.request("set_project", { defaultModel: null });
+        const next = await w.ask("Continue after reset");
+        await w.client.request("route_message", { threadId: t1, citedMessageIds: [next], delivery: "followUp", reason: "test" });
+        await until("the reset message to run", () => asksFor(t1).length >= 2);
+        await w.state(t1, "idle");
+        assert.equal(asksFor(t1).at(-1).model, "script", "without settings, the fresh session's Pi default is used after reset");
+        // Without either settings or a learned default, a stale restored session fails with an actionable error instead of reusing the old model.
+        await w.client.request("set_project", { defaultModel: "fake/other" });
+        const stale = await w.start("Stale session");
+        await w.state(stale, "idle");
+        assert.equal(asksFor(stale).at(-1).model, "other");
+        w.store((s) => s.run("DELETE FROM project_state WHERE key='pi_default_model'"));
+        await w.client.request("set_project", { defaultModel: null });
+        await w.client.request("stop_task", { threadId: stale });
+        await w.state(stale, "stopped");
+        const before = asksFor(stale).length;
+        await w.client.request("retry_task", { threadId: stale });
+        await w.state(stale, "failed");
+        assert.equal(asksFor(stale).length, before, "the stale session is not sent to the old model");
+        assert.match((await w.thread(stale)).thread.lastError ?? "", /Pi's default model could not be determined.*\/retry T02 --model <provider\/id>/s);
+    }
+    finally {
+        await w.close();
+    }
+});
+test("Pi default selection ignores untrusted project settings and honors a separately trusted folder", async () => {
+    const untrusted = await world(reply, { trusted: false });
+    try {
+        mkdirSync(path.join(untrusted.workspace, ".pi"), { recursive: true });
+        writeFileSync(path.join(untrusted.workspace, ".pi", "settings.json"), JSON.stringify({ defaultProvider: "fake", defaultModel: "other" }));
+        await untrusted.client.request("set_project", { defaultModel: null });
+        const id = await untrusted.ask("Please do: Untrusted settings");
+        const t1 = (await untrusted.client.request("start_task", { title: "Untrusted settings", brief: "Brief", citedMessageIds: [id] })).threadId;
+        await untrusted.state(t1, "idle");
+        assert.equal(untrusted.asks.filter((a) => a.thread === t1).at(-1).model, "script", "untrusted .pi/settings.json is ignored");
+        assert.match((await untrusted.thread(t1)).notice ?? "", /Project settings skipped/);
+        writeFileSync(path.join(untrusted.agentDir, "trust.json"), JSON.stringify({ [untrusted.workspace]: true }));
+        const t2 = await untrusted.start("Trusted settings");
+        await untrusted.state(t2, "idle");
+        assert.equal(untrusted.asks.filter((a) => a.thread === t2).at(-1).model, "other", "a separately trusted folder's settings are honored");
+    }
+    finally {
+        await untrusted.close();
+    }
+});
+test("scratch and outside folders are untrusted even when the coordinator trusts the project", async () => {
+    const w = await world(reply, { trusted: true });
+    const scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "pi-defaults-scratch-")));
+    const outside = path.join(w.dir, "outside");
+    try {
+        for (const dir of [scratch, outside]) {
+            mkdirSync(path.join(dir, ".pi"), { recursive: true });
+            writeFileSync(path.join(dir, ".pi", "settings.json"), JSON.stringify({ defaultProvider: "fake", defaultModel: "other" }));
+        }
+        w.store((s) => s.run("UPDATE projects SET allowed_roots_json=?", JSON.stringify([outside])));
+        await w.client.request("set_project", { defaultModel: null });
+        const fromScratch = await w.start("Scratch settings", { scratch: true, cwd: scratch, confirmed: scratchIdentity(scratch) });
+        await w.state(fromScratch, "idle");
+        assert.equal(w.asks.filter((a) => a.thread === fromScratch).at(-1).model, "script", "scratch .pi/settings.json is ignored");
+        assert.match((await w.thread(fromScratch)).notice ?? "", /Project settings skipped/);
+        const fromOutside = await w.start("Outside settings", { cwd: outside });
+        await w.state(fromOutside, "idle");
+        assert.equal(w.asks.filter((a) => a.thread === fromOutside).at(-1).model, "script", "outside-folder .pi/settings.json is ignored");
+        assert.match((await w.thread(fromOutside)).notice ?? "", /Project settings skipped/);
+    }
+    finally {
+        rmSync(scratch, { recursive: true, force: true });
         await w.close();
     }
 });

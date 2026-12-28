@@ -20,6 +20,10 @@ class Worker {
     model = null;
     modelApi;
     thinking = null;
+    /** The worker's Pi launched with a session file that did not exist yet, so its initial model came from Pi's defaults. */
+    freshSession = false;
+    /** Whether Pi will load this folder's project settings, following the same trust decision as its launch arguments. */
+    settingsTrusted = false;
     /** Holds a concurrency slot: a run is starting, running, or paused on a dialog. */
     active = false;
     /** Starting up: no message may go out until the thread's model and effort are set. */
@@ -146,6 +150,8 @@ export class WorkerRunner {
         const thread = this.store.threadRow(w.threadId);
         const scratch = validateScratch(this.store, thread);
         const trust = this.trustArgs(thread.cwd, thread.worktree_json ? JSON.parse(thread.worktree_json).source : thread.cwd, scratch);
+        w.settingsTrusted = trust.trusted;
+        w.freshSession = !existsSync(thread.session_file);
         this.store.setState(`notice:${thread.id}`, trust.notice);
         const env = {
             ...workerEnv(), ...extra, PI_PROJECT_ROLE: "worker", PI_PROJECT_ID: this.store.projectId, PI_THREAD_ID: thread.id,
@@ -163,8 +169,8 @@ export class WorkerRunner {
         await w.proc.send({ type: "set_auto_retry", enabled: true });
         await w.proc.send({ type: "set_auto_compaction", enabled: true });
     }
-    /** Pi's own default model from the agent's settings, used when neither the thread nor the project names one. */
-    piDefaultModel(cwd) {
+    /** Pi's own default model from settings, honoring project settings only when Pi trusts them for this worker. */
+    piDefaultFromSettings(cwd, trusted) {
         const read = (file) => { try {
             return JSON.parse(readFileSync(file, "utf8"));
         }
@@ -172,17 +178,36 @@ export class WorkerRunner {
             return {};
         } };
         const global = read(path.join(this.core.agentDir, "settings.json"));
-        // Project settings are only loaded by Pi when the project is trusted.
-        const project = this.store.state("coordinator_trusted") === "1" ? read(path.join(cwd, ".pi", "settings.json")) : {};
+        const project = trusted ? read(path.join(cwd, ".pi", "settings.json")) : {};
         const provider = project.defaultProvider ?? global.defaultProvider;
         const model = project.defaultModel ?? global.defaultModel;
         return typeof provider === "string" && provider && typeof model === "string" && model ? `${provider}/${model}` : null;
+    }
+    piDefaultModel(cwd, trusted) {
+        return this.piDefaultFromSettings(cwd, trusted) ?? this.store.state("pi_default_model") ?? null;
     }
     async configure(w) {
         // The thread's settings may change while Pi applies them, so read them again until nothing differs.
         for (;;) {
             const thread = this.store.threadRow(w.threadId);
-            const model = thread.model ?? this.store.projectRow().default_model ?? this.piDefaultModel(thread.cwd);
+            if (w.modelApi === undefined) {
+                const state = await w.proc.send({ type: "get_state" });
+                w.modelApi = state.model?.api ?? "";
+                const actual = state.model ? `${state.model.provider}/${state.model.id}` : null;
+                if (w.model === null)
+                    w.model = actual;
+                // Before any model is applied to a new session, Pi's initial model is its default. Remember it for later resets.
+                if (w.freshSession && actual) {
+                    w.freshSession = false;
+                    if (!this.piDefaultFromSettings(thread.cwd, w.settingsTrusted) && !this.store.state("pi_default_model"))
+                        this.store.setState("pi_default_model", actual);
+                }
+            }
+            const projectDefault = this.store.projectRow().default_model;
+            const model = thread.model ?? projectDefault ?? this.piDefaultModel(thread.cwd, w.settingsTrusted);
+            if (!model && !thread.model && !projectDefault) {
+                throw new Error(`Pi's default model could not be determined for ${w.threadId}: Pi settings name no default model and this thread has no saved default. Set defaultProvider and defaultModel in Pi settings, or use /retry ${w.threadId} --model <provider/id>, or /project model <provider/id> and /retry ${w.threadId}.`);
+            }
             if (model && model !== w.model) {
                 const slash = model.indexOf("/");
                 const selected = await w.proc.send({ type: "set_model", provider: model.slice(0, slash), modelId: model.slice(slash + 1) }).catch((error) => {
@@ -193,9 +218,6 @@ export class WorkerRunner {
                 w.model = model;
                 w.modelApi = selected.api;
                 w.thinking = null;
-            }
-            else if (!model && w.modelApi === undefined) {
-                w.modelApi = (await w.proc.send({ type: "get_state" })).model?.api ?? "";
             }
             else if (thread.thinking_level !== w.thinking) {
                 await w.proc.send({ type: "set_thinking_level", level: thread.thinking_level });
@@ -219,15 +241,37 @@ export class WorkerRunner {
     /** RPC mode cannot ask about project trust, so pass on the coordinator's decision and nothing more. A worktree counts as the folder it came from. */
     trustArgs(cwd, source, scratch) {
         if (!scratch && this.store.state("coordinator_trusted") === "1" && isInside(realOrSelf(source), realOrSelf(this.store.projectRow().workspace_root)))
-            return { args: ["--approve"], notice: "" };
+            return { args: ["--approve"], notice: "", trusted: true };
         const hasSettings = existsSync(path.join(cwd, ".pi")) || existsSync(path.join(cwd, ".agents", "skills"));
-        let decided = false;
+        // Pi checks the nearest trust store entry for the worker's own cwd; with no entry it only asks or follows defaultProjectTrust.
+        let decision = null;
         try {
             const saved = JSON.parse(readFileSync(path.join(this.core.agentDir, "trust.json"), "utf8"));
-            decided = Object.keys(saved).some((folder) => isInside(realOrSelf(source), realOrSelf(folder)));
+            let current = realOrSelf(cwd);
+            for (;;) {
+                for (const [folder, value] of Object.entries(saved)) {
+                    if ((value === true || value === false) && realOrSelf(folder) === current) {
+                        decision = value;
+                        break;
+                    }
+                }
+                if (decision !== null)
+                    break;
+                const parent = path.dirname(current);
+                if (parent === current)
+                    break;
+                current = parent;
+            }
         }
         catch { }
-        return { args: [], notice: hasSettings && !decided ? "Project settings skipped: run /trust in this folder to enable them." : "" };
+        let trusted = decision === true;
+        if (decision === null) {
+            try {
+                trusted = JSON.parse(readFileSync(path.join(this.core.agentDir, "settings.json"), "utf8")).defaultProjectTrust === "always";
+            }
+            catch { }
+        }
+        return { args: [], notice: hasSettings && !trusted ? "Project settings skipped: run /trust in this folder to enable them." : "", trusted };
     }
     /** Sends every queued delivery for the thread, in creation order. Safe to call repeatedly. */
     flush(w) {
