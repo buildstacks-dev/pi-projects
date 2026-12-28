@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The coordinator can now keep a short top-level progress list with `update_progress`, separate from per-thread checklists and optionally linked to threads. It appears as a progress block at the top of the Overview pane, persists in the project's data across reloads and restarts, shows nothing when there are no items, and caps and wraps its lines in narrow or short panes so the thread list stays in view. `/project status` also shows it, and the coordinator policy says when to create and update it.
+
 - Pi Projects now requires Rex. `/project init` and `/project open` verify that Rex is installed, running, and that Pi is inside a Rex pane before starting a supervisor or binding the project; without Rex they print install/start/open steps and leave projects and their data untouched. A saved project session started outside Rex declines to rebind with the same message. README, `/project help` and the architecture notes now state that Rex is required.
 
 - Quitting Pi now closes the open project's Overview and thread panes, while the supervisor, threads and background jobs keep running. Reloading or switching sessions keeps the panes, and `/project open` brings them back. A supervisor that is unreachable does not delay quitting.

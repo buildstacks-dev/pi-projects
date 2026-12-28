@@ -152,6 +152,27 @@ export class Store {
         }
     }
     saveWakes(list) { this.setState("pending_wakes", JSON.stringify(list)); }
+    /** The coordinator's top-level progress list. Stored as a small JSON value in project_state, so it survives restarts. */
+    progress() {
+        let parsed;
+        try {
+            parsed = JSON.parse(this.state("progress") ?? "null");
+        }
+        catch {
+            parsed = null;
+        }
+        const statuses = ["done", "in_progress", "pending"];
+        const items = (Array.isArray(parsed?.items) ? parsed.items : []).flatMap((item) => item && typeof item.text === "string" && item.text.trim() && statuses.includes(item.status)
+            ? [{ status: item.status, text: String(item.text), threadId: typeof item.threadId === "string" && item.threadId ? item.threadId : null }]
+            : []);
+        const updatedAt = typeof parsed?.updatedAt === "number" && Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : null;
+        return { items, updatedAt };
+    }
+    setProgress(items) {
+        const progress = { items, updatedAt: Date.now() };
+        this.setState("progress", JSON.stringify(progress));
+        return progress;
+    }
     recordWake(threadId, title, kind, summary, at = Date.now()) {
         const list = this.pendingWakes().filter((w) => w.threadId !== threadId);
         list.push({ threadId, title, kind, summary, at });

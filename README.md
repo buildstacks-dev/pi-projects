@@ -34,6 +34,10 @@ A folder has one project, and threads run several pieces of work side by side in
 - `/project list` shows every project with its ID and folder.
 - `/project archive` sets the project aside, without deleting anything, so the folder can start a new one.
 
+## Project progress at a glance
+
+The coordinator can keep a short top-level list (pending, in progress, done) for the project with `update_progress`. It appears at the top of the Overview pane, separate from each thread's own checklist, and an item can name the thread it belongs to. It is saved with the project, so it survives reloads and restarts, and the block is hidden when there are no items. In narrow or short panes its text wraps and it shows only as many lines as fit while leaving room for the thread list.
+
 ## Manage a thread
 
 | Action | Chat | Overview | Thread tab |

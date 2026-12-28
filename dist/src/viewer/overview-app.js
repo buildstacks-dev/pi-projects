@@ -1,9 +1,10 @@
 import path from "node:path";
-import { fuzzyFilter, ScrollView, VStack } from "@earendil-works/pi-tui";
+import { fuzzyFilter, ScrollView, truncateToWidth, VStack } from "@earendil-works/pi-tui";
 import { projectPaths } from "../config/paths.js";
 import { titleFrom } from "../protocol/relay.js";
 import { BaseApp, Lines } from "./base-app.js";
-import { age, bold, cyan, dim, inverse, oneLine, red, row, size, STATE, wrap, yellow } from "./style.js";
+import { age, bold, cyan, dim, green, inverse, oneLine, red, row, size, STATE, wrap, yellow } from "./style.js";
+const CHECK = { done: green("✓"), in_progress: cyan("✱"), pending: dim("○") };
 const VIEWS = ["threads", "context", "memory"];
 const RESOLVED_SHOWN = 5;
 export class OverviewApp extends BaseApp {
@@ -115,7 +116,51 @@ export class OverviewApp extends BaseApp {
         const tabs = VIEWS.map((v) => { const name = v[0].toUpperCase() + v.slice(1); return v === this.view ? inverse(` ${name} `) : dim(` ${name} `); }).join(" ");
         const search = this.filtering || this.filter ? `${cyan("/")} ${this.filter}${this.filtering ? "▏" : dim("  Esc clears")}` : dim(`/ search ${this.view}…`);
         const model = s ? `${s.project.defaultModel ?? "Pi's default model"} · ${s.project.defaultThinking}` : "";
-        return [row(bold(`OVERVIEW · ${oneLine(s?.project.name ?? "")}`), active ? `${active} active` : "", width), row(dim("Default model"), dim(model), width), tabs, search, dim("─".repeat(width))];
+        return [row(bold(`OVERVIEW · ${oneLine(s?.project.name ?? "")}`), active ? `${active} active` : "", width), row(dim("Default model"), dim(model), width), tabs, search, ...this.renderProgress(width), dim("─".repeat(width))];
+    }
+    /**
+     * The coordinator's top-level progress block, at the top of every Overview view. Empty when there are no items.
+     * Its height is capped to leave rows for the thread list, and items wrap in narrow panes.
+     */
+    renderProgress(width) {
+        const items = this.snapshot?.progress?.items ?? [];
+        if (!items.length)
+            return [];
+        const done = items.filter((item) => item.status === "done").length;
+        const rows = this.options.terminal.rows || 40;
+        // Title, model, tabs, search and separator take 5 lines. Keep at least 3 lines for the thread list.
+        const maxLines = Math.min(12, Math.max(0, rows - 5 - this.footer.render(width).length - 3));
+        if (!maxLines)
+            return [];
+        const current = items.find((item) => item.status === "in_progress") ?? items.find((item) => item.status !== "done") ?? items[0];
+        if (maxLines === 1) {
+            const label = current.status === "done" ? dim(oneLine(current.text)) : oneLine(current.text);
+            return [truncateToWidth(`${bold("PROGRESS")} ${dim(`${done}/${items.length}`)}  ${CHECK[current.status]} ${label}${current.threadId ? dim(`  ${current.threadId}`) : ""}`, width)];
+        }
+        const lines = [row(bold("PROGRESS"), dim(`${done}/${items.length} done`), width)];
+        let shown = 0;
+        for (const item of items) {
+            const itemLines = this.progressItemLines(item, width);
+            const remaining = items.length - shown;
+            if (lines.length + itemLines.length + (remaining > 1 ? 1 : 0) > maxLines)
+                break;
+            lines.push(...itemLines);
+            shown++;
+        }
+        const more = items.length - shown;
+        if (more > 0) {
+            if (lines.length < maxLines)
+                lines.push(dim(`  … ${more} more`));
+            else
+                lines[lines.length - 1] = dim(`  … ${more + 1} more`);
+        }
+        return lines;
+    }
+    progressItemLines(item, width) {
+        const label = item.status === "done" ? dim(oneLine(item.text)) : oneLine(item.text);
+        const link = item.threadId ? dim(`  ${item.threadId}`) : "";
+        const wrapped = wrap(`${label}${link}`, Math.max(8, width - 4), "", Infinity);
+        return wrapped.map((line, index) => `${index === 0 ? `  ${CHECK[item.status]} ` : "    "}${line}`);
     }
     renderBody(width) {
         this.rows.clear();
