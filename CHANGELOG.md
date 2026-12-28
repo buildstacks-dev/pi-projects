@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Pi Projects now requires Rex. `/project init` and `/project open` verify that Rex is installed, running, and that Pi is inside a Rex pane before starting a supervisor or binding the project; without Rex they print install/start/open steps and leave projects and their data untouched. A saved project session started outside Rex declines to rebind with the same message. README, `/project help` and the architecture notes now state that Rex is required.
+
 - Quitting Pi now closes the open project's Overview and thread panes, while the supervisor, threads and background jobs keep running. Reloading or switching sessions keeps the panes, and `/project open` brings them back. A supervisor that is unreachable does not delay quitting.
 
 - The coordinator now picks a model and thinking level for each new thread to fit the work, choosing only from the models shown in its state and recording a one-line reason when it does not use the project default. A specific model or effort requested by the user takes priority, and the reason appears in the start receipt (wrapped so model, effort and reason stay visible), coordinator state and thread header. A new `askModel` option asks you about an uncertain model or effort choice and starts with the proposal after about 10 seconds without a reply; cancelling the prompt does not start the thread, and the timeout applies only to model or effort choice, never to permissions, approvals or pending questions. You can override a thread's model or effort at any time with `set_thread_model`, `/model <provider/id> [thinking level]` or `/model default` in a viewer reply box, `/retry --model` or `/newtask --model`.

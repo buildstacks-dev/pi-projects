@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { checkRuntime, hostModulesDir } from "../config/preflight.js";
-import { rexCandidates, safeLabel } from "../rex/adapter.js";
+import { RexAdapter, rexCandidates, safeLabel } from "../rex/adapter.js";
 import { connectSupervisor } from "../protocol/launch.js";
 import { VERSION } from "../protocol/wire.js";
 import { alive, type Say, sleep, until, world } from "./helpers.js";
@@ -22,6 +22,26 @@ test("platform checks", async () => {
   assert.equal(checkRuntime().ok, true);
   assert.ok(rexCandidates("darwin").every((f) => f.includes("Helpers/Rex Server.rex")), "never the GUI binary");
   assert.equal(safeLabel("--focus\u001b[31m\nx\u202e"), "focus [31m x");
+});
+
+test("Rex verification reports actionable problems", async () => {
+  assert.match((await RexAdapter.verify("chat", "")).problem!, /Rex was not found[\s\S]*install and start Rex[\s\S]*Rex pane/);
+  assert.match((await RexAdapter.verify("", "rex")).problem!, /not inside Rex[\s\S]*Rex pane/);
+  const dir = mkdtempSync(path.join(tmpdir(), "pi-projects-rexcheck-"));
+  try {
+    const script = (name: string, body: string) => {
+      const file = path.join(dir, name);
+      writeFileSync(file, `#!${process.execPath}\n${body}\n`);
+      chmodSync(file, 0o755);
+      return file;
+    };
+    const good = script("good.cjs", `const a = process.argv.slice(2); console.log(a[0] === "version" ? '{"api_revision":31}' : '{"ok":true}');`);
+    const old = script("old.cjs", `const a = process.argv.slice(2); console.log(a[0] === "version" ? '{"api_revision":30}' : '{"ok":true}');`);
+    const broken = script("broken.cjs", `console.error("Rex is not running"); process.exit(1);`);
+    assert.deepEqual(await RexAdapter.verify("chat", good), { available: true, bin: good });
+    assert.match((await RexAdapter.verify("chat", old)).problem!, /too old[\s\S]*update and start Rex[\s\S]*Rex pane/);
+    assert.match((await RexAdapter.verify("chat", broken)).problem!, /did not respond[\s\S]*start Rex[\s\S]*Rex pane/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("Pi's packages are found in both install layouts", () => {

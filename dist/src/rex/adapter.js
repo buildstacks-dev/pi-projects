@@ -37,23 +37,22 @@ export class RexAdapter {
         });
     }
     async json(args, timeout) { return JSON.parse(await this.exec(args, timeout)); }
-    static async verify(block = process.env.REX_BLOCK) {
-        const bin = findRex();
+    static async verify(block = process.env.REX_BLOCK, bin = findRex()) {
         if (!bin)
-            return { available: false, problem: `Rex was not found (looked in REX_BIN, PATH, ${rexCandidates().join(", ")}). Panes are off; use /project status.` };
+            return { available: false, problem: `Rex was not found (looked in REX_BIN, PATH, ${rexCandidates().join(", ")}). Pi Projects needs Rex: install and start Rex, then open Pi in a Rex pane.` };
         // `rex whoami` also succeeds outside Rex, so the variable is the real test.
         if (!block)
-            return { available: false, bin, problem: "This terminal is not inside Rex (REX_BLOCK is unset). Panes are off; use /project status." };
+            return { available: false, bin, problem: "This terminal is not inside Rex (REX_BLOCK is unset). Pi Projects needs Rex: start Rex and open Pi in a Rex pane." };
         const rex = new RexAdapter(bin);
         try {
             await rex.json(["whoami", "--json"], 3000);
             const revision = Number((await rex.json(["version", "--json"], 3000)).api_revision);
             if (!(revision >= MIN_REVISION))
-                return { available: false, bin, problem: `Rex is too old (API revision ${revision}, needs ${MIN_REVISION}). Panes are off; use /project status.` };
+                return { available: false, bin, problem: `Rex is too old (API revision ${revision}, needs ${MIN_REVISION}). Pi Projects needs Rex: update and start Rex, then open Pi in a Rex pane.` };
             return { available: true, bin };
         }
         catch (error) {
-            return { available: false, bin, problem: `Rex did not respond: ${error.message}. Panes are off; use /project status.` };
+            return { available: false, bin, problem: `Rex did not respond: ${error.message}. Pi Projects needs Rex: start Rex, then open Pi in a Rex pane.` };
         }
     }
     viewer(env, command) {

@@ -7,7 +7,7 @@ import { describe, test } from "node:test";
 import { IndexDb } from "../db/index-db.js";
 import { WireClient } from "../protocol/client.js";
 import { readLock } from "../protocol/launch.js";
-import { coordinator, register, sleep, until, world } from "./helpers.js";
+import { coordinator, fakeRex, register, sleep, until, world } from "./helpers.js";
 const done = { text: "ok" };
 const call = (name, args = {}) => ({ tools: [{ name, args }] });
 const worker = (ask) => (ask.turn === 0 ? call("post_update", { text: `Report from ${ask.thread}` }) : done);
@@ -32,7 +32,7 @@ describe("coordinator", { concurrency: 5 }, () => {
             assert.ok(!w.asks.at(-1).last.includes("[M"));
             await host.say("/project init Demo app");
             assert.match(host.notices.join("\n"), /Project Demo app is open/);
-            assert.ok(host.notices.some((n) => /not inside Rex|Rex was not found/.test(n)));
+            assert.ok(!host.notices.some((n) => /Pi Projects needs Rex/.test(n)), "the Rex stand-in lets init proceed");
             await host.say("hi there");
             const first = w.asks.at(-1);
             assert.match(first.last, /^hi there\n\[M001\]$/);
@@ -409,7 +409,7 @@ describe("coordinator", { concurrency: 5 }, () => {
         for (const dir of [deep, elsewhere])
             mkdirSync(dir, { recursive: true });
         const rows = () => IndexDb.use(w.projectsRoot, (db) => db.list());
-        const last = (h) => h.notices.filter((n) => !/not inside Rex/.test(n)).at(-1);
+        const last = (h) => h.notices.at(-1);
         const hosts = [];
         const start = async (cwd, answer) => { const h = await coordinator(w, { cwd, answer }); hosts.push(h); return h; };
         try {
@@ -791,45 +791,10 @@ describe("coordinator", { concurrency: 5 }, () => {
             await w.close();
         }
     });
-    const FAKE_REX = `#!${process.execPath}
-const fs = require("node:fs"), file = __dirname + "/rex-state.json", lock = file + ".lock", a = process.argv.slice(2);
-const out = (v) => console.log(typeof v === "string" ? v : JSON.stringify(v));
-const spin = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-const acquire = () => { for (;;) { try { fs.mkdirSync(lock); return; } catch (e) { if (e.code !== "EEXIST") throw e; spin(2); } } };
-const release = () => { try { fs.rmdirSync(lock); } catch {} };
-const writeState = (s) => { const tmp = file + "." + process.pid + ".tmp"; fs.writeFileSync(tmp, JSON.stringify(s)); fs.renameSync(tmp, file); };
-if (a[0] === "whoami") out({ ok: true });
-else if (a[0] === "version") out({ api_revision: 31 });
-else if (a[0] === "events") setInterval(() => {}, 1000);
-else {
-  let code = 0;
-  acquire();
-  try {
-    const s = JSON.parse(fs.readFileSync(file, "utf8"));
-    const pane = s.panes[a[0] === "block" && a[1] === "inspect" ? a[4] : a[0] === "block" && a[1] === "call" ? a[3] : a[0] === "capture" ? a[2] : s.cur];
-    let write = false;
-    if (a[0] === "split") { const win = s.panes[s.cur]?.window ?? "w0", id = "new" + ++s.n; s.panes[id] = { window: win, owner: "client:mac", front: null }; s.opened.push(id); write = true; out({ block_ids: [id], window_id: win }); }
-    else if (a[0] === "window" && a[1] === "new") { const id = "new" + ++s.n; s.panes[id] = { window: "w" + s.n, owner: "client:mac", front: null }; s.opened.push(id); write = true; out({ block_ids: [id], window_id: "w" + s.n }); }
-    else if (a[0] === "window") {}
-    else if (a[0] === "-C") { (s.shown ??= []).push(a.join(" ")); write = true; }
-    else if (a[0] === "block" && a[1] === "inspect") { if (!pane) code = 1; else out({ session_id: "s1", block: { window_id: pane.window, owner: pane.owner } }); }
-    else if (a[0] === "block" && a[1] === "close") { delete s.panes[a[4]]; write = true; }
-    else if (a[0] === "block" && a[1] === "call") { if (!pane) code = 1; else out({ foreground: pane.front }); }
-    else if (a[0] === "block" && a[1] === "focus") {}
-    else if (a[0] === "capture") out(pane?.screen ?? "");
-    else code = 1;
-    if (write) writeState(s);
-  } finally { release(); }
-  process.exit(code);
-}
-`;
     test("quitting closes project panes but keeps the supervisor; reload keeps the panes", async () => {
         const w = await world(() => done);
         register(w);
-        const bin = path.join(w.dir, "rex.cjs"), state = path.join(w.dir, "rex-state.json");
-        writeFileSync(bin, FAKE_REX);
-        chmodSync(bin, 0o755);
-        writeFileSync(state, JSON.stringify({ n: 0, opened: [], shown: [], cur: "chat", panes: { chat: { window: "w0", owner: "client:mac", front: null } } }));
+        const { bin, state } = fakeRex(w.dir);
         const read = () => JSON.parse(readFileSync(state, "utf8"));
         const extra = path.join(w.dir, "lifecycle.js");
         writeFileSync(extra, `export default (pi) => { pi.registerCommand("reload-now", { description: "test", handler: (_a, ctx) => ctx.reload() }); pi.registerCommand("quit-now", { description: "test", handler: (_a, ctx) => ctx.shutdown() }); };`);
@@ -878,10 +843,7 @@ else {
     test("an old coordinator whose lease was taken over does not close the new coordinator's panes", async () => {
         const w = await world(() => done);
         register(w);
-        const bin = path.join(w.dir, "rex.cjs"), state = path.join(w.dir, "rex-state.json");
-        writeFileSync(bin, FAKE_REX);
-        chmodSync(bin, 0o755);
-        writeFileSync(state, JSON.stringify({ n: 0, opened: [], shown: [], cur: "chat", panes: { chat: { window: "w0", owner: "client:mac", front: null } } }));
+        const { bin, state } = fakeRex(w.dir);
         const read = () => JSON.parse(readFileSync(state, "utf8"));
         const extra = path.join(w.dir, "quit.js");
         writeFileSync(extra, `export default (pi) => pi.registerCommand("quit-now", { description: "test", handler: (_a, ctx) => ctx.shutdown() });`);
@@ -994,6 +956,87 @@ else {
         }
         finally {
             await host.close();
+            await w.close();
+        }
+    });
+    test("init and open without Rex refuse clearly and leave projects and data untouched", async () => {
+        const w = await world(() => done);
+        const host = await coordinator(w, { rex: false });
+        try {
+            await host.send("/project init No Rex");
+            const said = host.notices.join("\n");
+            assert.match(said, /Pi Projects needs Rex/);
+            assert.match(said, /not inside Rex|install and start Rex/);
+            assert.match(said, /Rex pane/);
+            assert.doesNotMatch(said, /Project No Rex is open/);
+            assert.deepEqual(readdirSync(w.projectsRoot).filter((n) => n.startsWith("P-")), [w.projectId], "no project folder was created");
+            assert.deepEqual(IndexDb.use(w.projectsRoot, (db) => db.byWorkspace(w.workspace)), [], "no project was registered for the folder");
+            await host.say("hello without a project");
+            assert.ok(!w.asks.at(-1).tools.includes("start_task"), "coordinator tools stay off");
+            assert.ok(!/\[M\d+\]$/.test(w.asks.at(-1).last), "messages are not tagged");
+            register(w);
+            const before = IndexDb.use(w.projectsRoot, (db) => db.get(w.projectId));
+            await host.send("/project open Test");
+            assert.match(host.notices.at(-1), /Pi Projects needs Rex/);
+            assert.doesNotMatch(host.notices.at(-1), /Project Test is open/);
+            assert.equal(IndexDb.use(w.projectsRoot, (db) => db.leaseHolder(w.projectId)) ?? null, null, "no lease was taken");
+            assert.deepEqual(IndexDb.use(w.projectsRoot, (db) => db.get(w.projectId)), before, "the project row is unchanged");
+            await host.say("still no project");
+            assert.ok(!w.asks.at(-1).tools.includes("start_task"));
+            assert.ok(!/\[M\d+\]$/.test(w.asks.at(-1).last));
+            const archived = (IndexDb.use(w.projectsRoot, (db) => db.archive(w.projectId)), IndexDb.use(w.projectsRoot, (db) => db.get(w.projectId)));
+            await host.send("/project open Test");
+            assert.match(host.notices.at(-1), /Pi Projects needs Rex/);
+            assert.deepEqual(IndexDb.use(w.projectsRoot, (db) => db.get(w.projectId)), archived, "an archived project stays archived");
+        }
+        finally {
+            await host.close();
+            await w.close();
+        }
+    });
+    test("init refuses an old Rex without creating a project", async () => {
+        const w = await world(() => done);
+        const old = path.join(w.dir, "old-rex.cjs");
+        writeFileSync(old, `#!${process.execPath}\nconst a = process.argv.slice(2); console.log(a[0] === "version" ? '{"api_revision":30}' : '{"ok":true}');`);
+        chmodSync(old, 0o755);
+        const host = await coordinator(w, { env: { REX_BIN: old, REX_BLOCK: "chat" } });
+        try {
+            await host.send("/project init Too Old");
+            const said = host.notices.join("\n");
+            assert.match(said, /Rex is too old/);
+            assert.match(said, /update and start Rex/);
+            assert.match(said, /Rex pane/);
+            assert.deepEqual(readdirSync(w.projectsRoot).filter((n) => n.startsWith("P-")), [w.projectId], "no project folder was created");
+            assert.deepEqual(IndexDb.use(w.projectsRoot, (db) => db.byWorkspace(w.workspace)), []);
+        }
+        finally {
+            await host.close();
+            await w.close();
+        }
+    });
+    test("a saved session started outside Rex declines to rebind without touching project data", async () => {
+        const w = await world(() => done);
+        register(w);
+        const first = await coordinator(w);
+        let outside;
+        try {
+            await first.send("/project open Test");
+            await until("project open", () => first.notices.some((n) => /Project Test is open/.test(n)));
+            const session = first.sessionFile;
+            await first.close();
+            const before = IndexDb.use(w.projectsRoot, (db) => db.get(w.projectId));
+            assert.ok(before?.coordinator_session_file, "the saved session is still tied to the project");
+            outside = await coordinator(w, { session, rex: false });
+            await until("the Rex refusal", () => outside.notices.some((n) => /Pi Projects needs Rex/.test(n)), 10_000);
+            assert.match(outside.notices.join("\n"), /Rex pane/);
+            assert.deepEqual(IndexDb.use(w.projectsRoot, (db) => db.get(w.projectId)), before, "the saved session did not change the project row");
+            await outside.say("hello after a refused rebind");
+            assert.ok(!w.asks.at(-1).tools.includes("start_task"), "no coordinator tools were activated");
+            assert.ok(!/\[M\d+\]$/.test(w.asks.at(-1).last), "messages are not tagged");
+        }
+        finally {
+            await outside?.close();
+            await first.close();
             await w.close();
         }
     });

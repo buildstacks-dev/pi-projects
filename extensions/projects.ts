@@ -98,7 +98,7 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
         const early: DurableEvent[] = [];
         client.onEvent = (event) => early.push(event);
         const hello = await client.hello({
-          role: "coordinator", projectId: b.projectId, scope: "project", rexBlock: b.rex.available ? process.env.REX_BLOCK : undefined, rexBin,
+          role: "coordinator", projectId: b.projectId, scope: "project", rexBlock: process.env.REX_BLOCK, rexBin,
           version: VERSION, installed, pid: process.pid, projectTrusted: b.ctx.isProjectTrusted(),
         });
         if (b.disposed) { client.close(); return; }
@@ -172,8 +172,17 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     return b.refreshing;
   }
 
-  async function bind(ctx: ExtensionContext, projectId: string): Promise<boolean> {
-    const { IndexDb, RexAdapter } = await load();
+  /** Pi Projects requires Rex; refuse before the supervisor starts or the project is bound. */
+  async function requireRex(ctx: ExtensionContext): Promise<RexCheck> {
+    const { RexAdapter } = await load();
+    const rex = await RexAdapter.verify();
+    if (!rex.available) notify(ctx, rex.problem ?? "Pi Projects needs Rex: install and start Rex, then open Pi in a Rex pane.", "error");
+    return rex;
+  }
+  async function bind(ctx: ExtensionContext, projectId: string, rex?: RexCheck): Promise<boolean> {
+    const { IndexDb } = await load();
+    const check = rex ?? await requireRex(ctx);
+    if (!check.available) return false;
     const file = ctx.sessionManager.getSessionFile();
     if (!file) { notify(ctx, "This conversation is not saved, so it cannot hold a project. Start Pi without --no-session.", "error"); return false; }
     const holder = IndexDb.use(projectsRoot, (db) => db.leaseHolder(projectId));
@@ -181,9 +190,10 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     unbind(false);
     const b = bound = new Binding(projectId, ctx);
     IndexDb.use(projectsRoot, (db) => db.acquire(projectId, file));
-    b.rex = await RexAdapter.verify();
+    b.rex = check;
     if (b.disposed) return false;
     try { await link(b); } catch (error) {
+      if (b.disposed) return false;
       notify(ctx, (error as Error).message, "error");
       reconnect(b, 2000);
     }
@@ -193,8 +203,9 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
       b.tui = tui;
       return { invalidate() {}, render: (width: number) => [truncateToWidth(theme.fg("dim", statusLine(b)), width)] };
     });
-    if (!b.rex.available) notify(ctx, b.rex.problem ?? "Rex is not available.", "warning");
-    else b.client?.request("open_rex_view", { scope: "overview", focus: false }, 30_000).catch((error: Error) => notify(ctx, `The Overview pane did not open: ${error.message}`, "warning"));
+    b.client?.request("open_rex_view", { scope: "overview", focus: false }, 30_000).catch((error: Error) => {
+      if (!b.disposed) notify(ctx, `The Overview pane did not open: ${error.message}`, "warning");
+    });
     return true;
   }
   function unbind(deactivate: boolean): void {
@@ -698,12 +709,14 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
 
   async function init(name: string, ctx: ExtensionCommandContext): Promise<void> {
     if (bound) throw new Error(`This conversation already holds ${bound.snapshot?.project.name ?? "a project"}. Use /project close first, or /new.`);
+    const rex = await requireRex(ctx);
+    if (!rex.available) return;
     if (!resolvePiBin(agentDir)) throw new Error("The pi command was not found, so workers cannot start. Set PI_BIN to its path.");
     const { IndexDb, Store } = await load();
     const root = realOrSelf(ctx.cwd);
     const openExisting = async (row: IndexRow) => {
       notify(ctx, `This folder already has a project, ${row.name}, so that one opens. To start fresh, use /project archive and then /project init.`);
-      await finishOpen(ctx, row);
+      await finishOpen(ctx, row, rex);
     };
     const existing = IndexDb.use(projectsRoot, (db) => db.byWorkspace(root));
     if (existing.length) {
@@ -726,12 +739,14 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
       return openExisting(taken);
     }
     const rows = IndexDb.use(projectsRoot, (db) => db.list());
-    await finishOpen(ctx, rows.find((p) => p.project_id === id)!);
+    await finishOpen(ctx, rows.find((p) => p.project_id === id)!, rex);
     const near = rows.filter((p) => !p.archived_at && p.project_id !== id && (isInside(root, p.workspace_root) || isInside(p.workspace_root, root)));
     if (near.length) notify(ctx, `This folder overlaps with ${near.slice(0, 3).map((p) => `${p.name} (${p.workspace_root})`).join(", ")}${near.length > 3 ? ` and ${near.length - 3} more` : ""}. Threads in both can change the same files.`, "warning");
   }
-  async function finishOpen(ctx: ExtensionCommandContext, row: IndexRow): Promise<void> {
+  async function finishOpen(ctx: ExtensionCommandContext, row: IndexRow, rex?: RexCheck): Promise<void> {
     const { IndexDb } = await load();
+    const check = rex ?? await requireRex(ctx);
+    if (!check.available) return;
     const elsewhere = row.workspace_root !== realOrSelf(ctx.cwd);
     if (elsewhere) { // Check what can be checked before anything changes.
       if (!existsSync(row.workspace_root)) throw new Error(`${row.name} works in ${row.workspace_root}, which does not exist now.`);
@@ -746,7 +761,7 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     if (bound && bound.projectId !== row.project_id) await bound.client?.request("close_overview", {}, 2000).catch(() => {});
     if (elsewhere) return moveTo(ctx, row);
     if (bound) { const old = bound.projectId; unbind(false); IndexDb.use(projectsRoot, (db) => db.release(old)); }
-    if (await bind(ctx, row.project_id)) announce(ctx, row, !!bound?.client);
+    if (await bind(ctx, row.project_id, check)) announce(ctx, row, !!bound?.client);
   }
   function announce(ctx: ExtensionContext, row: IndexRow, running: boolean, moved = ""): void {
     if (!running) notify(ctx, `Project ${row.name} is saved, but its supervisor is not running yet. Pi keeps trying in the background.${moved}`, "warning");
@@ -803,6 +818,8 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
       "", "Open one with /project open <name or id>. Pi moves to its folder.", `Stored in ${projectsRoot}`].join("\n"));
   }
   async function open(query: string, ctx: ExtensionCommandContext): Promise<void> {
+    const rex = await requireRex(ctx);
+    if (!rex.available) return;
     const { IndexDb } = await load();
     const all = IndexDb.use(projectsRoot, (db) => db.list());
     const active = all.filter((p) => !p.archived_at);
@@ -831,7 +848,7 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     const project = matches.length > 1 ? await pick(ctx, title, matches) : matches[0];
     if (!project) return;
     if (bound?.projectId === project.project_id && project.workspace_root === realOrSelf(ctx.cwd)) { notify(ctx, "That project is already open here."); return; }
-    await finishOpen(ctx, project);
+    await finishOpen(ctx, project, rex);
   }
   /** Stops the project's workers and leaves it. Archiving also frees its folder for a new project. */
   async function close(ctx: ExtensionCommandContext, archive = false): Promise<void> {
