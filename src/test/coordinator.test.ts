@@ -102,6 +102,119 @@ test("finished and self-resolved threads wake the coordinator once per batch", a
   } finally { await host.close(); await w.close(); }
 });
 
+test("a finished wake is dropped if the thread is resolved or starts another run before the timer fires", async () => {
+  const w = await world((ask) => {
+    if (ask.thread === "coordinator") return done;
+    if (ask.last.includes("next round")) return { ...call("post_update", { text: "Second report" }), delayMs: 2200 };
+    if (ask.last.includes("<task")) return call("post_update", { text: "First report" });
+    return done;
+  });
+  register(w);
+  const host = await coordinator(w);
+  const turns = () => w.asks.filter((a) => a.thread === "coordinator").length;
+  try {
+    await host.send("/project open Test");
+    await host.send("/newtask Resolve me");
+    await w.state("T01", "idle");
+    await until("the first report", async () => (await host.entries("pi-projects-report")).length === 1);
+    await w.client.request("resolve_task", { threadId: "T01", resolved: true });
+    await w.state("T01", "resolved");
+    await sleep(1900);
+    assert.equal(turns(), 0, "resolving before the timer fires cancels the stale wake");
+    assert.equal((await w.snapshot()).pendingWakes.length, 0);
+
+    await host.send("/newtask Run again");
+    await w.state("T02", "idle");
+    await until("the second thread report", async () => (await host.entries("pi-projects-report")).length === 2);
+    await host.send("@T02 next round");
+    await sleep(1800);
+    assert.equal(turns(), 0, "starting another run supersedes the stale idle wake");
+    await until("the wake from the latest run", () => turns() > 0, 15_000);
+    const wake = w.asks.filter((a) => a.thread === "coordinator").at(-1)!;
+    assert.equal((wake.all.match(/\[T02 · Run again\] finished with a report and is idle/g) ?? []).length, 1, "the thread is listed once, not once per run");
+    assert.match(wake.all, /Second report/);
+    await sleep(1700);
+    assert.equal(turns(), 1, "only the latest finish wakes the coordinator");
+  } finally { await host.close(); await w.close(); }
+});
+
+test("a report delivered before a delayed finish still wakes after a reconnect", async () => {
+  const w = await world((ask) => {
+    if (ask.thread === "coordinator") return done;
+    if (ask.lastRole === "tool") return { ...done, delayMs: 5000 };
+    if (ask.last.includes("<task")) return call("post_update", { text: "Early report" });
+    return done;
+  });
+  register(w);
+  let host = await coordinator(w);
+  const turns = () => w.asks.filter((a) => a.thread === "coordinator").length;
+  try {
+    await host.send("/project open Test");
+    await host.say("Ready?");
+    const before = turns();
+    await host.send("/newtask Long report");
+    await until("the report card", async () => (await host.entries("pi-projects-report")).length === 1);
+    await sleep(450); // the report event is acked (200ms) while the final answer is still pending
+    assert.equal((await w.thread("T01")).thread.state, "running");
+    const session = host.sessionFile;
+    await host.close();
+    host = await coordinator(w, { session });
+    await w.state("T01", "idle", 15_000);
+    await until("the wake after reconnect", () => turns() > before, 10_000);
+    const wake = w.asks.filter((a) => a.thread === "coordinator").at(-1)!;
+    assert.match(wake.all, /\[T01 · Long report\] finished with a report and is idle/);
+    const cards = await host.entries("pi-projects-report");
+    assert.equal(cards.filter((e) => /Early report/.test(e.content)).length, 1, "the report card is not duplicated");
+    await sleep(500);
+    assert.equal(turns(), before + 1, "the coordinator is woken once");
+  } finally { await host.close(); await w.close(); }
+});
+
+test("a wake and self-resolve card survive a reload shortly after the thread finishes", async () => {
+  const w = await world((ask) => {
+    if (ask.thread === "coordinator") return done;
+    if (ask.all.includes("Self resolve")) return call("resolve_self", { summary: "Resolved after checks" });
+    if (ask.last.includes("<task")) return call("post_update", { text: "Ready report" });
+    return done;
+  });
+  register(w);
+  let host = await coordinator(w);
+  const turns = () => w.asks.filter((a) => a.thread === "coordinator").length;
+  try {
+    await host.send("/project open Test");
+    await host.say("Ready?");
+    await host.send("/newtask Report task");
+    await until("the report card", async () => (await host.entries("pi-projects-report")).length === 1);
+    await w.state("T01", "idle");
+    await sleep(420); // idle event is acked (200ms), while the 1.5s wake timer is still pending
+    const session = host.sessionFile;
+    await host.close();
+    host = await coordinator(w, { session });
+    await until("the recovered wake", () => turns() > 1, 10_000);
+    let wake = w.asks.filter((a) => a.thread === "coordinator").at(-1)!;
+    assert.match(wake.all, /\[T01 · Report task\] finished with a report and is idle/);
+    assert.equal((await host.entries("pi-projects-report")).filter((e) => /Ready report/.test(e.content)).length, 1, "the report card is shown once after reload");
+    assert.equal((await w.snapshot()).pendingWakes.length, 0, "the delivered wake is cleared");
+    await sleep(1800);
+    assert.equal(turns(), 2, "no duplicate wake after reload");
+
+    await host.send("/newtask Self resolve");
+    await until("the self-resolve card", async () => (await host.entries("pi-projects-report")).some((e) => e.details.kind === "resolved"));
+    await w.state("T02", "resolved");
+    await sleep(420); // resolved event is acked, while its wake is still pending
+    const session2 = host.sessionFile;
+    await host.close();
+    host = await coordinator(w, { session: session2 });
+    await until("the recovered self-resolve wake", () => turns() > 2, 10_000);
+    wake = w.asks.filter((a) => a.thread === "coordinator").at(-1)!;
+    assert.match(wake.all, /\[T02 · Self resolve\] resolved itself: Resolved after checks/);
+    assert.equal((await host.entries("pi-projects-report")).filter((e) => e.details.kind === "resolved").length, 1, "the self-resolve card is preserved once");
+    assert.equal((await w.snapshot()).pendingWakes.length, 0, "the self-resolve wake is cleared after delivery");
+    await sleep(1800);
+    assert.equal(turns(), 3, "one wake for the self-resolve after reload");
+  } finally { await host.close(); await w.close(); }
+});
+
 test("a relative data folder works, and a supervisor that cannot start says why", async () => {
   const w = await world((ask) => (ask.thread === "coordinator" ? done : worker(ask)));
   const host = await coordinator(w, { env: { PI_PROJECTS_ROOT: "try-here" } });

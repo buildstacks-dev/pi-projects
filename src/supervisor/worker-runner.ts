@@ -294,6 +294,7 @@ export class WorkerRunner {
     }
     w.active = false;
     w.idleSince = Date.now();
+    const settledRun = w.runId;
     const resolved = this.store.tx(() => {
       const failure = this.finish(w, aborted, stats);
       const thread = this.store.threadRow(w.threadId)!;
@@ -302,7 +303,10 @@ export class WorkerRunner {
       if (failure) this.store.setThreadState(w.threadId, aborted ? "interrupted" : "failed", { error: failure });
       else if (queued) this.store.setThreadState(w.threadId, "queued");
       else if (this.store.pendingDecisions(w.threadId).length) this.store.setThreadState(w.threadId, "waiting_user");
-      else this.store.setThreadState(w.threadId, "idle");
+      else {
+        const reportDelivered = !!settledRun && !!this.store.get("SELECT 1 AS x FROM worker_updates WHERE thread_id=? AND run_id=? AND notified_chat=1 LIMIT 1", w.threadId, settledRun);
+        this.store.setThreadState(w.threadId, "idle", { reportDelivered });
+      }
       // Pi has settled, so anything accepted but never shown to the model is no longer in its queue.
       this.store.run("UPDATE deliveries SET status='queued' WHERE thread_id=? AND status='accepted'", w.threadId);
       return false;

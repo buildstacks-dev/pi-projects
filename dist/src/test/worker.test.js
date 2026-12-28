@@ -19,7 +19,7 @@ describe("workers", { concurrency: 6 }, () => {
             status: "pending", outcome: null, answer: null, createdAt: 0,
         });
         const snapshot = {
-            seq: 1, version: "0", coordinatorAttached: true, rexAvailable: false, memory: [], artifacts: [], deliveries: [],
+            seq: 1, version: "0", coordinatorAttached: true, rexAvailable: false, memory: [], artifacts: [], deliveries: [], pendingWakes: [],
             project: { id: "P-test0001", name: "Test", goal: "", workspaceRoot: "/work", allowedRoots: [], defaultModel: null, defaultThinking: "low", maxConcurrentWorkers: 2, dir: "/data" },
             threads: [
                 thread("T01", "Ask", "waiting_user", { reportDelivered: true }),

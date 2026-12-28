@@ -59,9 +59,11 @@ export interface DeliveryView {
   id: string; threadId: string; origin: string; status: DeliveryStatus; citedMessageIds: string[]; reactions: string[];
 }
 export interface MemoryView { slug: string; title: string; path: string; updatedAt: number }
+export interface WakeView { threadId: string; title: string; kind: "finished" | "resolved"; summary: string | null; at: number }
 export interface Snapshot {
   seq: number; version: string; project: ProjectView; threads: ThreadView[]; decisions: DecisionView[];
   artifacts: ArtifactView[]; jobs: JobView[]; deliveries: DeliveryView[]; memory: MemoryView[];
+  pendingWakes: WakeView[];
   rexAvailable: boolean; coordinatorAttached: boolean;
 }
 export interface TimelineItem { at: number; kind: string; id: string; [key: string]: unknown }
