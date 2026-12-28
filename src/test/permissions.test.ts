@@ -115,6 +115,9 @@ test("plain approvals ignore persistent scopes and contradictory decorated label
   assert.throws(() => dialogResponse(select("permission", ["Allow once [allow always]", "Deny"]), "approved", "Allow once [allow always]"), { code: "BAD_REQUEST" });
   assert.throws(() => dialogResponse(select("permission", ["Allow once [allow always]", "Deny"]), "approved", "allow once"), { code: "BAD_REQUEST" });
   assert.deepEqual(dialogResponse(decorated, "approved", "2. Allow once [allow once]"), { value: "2. Allow once [allow once]" });
+  const pair = select("permission", ["Allow once", "Reject once"]);
+  assert.deepEqual(dialogResponse(pair, "answered", "allow once"), { value: "Allow once" });
+  assert.throws(() => dialogResponse(pair, "answered", "once"), { code: "BAD_REQUEST" }, "a bare scope word does not pick between opposing options");
 });
 
 test("a plain approval in project chat answers the only open permission with the narrowest allow option; negations and mixed replies do not", async () => {
@@ -178,6 +181,100 @@ test("binding uses the questions open when the user wrote the message, not when 
   } finally { await w.close(); }
 });
 
+test("a typed dialog binding cannot override or be reused across questions", async () => {
+  const w = await world((ask) => {
+    if (ask.last.includes("Brief for tool")) return ask.lastRole === "user" ? call("request_decision", { question: "Ship it?" }) : done;
+    if (ask.lastRole === "user") return call("bash", { command: `true ${/Brief for (\w+)/.exec(ask.all)?.[1] ?? "x"}` });
+    if (ask.lastRole === "tool" && !ask.last.startsWith("Posted")) return call("post_update", { text: "done" });
+    return done;
+  }, gate(`const cmd = String(e.input?.command ?? "");
+    if (cmd.includes("select")) { if ((await ctx.ui.select("Run it?", ["Allow once", "Deny"])) !== "Allow once") return { block: true }; }
+    else if ((await ctx.ui.confirm("Run it?", cmd)) !== true) return { block: true };`));
+  try {
+    const c1 = await w.start("confirm1"), c2 = await w.start("confirm2");
+    const t1 = await w.start("tool1"), t2 = await w.start("tool2");
+    const s1 = await w.start("select1"), s2 = await w.start("select2");
+    for (const id of [c1, c2, t1, t2, s1, s2]) await w.state(id, "waiting_user");
+    const decisions = (await w.snapshot()).decisions;
+    for (const [firstThread, secondThread, outcome, answer] of [
+      [c1, c2, "approved", "yes"], [t1, t2, "approved", "yes"], [s1, s2, "approved", "Allow once"],
+    ] as const) {
+      const first = decisions.find((d) => d.threadId === firstThread)!;
+      const second = decisions.find((d) => d.threadId === secondThread)!;
+      const { messageId } = await w.client.request("decision_text", { decisionId: first.id, text: `yes ${secondThread}` });
+      for (const decision of [first, second]) {
+        await assert.rejects(w.client.request("answer_decision", { decisionId: decision.id, userMessageId: messageId, outcome, answer }), { code: "NEEDS_CONFIRM" }, decision.id);
+      }
+    }
+    assert.equal((await w.snapshot()).decisions.length, 6, "no conflicting typed binding approved anything");
+  } finally { await w.close(); }
+});
+
+test("plain yes never widens to broad permission scopes through the supervisor; explicit labels still work", async () => {
+  const sets: Record<string, { options: string[]; allowed: string }> = {
+    project: { options: ["Allow for this project", "Deny"], allowed: "Allow for this project" },
+    future: { options: ["Allow all future commands", "Deny"], allowed: "Allow all future commands" },
+    hours: { options: ["Allow for 24 hours", "Deny"], allowed: "Allow for 24 hours" },
+    bracket: { options: ["Allow [allow_project]", "Deny"], allowed: "Allow [allow_project]" },
+    remember: { options: ["Allow once and remember my choice", "Allow once", "Deny"], allowed: "Allow once" },
+    proceed: { options: ["Proceed [allow always]", "Deny"], allowed: "Proceed [allow always]" },
+    explicit: { options: ["Allow once", "Allow for this session", "Reject once"], allowed: "Allow once" },
+    numbered: { options: ["1. Allow once [allow once]", "2. Reject once [reject once]"], allowed: "1. Allow once [allow once]" },
+  };
+  const w = await world((ask) => {
+    if (ask.lastRole === "user") return call("bash", { command: `true ${/Brief for (\w+)/.exec(ask.all)?.[1] ?? "x"}` });
+    if (ask.lastRole === "tool" && !ask.last.startsWith("Posted")) return call("post_update", { text: "done" });
+    return done;
+  }, gate(`const sets = ${JSON.stringify(sets)}; const key = String(e.input?.command ?? "").split(" ")[1]; const set = sets[key];
+    if (!set) return; const chosen = await ctx.ui.select("Run " + key + "?", set.options); if (chosen !== set.allowed) return { block: true, reason: "chose " + chosen };`));
+  try {
+    for (const key of ["project", "future", "hours", "bracket", "proceed"]) {
+      const id = await w.start(key);
+      await w.state(id, "waiting_user");
+      const decision = (await w.snapshot()).decisions[0]!;
+      const error = await w.client.request("answer_decision", { decisionId: decision.id, userMessageId: await w.ask("yes"), outcome: "approved", answer: sets[key]!.allowed }).then(() => undefined, (e) => e);
+      assert.equal(error?.code, "BAD_REQUEST", key);
+      assert.ok(error.message.includes(sets[key]!.options.join(" | ")), key);
+      assert.equal((await w.snapshot()).decisions.length, 1, key);
+      await w.client.request("answer_decision", { decisionId: decision.id, userMessageId: await w.ask("no"), outcome: "declined", answer: "no", confirmed: true });
+      await w.state(id, "idle");
+    }
+    const remember = await w.start("remember");
+    await w.state(remember, "waiting_user");
+    const rememberDecision = (await w.snapshot()).decisions[0]!;
+    await w.client.request("answer_decision", { decisionId: rememberDecision.id, userMessageId: await w.ask("yes"), outcome: "approved", answer: sets.remember!.options[0] });
+    assert.equal(JSON.parse(w.store((s) => s.get("SELECT answer_json FROM decisions WHERE id=?", rememberDecision.id)!.answer_json)), "Allow once");
+    await w.state(remember, "idle");
+    for (const [key, text] of [["explicit", null], ["numbered", "allow once"]] as const) {
+      const id = await w.start(key);
+      await w.state(id, "waiting_user");
+      const decision = (await w.snapshot()).decisions[0]!;
+      await w.client.request("answer_decision", { decisionId: decision.id, userMessageId: await w.ask(text ?? `${id}: Allow once`), outcome: "answered", answer: "Allow once" });
+      assert.equal(JSON.parse(w.store((s) => s.get("SELECT answer_json FROM decisions WHERE id=?", decision.id)!.answer_json)), sets[key]!.allowed, key);
+      await w.state(id, "idle");
+    }
+  } finally { await w.close(); }
+});
+
+test("a permission-style request_decision cannot widen a bare yes", async () => {
+  const w = await world((ask) => {
+    if (ask.last.includes("<decision-answer")) return call("post_update", { text: "seen" });
+    if (ask.lastRole === "user") return call("request_decision", {
+      question: "Allow it?", options: [{ id: "a", label: "Allow once" }, { id: "b", label: "Allow for this session" }, { id: "c", label: "Deny" }],
+    });
+    return done;
+  });
+  try {
+    const id = await w.start("Ask");
+    await w.state(id, "waiting_user");
+    const decision = (await w.snapshot()).decisions[0]!;
+    await w.client.request("answer_decision", { decisionId: decision.id, userMessageId: await w.ask("yes"), outcome: "approved", answer: "Allow for this session" });
+    const seen = await until("the decision answer", () => w.asks.find((a) => a.thread === id && a.last.includes("<decision-answer")));
+    assert.match(seen.last, /<answer>\s*Allow once\s*<\/answer>/);
+    assert.doesNotMatch(seen.last, /Allow for this session/);
+  } finally { await w.close(); }
+});
+
 test("confirmation shows the exact option it submits, and a vague yes never widens to persistent scope", async () => {
   const w = await world(runs("touch ran.txt"),
     gate(`const chosen = await ctx.ui.select("Run it?", ["Allow once", "Allow for this session", "Deny"]); if (chosen !== "Allow for this session") return { block: true, reason: "chose " + chosen };`));
@@ -202,8 +299,11 @@ test("confirmation shows the exact option it submits, and a vague yes never wide
     await narrow.state(id, "waiting_user");
     const decision = (await narrow.snapshot()).decisions[0]!;
     const body = { decisionId: decision.id, userMessageId: await narrow.ask("yes"), outcome: "approved", answer: "Allow for this session" };
-    await assert.rejects(narrow.client.request("answer_decision", body), { code: "NEEDS_CONFIRM" });
-    await assert.rejects(narrow.client.request("answer_decision", { ...body, confirmed: true }), { code: "NEEDS_CONFIRM" });
+    for (const request of [body, { ...body, confirmed: true }]) {
+      const error = await narrow.client.request("answer_decision", request).then(() => undefined, (e) => e);
+      assert.equal(error?.code, "BAD_REQUEST");
+      assert.match(error.message, /Allow for this session \| Deny/, "the error names the options to ask about");
+    }
     assert.equal((await narrow.snapshot()).decisions.length, 1, "no persistent option was submitted");
   } finally { await narrow.close(); }
 });
@@ -216,8 +316,9 @@ test("arbitrary options are not submitted without the user's own words", async (
     await w.state(id, "waiting_user");
     const decision = (await w.snapshot()).decisions[0]!;
     const body = { decisionId: decision.id, userMessageId: await w.ask("no, wait"), outcome: "answered", answer: "Proceed for this project" };
-    await assert.rejects(w.client.request("answer_decision", body), { code: "NEEDS_CONFIRM" });
-    await assert.rejects(w.client.request("answer_decision", { ...body, confirmed: true }), { code: "NEEDS_CONFIRM" });
+    const error = await w.client.request("answer_decision", body).then(() => undefined, (e) => e);
+    assert.equal(error?.code, "NEEDS_CONFIRM");
+    assert.match(error.data.title, /answer "Allow once"/, "confirmation shows the exact safe option, not the coordinator's arbitrary one");
     assert.equal((await w.snapshot()).decisions.length, 1);
     await w.client.request("answer_decision", { decisionId: decision.id, userMessageId: await w.ask("Proceed for this project"), outcome: "answered", answer: "Proceed for this project" });
     assert.equal(JSON.parse(w.store((s) => s.get("SELECT answer_json FROM decisions WHERE id=?", decision.id)!.answer_json)), "Proceed for this project");
