@@ -30,7 +30,7 @@ interface Client {
 
 const COORDINATOR_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "record_chat_message", "start_task", "route_message", "reply_thread",
   "answer_decision", "decision_text", "stop_task", "retry_task", "set_thread_model", "resolve_task", "inspect_task", "list_tasks", "list_messages", "stop_job", "job_output",
-  "attach_context", "pin_artifact", "update_memory", "open_rex_view", "close_overview", "ack_events", "set_project", "shutdown", "check_worktree", "init_repo", "finish_worktree", "write_logs"]);
+  "attach_context", "pin_artifact", "update_memory", "open_rex_view", "close_overview", "ack_events", "ack_wakes", "set_project", "shutdown", "check_worktree", "init_repo", "finish_worktree", "write_logs"]);
 const WORKER_OPS = new Set(["worker_checklist", "worker_post", "worker_decision", "worker_react", "worker_list_peers", "worker_peer_send",
   "worker_publish_artifact", "worker_resolve", "worker_no_reply", "worker_close_decision", "worker_update_memory", "worker_start_job", "worker_list_jobs",
   "worker_job_output", "worker_stop_job", "worker_dialog", "worker_unshowable", "worker_screen", "get_worker_context"]);
@@ -262,6 +262,7 @@ export class Daemon {
       decisions: store.pendingDecisions().map((d) => store.decisionView(d)),
       artifacts: store.latestArtifacts().map((a) => store.artifactView(a, this.paths.objects)),
       jobs: this.jobs.running().map((j) => store.jobView(j)), deliveries: store.deliveryViews(), memory: listMemory(this.paths),
+      pendingWakes: store.pendingWakes(),
       rexAvailable: this.rex.available, coordinatorAttached: [...this.clients].some((c) => c.role === "coordinator"),
     };
   }
@@ -310,6 +311,13 @@ export class Daemon {
       case "ack_events": {
         if (role === "coordinator" && Number(b.seq) > Number(store.state("coordinator_seq") ?? 0)) store.tx(() => store.setState("coordinator_seq", String(Number(b.seq))));
         return {};
+      }
+      case "ack_wakes": {
+        const wakes = Array.isArray(b.wakes)
+          ? b.wakes.map((w: Row) => ({ threadId: String(w.threadId ?? ""), at: Number.isFinite(Number(w.at)) ? Number(w.at) : null }))
+          : Array.isArray(b.threadIds) ? b.threadIds.map((id: unknown) => ({ threadId: String(id), at: null })) : [];
+        store.tx(() => store.clearWakes(wakes));
+        return { cleared: wakes };
       }
       case "record_chat_message": {
         if (!["user", "coordinator"].includes(b.author)) throw new WireError("BAD_REQUEST", "Unknown author");
@@ -528,7 +536,9 @@ export class Daemon {
     if (work) store.after(() => this.worktrees.dropUnused(thread.id));
     for (const d of store.pendingDecisions(thread.id)) this.router.cancelDecision(d.id);
     store.setThreadState(thread.id, "resolved");
-    store.emit("thread_resolved", thread.id, { title: thread.title, summary, by });
+    const wakeAt = Date.now();
+    if (self) store.recordWake(thread.id, thread.title, "resolved", summary?.slice(0, 400) ?? null, wakeAt);
+    store.emit("thread_resolved", thread.id, { title: thread.title, summary, by, wakeAt: self ? wakeAt : null });
     // A worker that resolved itself finishes its turn first; settling then ends the process.
     if (!self) store.after(() => { void this.runner.stop(thread.id, "resolved"); });
     return { threadId: thread.id, title: thread.title, state: "resolved" };

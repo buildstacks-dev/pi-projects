@@ -135,7 +135,39 @@ export class Store {
             return;
         const now = Date.now();
         this.run("UPDATE threads SET state=?, rev=rev+1, last_error=?, last_activity_at=?, resolved_at=? WHERE id=?", state, extra.error === undefined ? (["failed", "interrupted"].includes(state) ? row.last_error : null) : extra.error, now, state === "resolved" ? now : null, id);
-        this.emit("thread_state_changed", id, { state, from: row.state, title: row.title, error: extra.error ?? null });
+        // State changes make an earlier wake stale; a fresh idle finish with a delivered report records its own.
+        this.clearWake(id);
+        const wakeAt = state === "idle" && extra.reportDelivered === true ? now : null;
+        if (wakeAt !== null)
+            this.recordWake(id, row.title, "finished", null, wakeAt);
+        this.emit("thread_state_changed", id, { state, from: row.state, title: row.title, error: extra.error ?? null, reportDelivered: extra.reportDelivered === true, wakeAt });
+    }
+    pendingWakes() {
+        try {
+            const parsed = JSON.parse(this.state("pending_wakes") ?? "[]");
+            return Array.isArray(parsed) ? parsed : [];
+        }
+        catch {
+            return [];
+        }
+    }
+    saveWakes(list) { this.setState("pending_wakes", JSON.stringify(list)); }
+    recordWake(threadId, title, kind, summary, at = Date.now()) {
+        const list = this.pendingWakes().filter((w) => w.threadId !== threadId);
+        list.push({ threadId, title, kind, summary, at });
+        this.saveWakes(list);
+    }
+    clearWake(threadId) {
+        const list = this.pendingWakes();
+        const rest = list.filter((w) => w.threadId !== threadId);
+        if (rest.length !== list.length)
+            this.saveWakes(rest);
+    }
+    clearWakes(items) {
+        const list = this.pendingWakes();
+        const rest = list.filter((wake) => !items.some((item) => item.threadId === wake.threadId && (item.at === null || item.at === wake.at)));
+        if (rest.length !== list.length)
+            this.saveWakes(rest);
     }
     worktree(json) {
         if (!json)

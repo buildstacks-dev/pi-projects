@@ -3,7 +3,7 @@ import { chmodSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import {
   type ArtifactView, type DecisionView, type DeliveryView, type DurableEvent, type JobView, type ProjectView,
-  type ThreadState, type ThreadView, WireError,
+  type ThreadState, type ThreadView, type WakeView, WireError,
 } from "../protocol/wire.js";
 import { PRAGMAS } from "./index-db.js";
 import { migrate } from "./schema.js";
@@ -127,14 +127,40 @@ export class Store {
     if (!row) throw new WireError("NOT_FOUND", `No thread ${String(id)} in this project`);
     return row;
   }
-  setThreadState(id: string, state: ThreadState, extra: { error?: string | null } = {}): void {
+  setThreadState(id: string, state: ThreadState, extra: { error?: string | null; reportDelivered?: boolean } = {}): void {
     const row = this.threadRow(id)!;
     if (row.state === state && extra.error === undefined) return;
     const now = Date.now();
     this.run("UPDATE threads SET state=?, rev=rev+1, last_error=?, last_activity_at=?, resolved_at=? WHERE id=?",
       state, extra.error === undefined ? (["failed", "interrupted"].includes(state) ? row.last_error : null) : extra.error,
       now, state === "resolved" ? now : null, id);
-    this.emit("thread_state_changed", id, { state, from: row.state, title: row.title, error: extra.error ?? null });
+    // State changes make an earlier wake stale; a fresh idle finish with a delivered report records its own.
+    this.clearWake(id);
+    const wakeAt = state === "idle" && extra.reportDelivered === true ? now : null;
+    if (wakeAt !== null) this.recordWake(id, row.title, "finished", null, wakeAt);
+    this.emit("thread_state_changed", id, { state, from: row.state, title: row.title, error: extra.error ?? null, reportDelivered: extra.reportDelivered === true, wakeAt });
+  }
+  pendingWakes(): WakeView[] {
+    try {
+      const parsed = JSON.parse(this.state("pending_wakes") ?? "[]");
+      return Array.isArray(parsed) ? parsed : [];
+    } catch { return []; }
+  }
+  private saveWakes(list: WakeView[]): void { this.setState("pending_wakes", JSON.stringify(list)); }
+  recordWake(threadId: string, title: string, kind: WakeView["kind"], summary: string | null, at = Date.now()): void {
+    const list = this.pendingWakes().filter((w) => w.threadId !== threadId);
+    list.push({ threadId, title, kind, summary, at });
+    this.saveWakes(list);
+  }
+  clearWake(threadId: string): void {
+    const list = this.pendingWakes();
+    const rest = list.filter((w) => w.threadId !== threadId);
+    if (rest.length !== list.length) this.saveWakes(rest);
+  }
+  clearWakes(items: { threadId: string; at: number | null }[]): void {
+    const list = this.pendingWakes();
+    const rest = list.filter((wake) => !items.some((item) => item.threadId === wake.threadId && (item.at === null || item.at === wake.at)));
+    if (rest.length !== list.length) this.saveWakes(rest);
   }
   private worktree(json: string | null): ThreadView["worktree"] {
     if (!json) return null;
