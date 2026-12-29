@@ -131,6 +131,8 @@ export abstract class BaseApp {
   protected abstract key(key: string, data: string): void;
   protected abstract hints(narrow: boolean): Hint[];
   protected abstract helpGroups(): HelpGroup[];
+  /** A footer key that must stay visible in a narrow pane, in place of the usual help hint. */
+  protected footerLast(_width: number): Hint | undefined { return undefined; }
   /** The colors changed: forget anything that was styled before. */
   protected restyled(): void {}
   protected layout(root: Component): void { this.root = root; this.tui.setLayoutRoot(root); }
@@ -492,7 +494,12 @@ export abstract class BaseApp {
       lines.push(...ask(room - box.length), ...box, hintLine([["Enter", "send"], ["Esc", "save draft"], ["Shift+Enter", "new line"]], width));
     } else if (this.modal) lines.push(hintLine(this.modal.hints ?? [["Esc", "cancel"]], width));
     else if (this.help) lines.push(hintLine([["Esc", "back"], ["↑ ↓", "scroll"]], width));
-    else lines.push(hintLine(this.hints(width < 62), width, ["?", "help"]));
+    else {
+      const last = this.footerLast(width);
+      const hints = this.hints(width < 62);
+      if (last) hints.push(["?", "help"]);
+      lines.push(hintLine(hints, width, last ?? ["?", "help"]));
+    }
     return [rule("─".repeat(width)), ...lines].map((line) => ` ${line}`);
   }
   private renderHelp(full: number): string[] {

@@ -110,6 +110,8 @@ export class BaseApp {
         this.clock = setInterval(() => this.render(), this.clockMs);
     }
     clockMs = 5000;
+    /** A footer key that must stay visible in a narrow pane, in place of the usual help hint. */
+    footerLast(_width) { return undefined; }
     /** The colors changed: forget anything that was styled before. */
     restyled() { }
     layout(root) { this.root = root; this.tui.setLayoutRoot(root); }
@@ -549,8 +551,13 @@ export class BaseApp {
             lines.push(hintLine(this.modal.hints ?? [["Esc", "cancel"]], width));
         else if (this.help)
             lines.push(hintLine([["Esc", "back"], ["↑ ↓", "scroll"]], width));
-        else
-            lines.push(hintLine(this.hints(width < 62), width, ["?", "help"]));
+        else {
+            const last = this.footerLast(width);
+            const hints = this.hints(width < 62);
+            if (last)
+                hints.push(["?", "help"]);
+            lines.push(hintLine(hints, width, last ?? ["?", "help"]));
+        }
         return [rule("─".repeat(width)), ...lines].map((line) => ` ${line}`);
     }
     renderHelp(full) {

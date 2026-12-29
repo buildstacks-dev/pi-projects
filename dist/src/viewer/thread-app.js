@@ -15,6 +15,8 @@ export class ThreadApp extends BaseApp {
     /** Markdown is parsed once per item and width, so live updates stay cheap in long threads. */
     cache = new Map();
     lastWidth = 0;
+    /** Quotes of comments added with c, so the footer can count what is still waiting in the draft. The draft itself is the only text sent. */
+    commentQuotes = [];
     constructor(options) {
         super(options);
         this.scope = this.threadId = options.threadId.toUpperCase();
@@ -228,9 +230,10 @@ export class ThreadApp extends BaseApp {
     }
     hints() {
         const comment = this.hasCommentSelection() ? [["c", "comment"]] : [];
+        const reply = this.waitingComments() ? [] : [["r", "reply"]];
         if (this.job)
             return [...comment, ["Esc", "back"], ...(this.job.status === "running" ? [["x", "stop job"]] : []), ["J", "jobs"], ["q", "close"]];
-        const keys = [...comment, ...(this.pendingDecisions().length ? [["a", "answer"], ["r", "reply"]] : [["r", "reply"]])];
+        const keys = [...comment, ...(this.pendingDecisions().length ? [["a", "answer"], ...reply] : reply)];
         keys.push(...this.stateKeys(this.thread, "s"), ["v", this.detailed ? "summary" : "live detail"]);
         if (this.detail?.artifacts.length)
             keys.push(["o", "open file"]);
@@ -238,10 +241,18 @@ export class ThreadApp extends BaseApp {
             keys.push(["J", "jobs"]);
         return [...keys, ["e", this.expanded ? "collapse" : "expand"], ["l", "log"]];
     }
+    footerLast(width) {
+        const n = this.waitingComments();
+        if (!n)
+            return undefined;
+        const full = `review ${n} comment${n === 1 ? "" : "s"}`, short = `review ${n}`;
+        // Keep at least the key and the number when the pane is too narrow for the sentence.
+        return ["r", width >= full.length + 2 ? full : width >= short.length + 2 ? short : `${n}`];
+    }
     helpGroups() {
         const t = this.thread;
         return [
-            { title: "This thread", keys: [["r", "reply to it"], ["c", "comment on selected text"], ["a", "answer its question"], ["s", "stop it"], ["D", "resolve it"], ["R", "reopen or run again"], ["o", "open a file it made"], ["J", "its background jobs"], ["l", "open its log"]] },
+            { title: "This thread", keys: [["r", "reply to it, or review the waiting comments"], ["c", "comment on selected text; Enter adds it to the reply draft"], ["a", "answer its question"], ["s", "stop it"], ["D", "resolve it"], ["R", "reopen or run again"], ["o", "open a file it made"], ["J", "its background jobs"], ["l", "open its log"]] },
             { title: "View", keys: [["v", "live detail or summary"], ["e", "expand or collapse"], ["< >", "width of live detail, also , . or drag"], ["PgUp", "scroll, also PgDn and the wheel"], ["x", "stop the open job"], ["Esc", "back from a job"]] },
             { title: "Project", keys: [["L", "open all logs"], ["E", "choose the log editor"], ["q", "close this pane, also Ctrl+C"]] },
             this.marks(),
@@ -337,6 +348,22 @@ export class ThreadApp extends BaseApp {
     stopJob(job) {
         this.confirm(`Stop ${job.id} · ${job.description}?`, async () => { await this.request("stop_job", { jobId: job.id }); this.say(`Stopping ${job.id}`); });
     }
+    replyKey() { return `reply:${this.threadId}`; }
+    /** How many comments added with c are still in this thread's reply draft. */
+    waitingComments() {
+        const draft = this.draft(this.replyKey());
+        if (!draft)
+            return 0;
+        let from = 0, count = 0;
+        for (const quote of this.commentQuotes) {
+            const at = draft.indexOf(quote, from);
+            if (at < 0)
+                continue;
+            count++;
+            from = at + quote.length;
+        }
+        return count;
+    }
     commentOnSelection(t) {
         const selection = this.selectedText();
         if (!selection) {
@@ -346,14 +373,15 @@ export class ThreadApp extends BaseApp {
         const commentEditor = new Editor(this.tui, editorTheme, { paddingX: 0 });
         commentEditor.onSubmit = (value) => {
             this.closeModal();
-            const key = `reply:${t.id}`;
-            const next = formatSelectionComment(selection, value, this.draft(key));
-            if (!next)
+            const block = formatSelectionComment(selection, value);
+            if (!block)
                 return;
-            this.setDraft(key, next);
+            const key = this.replyKey();
+            this.setDraft(key, formatSelectionComment(selection, value, this.draft(key)));
+            this.commentQuotes.push(block.split("\n\n")[0]);
             this.clearSelection();
             this.setJob();
-            this.reply(t.id, t.title);
+            this.render();
         };
         const previewText = stripTerminalSequences(selection).replace(/\r\n?/g, "\n").split("\n").map((l) => clean(l).trimEnd()).join("\n");
         const bubble = {
