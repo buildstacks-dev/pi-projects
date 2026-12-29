@@ -100,7 +100,7 @@ Good tests here check what the user would notice, and fail without the change. F
 
 ### CI
 
-GitHub runs the build and tests on Node 22.19, with Pi 1.11 and 1.12. A pull request runs only the two Ubuntu jobs. macOS runs on a push to `main`, when the pull request has the label `test-all-os`, or when someone starts the workflow by hand; macOS jobs can wait in the queue for a long time. A new push to a pull request cancels its earlier run, and changes that only touch Markdown, `docs/**` or `LICENSE` start no run. A merge waits for both Ubuntu jobs on the latest commit; macOS is checked on `main` afterwards.
+GitHub runs the build and tests on Node 22.19, with Pi 1.11 and 1.12. A pull request and a push to `main` run only the two Ubuntu jobs. macOS runs only when a pull request has the label `test-all-os`, or when someone starts the workflow by hand; those jobs can wait in the queue for a long time. A new push to a pull request cancels its earlier run, and changes that only touch Markdown, `docs/**` or `LICENSE` start no run. A merge waits for both Ubuntu jobs on the latest commit. macOS is not run automatically.
 
 To run on CI's Node version:
 
@@ -159,7 +159,7 @@ For panes, check a normal, a narrow and a very short size, and both a dark and a
 3. Push your branch and open a pull request: what changed, how you checked it, known gaps. Use "Fixes #N", or "Part of #N" when the issue should stay open.
 4. Someone other than the author reviews it by running it, not only by reading it. The review is a comment on the pull request that names the commit, with blocking and optional findings kept apart.
 5. If `main` moved, merge it into your branch, resolve conflicts in the source, rebuild `dist/` and test again.
-6. It is squash-merged once the review approves the latest commit and the Ubuntu jobs pass. A macOS job that has failed also blocks; one that is still waiting does not. Check afterwards that all jobs pass on `main`.
+6. It is squash-merged once the review approves the latest commit and the Ubuntu jobs pass. A macOS job that has failed also blocks; one that is still waiting does not. The push to `main` runs the Ubuntu jobs again; it does not run macOS.
 
 People who load the plugin from a checkout get the change with `git pull`. The supervisor picks it up between turns; Pi needs a restart.
 

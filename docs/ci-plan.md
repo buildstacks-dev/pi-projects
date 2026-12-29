@@ -1,5 +1,8 @@
 # Plan: cut CI usage without losing the checks that matter
 
+**Changed after this plan was agreed (M346):** macOS no longer runs on a push to `main` either. It runs only with the label `test-all-os` or when the workflow is started by hand, because the project is already tested on the maintainer's Mac and a macOS job on every merge was using the free allowance.
+
+
 **Status:** proposal, nothing changed. For the user to read. Written against `main` at the time of the branch.
 
 ## What it costs today
