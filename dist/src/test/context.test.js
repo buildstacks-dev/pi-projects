@@ -687,6 +687,42 @@ describe("retiring notes", () => {
             await w.close();
         }
     });
+    test("a waiting failure is recovered although another project in the conversation had the same event number", async () => {
+        const w = await world((ask) => (ask.thread === "coordinator" ? done : { status: 400 }));
+        register(w);
+        const flag = path.join(w.dir, "refuse"), patch = path.join(w.dir, "refuse.js");
+        writeFileSync(patch, REFUSE(flag));
+        const host = await coordinator(w, { extensions: [patch] });
+        const failures = (title) => mine(w).filter((a) => a.last.includes(`${title}] failed`)).length;
+        const cards = async () => (await host.entries("pi-projects-report")).filter((e) => e.data.kind === "failed").map((e) => e.data);
+        try {
+            await host.send("/project open Test");
+            await host.say("baseline");
+            await host.send("/newtask FirstTask");
+            await until("the first failure", () => failures("FirstTask") === 1);
+            await sleep(300);
+            await host.send("/project archive");
+            await host.send("/project init Second");
+            await host.say("baseline");
+            writeFileSync(flag, "");
+            await host.send("/newtask SecondTask");
+            await until("the second card", async () => (await cards()).length === 2);
+            const [one, two] = await cards();
+            assert.equal(one.trigger, two.trigger, "the case under test: equal numbers");
+            assert.notEqual(one.projectId, two.projectId);
+            await sleep(450);
+            await host.send("/reload-now");
+            await sleep(500);
+            rmSync(flag);
+            await until("the second failure", () => failures("SecondTask") === 1);
+            await sleep(1500);
+            assert.deepEqual([failures("FirstTask"), failures("SecondTask")], [1, 1]);
+        }
+        finally {
+            await host.close();
+            await w.close();
+        }
+    });
     test("a change to the notes whose index cannot be saved is undone", () => {
         const paths = projectPaths(mkdtempSync(path.join(tmpdir(), "pi-projects-notes-")), "P-a");
         try {

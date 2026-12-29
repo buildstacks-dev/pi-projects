@@ -265,7 +265,9 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
   }
   /** Cards in this conversation whose turn never came, because Pi was reloaded or closed first. The session is the only record needed. */
   function recoverTriggers(b: Binding): void {
-    const sent = new Set(b.ctx.sessionManager.getEntries().flatMap((e) => (e.type === "custom_message" && e.customType === TRIGGER ? [(e.details as Report | undefined)?.trigger] : [])));
+    // Event numbers start again in each project, and one conversation can have held several.
+    const sent = new Set(b.ctx.sessionManager.getEntries().flatMap((e) => (e.type === "custom_message" && e.customType === TRIGGER ? [e.details as Report | undefined] : []))
+      .filter((r) => r?.projectId === b.projectId).map((r) => r!.trigger));
     const cards = b.ctx.sessionManager.getBranch().flatMap((e) => (e.type === "custom" && e.customType === REPORT ? [e.data as Report] : []))
       .filter((r) => r?.trigger !== undefined && r.projectId === b.projectId);
     for (const [i, card] of cards.entries()) {
