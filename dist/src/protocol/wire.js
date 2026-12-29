@@ -12,6 +12,12 @@ export class WireError extends Error {
         this.name = "WireError";
     }
 }
+export function workOf(threads, jobs) {
+    return {
+        turns: threads.filter((t) => t.runStartedAt && t.state !== "stopping").map((t) => `${t.id}@${t.runStartedAt}`),
+        queued: threads.filter((t) => t.state === "queued" && !t.runStartedAt).map((t) => t.id), jobs: jobs.map((j) => j.id),
+    };
+}
 /** Why new turns are waiting while the plugin's code has changed on disk. */
 export function restartText({ restart, threads }) {
     if (!restart)

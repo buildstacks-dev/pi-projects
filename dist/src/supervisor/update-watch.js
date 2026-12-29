@@ -17,7 +17,13 @@ export class UpdateWatch {
         this.settleMs = settleMs;
         this.disk = this.running = running;
     }
-    /** Looks at the disk. Returns whether `pending` changed. */
+    told = "false|";
+    /** Whether `pending` or `problem` changed since this was last asked. */
+    news() {
+        const now = `${this.pending}|${this.problem ?? ""}`;
+        return now !== this.told && !!(this.told = now);
+    }
+    /** Looks at the disk. */
     look() {
         const disk = installedBuild();
         this.running ??= disk;
@@ -26,11 +32,9 @@ export class UpdateWatch {
             this.changedAt = Date.now();
             this.problem = null;
         }
-        const before = this.pending;
         this.pending = disk !== this.running;
         if (this.pending && !disk && !this.problem && Date.now() - this.changedAt > 10 * this.settleMs)
             this.problem = "Some of the plugin's files are missing. Finish the update or the build.";
-        return this.pending !== before;
     }
     /** An update writes many files, so it counts as complete only after a quiet moment. */
     get complete() { return this.pending && !!this.disk && Date.now() - this.changedAt >= this.settleMs; }

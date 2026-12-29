@@ -17,16 +17,20 @@ export class UpdateWatch {
 
   constructor(running: string | undefined, private readonly settleMs: number) { this.disk = this.running = running; }
 
-  /** Looks at the disk. Returns whether `pending` changed. */
-  look(): boolean {
+  private told = "false|";
+  /** Whether `pending` or `problem` changed since this was last asked. */
+  news(): boolean {
+    const now = `${this.pending}|${this.problem ?? ""}`;
+    return now !== this.told && !!(this.told = now);
+  }
+  /** Looks at the disk. */
+  look(): void {
     const disk = installedBuild();
     this.running ??= disk;
     if (disk !== this.disk) { this.disk = disk; this.changedAt = Date.now(); this.problem = null; }
-    const before = this.pending;
     this.pending = disk !== this.running;
     if (this.pending && !disk && !this.problem && Date.now() - this.changedAt > 10 * this.settleMs)
       this.problem = "Some of the plugin's files are missing. Finish the update or the build.";
-    return this.pending !== before;
   }
   /** An update writes many files, so it counts as complete only after a quiet moment. */
   get complete(): boolean { return this.pending && !!this.disk && Date.now() - this.changedAt >= this.settleMs; }

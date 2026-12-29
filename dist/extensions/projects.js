@@ -8,7 +8,7 @@ import { ensureProjectDirs, expandHome, isInside, projectPaths, realOrSelf } fro
 import { checkRuntime, hostModulesDir, resolvePiBin } from "../src/config/preflight.js";
 import { readPalette } from "../src/protocol/palette.js";
 import { titleFrom } from "../src/protocol/relay.js";
-import { restartText, VERSION } from "../src/protocol/wire.js";
+import { restartText, VERSION, workOf } from "../src/protocol/wire.js";
 import { readMemoryIndex } from "../src/supervisor/memory.js";
 import { whyNotResume } from "./conversation.js";
 import { COORDINATOR_POLICY, HELP, receiptLines, stateSection } from "./policy.js";
@@ -62,6 +62,8 @@ export default function piProjectsExtension(pi) {
         /** The supervisor is from before it could notice updates itself, so this Pi asks it to restart. */
         legacy = false;
         toldRestart = "";
+        /** The project is being stopped from here, so its supervisor is not started again. */
+        leaving = false;
         /** Events that already have a card in this conversation. */
         shown = new Set();
         timers = new Set();
@@ -120,20 +122,21 @@ export default function piProjectsExtension(pi) {
         return bound;
     };
     /** Waits while the supervisor restarts, which takes a second or two after an update. */
-    async function ready(ms = 15_000) {
+    async function ready(ms = 15_000, gone) {
         const b = bound;
-        for (const end = Date.now() + ms; b && bound === b && (!b.client || b.client.closed) && !b.warnedOffline && Date.now() < end;)
+        // The connection to a supervisor that is ending stays open for a moment, so `gone` does not count.
+        for (const end = Date.now() + ms; b && bound === b && (!b.client || b.client.closed || b.client === gone) && !b.warnedOffline && Date.now() < end;)
             await new Promise((resolve) => setTimeout(resolve, 100));
         return need();
     }
     /** A request that a restart cannot lose or do twice: the supervisor knows a repeated one by its ID. */
     async function send(op, body = {}, timeoutMs) {
-        const { client, projectId } = await ready(), id = randomUUID();
+        const b = await ready(), { client } = b, id = randomUUID();
         return client.request(op, body, timeoutMs, id).catch(async (error) => {
             if (error.code !== "RESTARTING" && error.code !== "DISCONNECTED")
                 throw error;
-            const next = await ready();
-            if (next.projectId !== projectId)
+            const next = bound === b ? await ready(30_000, client) : undefined;
+            if (!next || next !== b || next.client === client)
                 throw error;
             return next.client.request(op, body, timeoutMs, id);
         });
@@ -202,7 +205,7 @@ export default function piProjectsExtension(pi) {
                 shareTheme(b);
                 const linkedAt = Date.now();
                 client.onClose = () => {
-                    if (b.disposed)
+                    if (b.disposed || b.leaving)
                         return;
                     b.client = undefined;
                     b.render();
@@ -1363,65 +1366,115 @@ export default function piProjectsExtension(pi) {
             waits.length ? ` ${waits.join(", ")} ${waits.length === 1 ? "waits" : "wait"} for your answer.` : "",
             ` /project open shows what happened${goes.length ? ", and /project stop there ends the work" : ""}.`].join(""));
     }
+    /** Runs an action the user agreed to. If the work it would interrupt has changed since, the user is asked again. */
+    async function agreeing(ctx, act) {
+        for (;;)
+            try {
+                return await act();
+            }
+            catch (error) {
+                if (error.code !== "NEEDS_CONFIRM")
+                    throw error;
+                if (!ctx.hasUI)
+                    throw error;
+                notify(ctx, "The project's work changed while you were asked, so nothing was interrupted. Please check the new list.", "warning");
+            }
+    }
     /** Restarts the supervisor for an update without waiting for the turns that hold it up. */
     async function restart(ctx) {
-        const b = need();
-        if (!await refresh(b))
-            throw new Error("The project supervisor did not answer. Try again in a moment.");
-        const s = b.snapshot;
-        if (!s.restart && !b.legacy) {
-            notify(ctx, "No restart is pending: the project's supervisor runs the installed version.");
-            return;
-        }
-        if (s.restart?.problem && !s.restart.holding.length)
-            notify(ctx, "Checking the updated plugin again.");
-        const busy = s.restart ? s.restart.holding : s.threads.filter((t) => t.runStartedAt).map((t) => t.id);
-        if (busy.length) {
-            if (!ctx.hasUI)
-                throw new Error(`This would interrupt ${busy.join(", ")}, and there is no screen to ask on.`);
-            const lines = busy.map((id) => `Interrupts ${id} · ${s.threads.find((t) => t.id === id)?.title ?? ""}`);
-            if (!await ctx.ui.confirm("Restart now?", [...lines, "Background jobs and queued work continue. Run an interrupted thread again with /retry. Choose No to let the turns finish first."].join("\n")))
-                return;
-        }
-        if (!b.legacy)
-            await b.client.request("restart_now", {}, 60_000);
-        else {
-            const pid = (await load()).readLock(projectsRoot, b.projectId)?.pid;
-            if (pid && b.client && !b.client.closed)
+        const { readLock } = await load();
+        let busy = [];
+        const done = await agreeing(ctx, async () => {
+            const b = need(), { client } = b, pid = readLock(projectsRoot, b.projectId)?.pid;
+            if (!await refresh(b))
+                throw new Error("The project supervisor did not answer. Try again in a moment.");
+            const s = b.snapshot, work = workOf(s.threads, s.jobs);
+            if (!s.restart && !b.legacy) {
+                notify(ctx, "No restart is pending: the project's supervisor runs the installed version.");
+                return false;
+            }
+            if (s.restart?.problem && !work.turns.length)
+                notify(ctx, "Checking the updated plugin again.");
+            busy = work.turns.map((turn) => turn.split("@")[0]);
+            if (busy.length) {
+                if (!ctx.hasUI)
+                    throw new Error(`This would interrupt ${busy.join(", ")}, and there is no screen to ask on.`);
+                const lines = busy.map((id) => `Interrupts ${id} · ${s.threads.find((t) => t.id === id)?.title ?? ""}`);
+                if (!await ctx.ui.confirm("Restart now?", [...lines, "Background jobs and queued work continue. Run an interrupted thread again with /retry. Choose No to let the turns finish first."].join("\n")))
+                    return false;
+            }
+            // The answer was about this supervisor, not about one that has replaced it meanwhile.
+            if (b.disposed || b.client !== client || client.closed)
+                throw new Error("The project supervisor has already restarted. Nothing was interrupted.");
+            if (!b.legacy) {
+                await client.request("restart_now", { agreed: work }, 60_000);
+                return true;
+            }
+            if (!await refresh(b) || b.client !== client || client.closed || readLock(projectsRoot, b.projectId)?.pid !== pid)
+                throw new Error("The project supervisor has already restarted. Nothing was interrupted.");
+            if (workOf(b.snapshot.threads, []).turns.some((turn) => !work.turns.includes(turn)))
+                throw Object.assign(new Error("The project's work changed"), { code: "NEEDS_CONFIRM" });
+            if (pid)
                 process.kill(pid, "SIGTERM");
-        }
-        notify(ctx, `The project supervisor restarts now.${busy.length ? ` Run again with /retry: ${busy.join(", ")}.` : ""}`);
+            return true;
+        });
+        if (done)
+            notify(ctx, `The project supervisor restarts now.${busy.length ? ` Run again with /retry: ${busy.join(", ")}.` : ""}`);
     }
     /** Ends the project's work and supervisor, and leaves it. Archiving also frees its folder for a new project. */
     async function stop(ctx, archive = false) {
-        const b = await ready();
-        if (!await refresh(b))
-            throw new Error("The project supervisor did not answer, so nothing was stopped. Try again in a moment.");
-        const s = b.snapshot;
-        const active = s.threads.filter((t) => t.state === "running" || (t.state !== "stopping" && t.runStartedAt));
-        const queued = s.threads.filter((t) => t.state === "queued" && !t.runStartedAt);
-        const lines = [
-            ...active.map((t) => `Interrupts ${t.id} · ${t.title}`), ...queued.map((t) => `Takes ${t.id} · ${t.title} out of the queue`), ...s.jobs.map((j) => `Stops job ${j.id} · ${j.description} (${j.threadId})`),
-            archive ? "Its threads, memory and files are kept, and this folder can start a new project. /project open brings it back." : `${active.length + queued.length + s.jobs.length ? "" : "Nothing is running. "}Threads, messages and files are kept. After /project open, /retry runs a thread again. To leave the work running, use /project close instead.`,
-        ];
-        if (!ctx.hasUI && active.length + queued.length + s.jobs.length)
-            throw new Error("This would end running work, and there is no screen to ask on.");
-        if (ctx.hasUI && !await ctx.ui.confirm(`${archive ? "Archive" : "Stop"} ${s.project.name}?`, lines.join("\n")))
+        const b = await ready(), { IndexDb, readLock } = await load();
+        let name = "", pid;
+        const done = await agreeing(ctx, async () => {
+            if (!await refresh(b))
+                throw new Error("The project supervisor did not answer, so nothing was stopped. Try again in a moment.");
+            const s = b.snapshot, work = workOf(s.threads, s.jobs), some = work.turns.length + work.queued.length + work.jobs.length > 0;
+            name = s.project.name;
+            // It would start queued threads again later, and it cannot check what was agreed to.
+            if (b.legacy && some)
+                throw new Error("This project's supervisor is from before the update and cannot stop everything reliably, so nothing was stopped. It is replaced when no thread is working. Use /project restart to replace it now, and then this command again.");
+            const titled = (id) => `${id} · ${s.threads.find((t) => t.id === id)?.title ?? ""}`;
+            const lines = [
+                ...work.turns.map((turn) => `Interrupts ${titled(turn.split("@")[0])}`), ...work.queued.map((id) => `Takes ${titled(id)} out of the queue`),
+                ...s.jobs.map((j) => `Stops job ${j.id} · ${j.description} (${j.threadId})`),
+                archive ? "Its threads, memory and files are kept, and this folder can start a new project. /project open brings it back."
+                    : `${some ? "" : "Nothing is running. "}Threads, messages and files are kept. After /project open, /retry runs a thread again. To leave the work running, use /project close instead.`,
+            ];
+            if (!ctx.hasUI && some)
+                throw new Error("This would end running work, and there is no screen to ask on.");
+            if (ctx.hasUI && !await ctx.ui.confirm(`${archive ? "Archive" : "Stop"} ${name}?`, lines.join("\n")))
+                return false;
+            if (steppedDown(b))
+                return false;
+            const { client } = b;
+            if (!client || client.closed)
+                throw new Error("The project supervisor is restarting. Nothing was stopped. Try again in a moment.");
+            pid = readLock(projectsRoot, b.projectId)?.pid;
+            b.leaving = true;
+            try {
+                await client.request("shutdown", { stopJobs: true, agreed: work });
+            }
+            catch (error) {
+                b.leaving = false;
+                if (client.closed) {
+                    b.client = undefined;
+                    reconnect(b, 300);
+                }
+                const { code } = error;
+                if (code === "RESTARTING" || code === "DISCONNECTED")
+                    throw new Error("The project supervisor is restarting, so the project was not stopped. Try again in a moment.");
+                throw error;
+            }
+            return true;
+        });
+        if (!done)
             return;
-        if (steppedDown(b))
-            return;
-        if (!b.client || b.client.closed)
-            throw new Error("The project supervisor just restarted. Nothing was stopped. Try again.");
-        b.client.onClose = undefined;
-        const { IndexDb, readLock } = await load();
-        const pid = readLock(projectsRoot, b.projectId)?.pid;
-        await b.client.request("shutdown", { stopJobs: true });
         // It still accepts connections for a moment. Opening the project again must not reach the one that is ending.
         for (let i = 0; pid && i < 200 && readLock(projectsRoot, b.projectId)?.pid === pid; i++)
             await new Promise((resolve) => setTimeout(resolve, 50));
         unbind(true);
         IndexDb.use(projectsRoot, (db) => (archive ? db.archive(b.projectId) : db.unbind(b.projectId)));
-        notify(ctx, archive ? `${s.project.name} is archived. Use /project init to start a new project, or /project open ${b.projectId} to bring it back.` : `${s.project.name} is stopped and closed. /project open brings it back.`);
+        notify(ctx, archive ? `${name} is archived. Use /project init to start a new project, or /project open ${b.projectId} to bring it back.` : `${name} is stopped and closed. /project open brings it back.`);
     }
     function showText(ctx, text) {
         if (ctx.mode === "tui")

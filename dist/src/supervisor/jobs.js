@@ -31,6 +31,8 @@ export class JobManager {
     running(threadId) {
         return this.store.all("SELECT * FROM jobs WHERE status='running' AND (? IS NULL OR thread_id=?) ORDER BY id", threadId ?? null, threadId ?? null);
     }
+    /** Jobs have ended whose threads were not told yet. */
+    get reporting() { return this.finished.size > 0; }
     job(id, threadId) {
         const match = /^j0*(\d+)$/i.exec(String(id ?? "").trim());
         const row = match && this.store.get("SELECT * FROM jobs WHERE id=?", "J" + match[1].padStart(3, "0"));

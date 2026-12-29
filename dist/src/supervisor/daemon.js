@@ -7,7 +7,7 @@ import { pidAlive } from "../db/index-db.js";
 import { Store } from "../db/store.js";
 import { formatSystem } from "../protocol/relay.js";
 import { parsePalette } from "../protocol/palette.js";
-import { LineDecoder, PROTOCOL, VERSION, WireError } from "../protocol/wire.js";
+import { LineDecoder, PROTOCOL, VERSION, WireError, workOf } from "../protocol/wire.js";
 import { RexReconciler } from "../rex/reconciler.js";
 import { createRepo, firstCommitProblem, inspectRepo, previewFirstCommit } from "../git/worktrees.js";
 import { checkedPath, stageArtifact } from "./artifacts.js";
@@ -565,6 +565,7 @@ export class Daemon {
                 const running = this.jobs.running();
                 if (running.length && !b.stopJobs)
                     throw new WireError("JOBS_RUNNING", `${running.length} background job(s) are still running`, running.map((j) => ({ id: j.id, description: j.description, threadId: j.thread_id })));
+                this.agreed(b.agreed);
                 this.ending = true;
                 this.scheduler.dispose();
                 return Promise.all(running.map((j) => this.jobs.stop(j.id))).then(() => {
@@ -577,12 +578,13 @@ export class Daemon {
             case "restart_now": {
                 if (role !== "coordinator")
                     throw new WireError("BAD_REQUEST", "Use /project restart in Pi");
+                this.agreed(b.agreed, true);
                 this.held();
                 if (!this.updates.pending)
                     throw new WireError("BAD_REQUEST", "No restart is pending");
                 if (!this.updates.complete)
                     throw new WireError("BAD_REQUEST", "The plugin's files are still changing. Try again in a few seconds.");
-                return this.replace(true).then((done) => {
+                return this.replace(true, () => this.agreed(b.agreed, true)).then((done) => {
                     if (!done)
                         throw new WireError("BAD_REQUEST", this.updates.problem ?? "The supervisor is already restarting, or the plugin's files changed again. Try again in a few seconds.");
                     return {};
@@ -644,7 +646,10 @@ export class Daemon {
                 return this.resolve(store.threadRow(threadId), true, text(b.summary, "summary", 400), "worker", git.work);
             case "worker_update_memory": return this.memory(b, threadId);
             case "worker_retire_memory": return this.memory(b, threadId, true);
-            case "worker_start_job": return this.jobs.start(threadId, b);
+            case "worker_start_job":
+                if (this.ending)
+                    throw new WireError("BAD_REQUEST", "The user is stopping the project, so no job can start");
+                return this.jobs.start(threadId, b);
             case "worker_list_jobs": return store.all("SELECT * FROM jobs WHERE thread_id=? ORDER BY started_at DESC LIMIT 50", threadId).map((j) => store.jobView(j));
             case "worker_job_output":
                 this.jobs.job(b.jobId, threadId);
@@ -792,13 +797,16 @@ export class Daemon {
     }
     // Shutdown ------------------------------------------------------------------------------------------------------------------------------
     /** Someone is connected, or there is work that has to go on without anyone. A worker that rests between turns is neither. */
-    wanted() {
-        return [...this.clients].some((c) => c.role !== "worker") || this.jobs.running().length > 0
+    wanted() { return this.watched() || this.working(); }
+    watched() { return [...this.clients].some((c) => c.role !== "worker"); }
+    working() {
+        return this.jobs.running().length > 0 || this.jobs.reporting
             || !!this.store.get("SELECT 1 AS x FROM threads t WHERE state='queued' AND EXISTS (SELECT 1 FROM deliveries d WHERE d.thread_id=t.id AND d.status='queued')");
     }
     held() {
-        if (this.updates.look()) {
-            this.log.write(this.updates.pending ? "the plugin's code changed on disk; restarting when no turn is running" : "the plugin's code is back to what is running; no restart needed");
+        this.updates.look();
+        if (this.updates.news()) {
+            this.log.write(this.updates.problem ?? (this.updates.pending ? "the plugin's code changed on disk; restarting when no turn is running" : "the plugin's code is back to what is running; no restart needed"));
             this.announceUpdate();
             if (!this.updates.pending)
                 this.scheduler.wake();
@@ -808,33 +816,37 @@ export class Daemon {
     /** Makes clients fetch the snapshot again. */
     announceUpdate() { this.store.tx(() => this.store.emit("supervisor_update", null, { pending: this.updates.pending, problem: this.updates.problem })); }
     /** Makes way for the updated code. `now` interrupts turns, which only the user may ask for. Returns whether it is happening. */
-    async replace(now) {
+    async replace(now, check = () => { }) {
         if (this.replacing || this.closing || this.ending)
             return false;
         this.replacing = true;
         try {
-            const before = this.updates.problem;
             const works = await this.updates.works(this.options.script, now);
-            if (this.updates.problem !== before) {
-                if (this.updates.problem)
-                    this.log.write(this.updates.problem);
-                this.announceUpdate();
-            }
+            if (!this.closing)
+                this.held();
             // A Pi can have ended the project meanwhile, or an extension can have started a turn by itself.
             if (!works || this.closing || this.ending || (!now && (this.runner.activeCount() > 0 || this.worktrees.busy)))
                 return false;
+            check();
             this.scheduler.dispose();
-            const successor = this.wanted();
             // The reply to the user's request goes out first.
             if (now)
-                setTimeout(() => void this.close("restarting for an update, as the user asked", successor), 50);
+                setTimeout(() => void this.close("restarting for an update, as the user asked", true), 50);
             else
-                void this.close("restarting for an update", successor);
+                void this.close("restarting for an update", true);
             return true;
         }
         finally {
             this.replacing = false;
         }
+    }
+    /** Refuses when there is work now that the user did not see when they agreed to end it. Earlier clients do not say what they showed. */
+    agreed(shown, turnsOnly = false) {
+        if (!shown)
+            return;
+        const now = workOf(this.store.threads(), this.jobs.running().map((j) => this.store.jobView(j)));
+        if (["turns", "queued", "jobs"].some((kind) => (kind === "turns" || !turnsOnly) && now[kind].some((id) => !shown[kind].includes(id))))
+            throw new WireError("NEEDS_CONFIRM", "The project's work changed while you were asked. Nothing was interrupted.");
     }
     checkIdle() {
         if (this.closing)
@@ -851,10 +863,13 @@ export class Daemon {
             return;
         }
         if (Date.now() - this.idleSince >= this.timings.idleExitMs)
-            void this.close("idle");
+            void this.close("idle", true);
     }
-    /** Ends workers and leaves background jobs running for the next supervisor to adopt. */
-    close(reason, successor = false) {
+    /**
+     * Ends workers and leaves background jobs running for the next supervisor to adopt. `handOver` starts that one, if anyone is
+     * connected or work is left when everything here has been written down.
+     */
+    close(reason, handOver = false) {
         return this.closing ??= (async () => {
             this.log.write(`supervisor stopping: ${reason}`);
             clearInterval(this.idleTimer);
@@ -873,12 +888,14 @@ export class Daemon {
             if (this.ending)
                 this.store.tx(() => { for (const t of this.store.all("SELECT id FROM threads WHERE state='queued'"))
                     this.store.setThreadState(t.id, "stopped"); });
+            const watched = this.watched();
             this.rex.dispose();
             for (const client of this.clients)
                 client.socket.end();
             await Promise.race([listening, new Promise((resolve) => setTimeout(() => { for (const c of this.clients)
                     c.socket.destroy(); resolve(); }, 300))]);
             rmSync(this.paths.socket, { force: true });
+            const successor = handOver && !this.ending && (watched || this.working());
             this.jobs.detach();
             this.store.close();
             this.unlock();

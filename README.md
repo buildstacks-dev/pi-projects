@@ -33,7 +33,7 @@ A folder has one project, and threads run several pieces of work side by side in
 - `/project open` opens this folder's project, or the nearest one above it. Add a name or ID to open another; Pi moves to that project's folder. The coordinator goes on in the project's last conversation, also after `/project close`, `/project stop` or `/project archive`.
 - `/project list` shows every project with its ID and folder.
 - `/project close` leaves the project. Threads, queued work and background jobs go on, and a thread that needs you waits. `/project open` then shows what happened.
-- `/project stop` ends the work: it lists the threads and jobs it will end, asks, and then stops them and the project's supervisor. To stop a closed project, open it first.
+- `/project stop` ends the work: it lists the threads and jobs it will end, asks, and then stops them and the project's supervisor. If other work started while you were asked, it asks again. To stop a closed project, open it first.
 - `/project archive` stops the project and sets it aside, without deleting anything, so the folder can start a new one.
 
 ### Going on where you left off
@@ -111,7 +111,7 @@ Update the plugin's files at any time, also while threads run. You do not have t
 2. When the last turn has ended, the new supervisor takes over and the queued work continues. This also happens while no Pi is open.
 3. Pi itself keeps the old code until you quit it and start it again. Then use `/project open`, which goes back to the project's conversation.
 
-If a turn is long, or waits for your permission, the restart waits too. Pi and the panes show which threads it waits for. `/project restart` interrupts them after asking you; run them again with `/retry`. If the updated code cannot start, the running supervisor stays, tells you why, and keeps the queue until the files are fixed.
+If a turn is long, or waits for your permission, the restart waits too. Pi and the panes show which threads it waits for. `/project restart` interrupts them after asking you; run them again with `/retry`. Before it makes way, the running supervisor checks that the updated code loads. If it does not, the old one stays, tells you why, and keeps the queue until the files are fixed. If the code loads but then fails to start, no supervisor runs: the queue is kept, the reason is in `run/supervisor.log`, and Pi shows it and keeps trying while the project is open.
 
 A supervisor started before this feature existed cannot notice an update. After the update, quit Pi, start it again and use `/project open`: Pi then asks the old supervisor to restart as soon as no turn is running. Leave Pi open until it has.
 

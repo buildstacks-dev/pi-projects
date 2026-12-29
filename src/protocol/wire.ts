@@ -75,6 +75,14 @@ export interface Snapshot {
   /** Missing from a supervisor that does not notice updates itself. */
   restart?: RestartView | null;
 }
+/** What stopping would end. A turn is named with its start, so that a yes to one turn does not cover the thread's next one. */
+export interface Work { turns: string[]; queued: string[]; jobs: string[] }
+export function workOf(threads: ThreadView[], jobs: JobView[]): Work {
+  return {
+    turns: threads.filter((t) => t.runStartedAt && t.state !== "stopping").map((t) => `${t.id}@${t.runStartedAt}`),
+    queued: threads.filter((t) => t.state === "queued" && !t.runStartedAt).map((t) => t.id), jobs: jobs.map((j) => j.id),
+  };
+}
 /** Why new turns are waiting while the plugin's code has changed on disk. */
 export function restartText({ restart, threads }: Snapshot): string {
   if (!restart) return "";
