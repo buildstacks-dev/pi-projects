@@ -1,6 +1,6 @@
 import { CURSOR_MARKER, Editor, matchesKey, truncateToWidth, visibleWidth, } from "@earendil-works/pi-tui";
 import { clip } from "../src/viewer/style.js";
-import { formatSelectionComment, selectionLines } from "../src/viewer/comment.js";
+import { appendSelectionComment, selectionLines } from "../src/viewer/comment.js";
 /** Not a Pi default binding: Ctrl-\ sends 0x1c in common terminals and Rex. */
 export const COMMENT_SHORTCUT = "ctrl+\\";
 export const SELECTION_FIRST = "Select text first";
@@ -65,7 +65,7 @@ export async function commentOnSelection(options) {
     const comment = await options.askComment(selection);
     if (comment === undefined)
         return "cancelled";
-    const next = formatSelectionComment(selection, comment, options.getEditorText());
+    const next = appendSelectionComment(selection, comment, options.getEditorText());
     if (!next)
         return "cancelled";
     options.setEditorText(next);

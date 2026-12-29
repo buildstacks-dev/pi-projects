@@ -3,7 +3,7 @@ import {
   type Component, CURSOR_MARKER, Editor, type EditorTheme, type Focusable, type KeyId, matchesKey, type NativeClipboard, type OverlayOptions, type TUI, truncateToWidth, visibleWidth,
 } from "@earendil-works/pi-tui";
 import { clip } from "../src/viewer/style.js";
-import { formatSelectionComment, selectionLines } from "../src/viewer/comment.js";
+import { appendSelectionComment, selectionLines } from "../src/viewer/comment.js";
 
 /** Not a Pi default binding: Ctrl-\ sends 0x1c in common terminals and Rex. */
 export const COMMENT_SHORTCUT: KeyId = "ctrl+\\";
@@ -58,7 +58,7 @@ export async function commentOnSelection(options: CommentOnSelectionOptions): Pr
   if (!selection) { options.notify(READ_FAILED, "warning"); return "refused"; }
   const comment = await options.askComment(selection);
   if (comment === undefined) return "cancelled";
-  const next = formatSelectionComment(selection, comment, options.getEditorText());
+  const next = appendSelectionComment(selection, comment, options.getEditorText());
   if (!next) return "cancelled";
   options.setEditorText(next);
   view.resetTextSelection();

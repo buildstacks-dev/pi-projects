@@ -5,7 +5,7 @@ import type { NativeClipboard, TUI } from "@earendil-works/pi-tui";
 import {
   COMMENT_SHORTCUT, commentOnSelection, COPY_FAILED, isRemoteClipboard, makeCommentBox, NO_CLIPBOARD, NOT_FULLSCREEN, READ_FAILED, SELECTION_FIRST,
 } from "../../extensions/chat-comment.js";
-import { formatSelectionComment } from "../viewer/comment.js";
+import { appendSelectionComment, formatSelectionComment } from "../viewer/comment.js";
 
 const plainTheme = {
   fg: (_color: unknown, text: string) => text,
@@ -83,9 +83,19 @@ test("main chat comment: quotes the current selection and appends to the input w
   assert.equal(h.fake.state.resets, 1, "clears the selection after adding");
   assert.equal(h.clipboard.reads, 1, "reads only after and because the copy succeeded");
   assert.deepEqual(h.asked, ["alpha  \nbravo\u001b[31m"]);
-  assert.equal(h.editor, formatSelectionComment(h.asked[0]!, "Why?", "Existing text  "));
-  assert.equal(h.editor, "Existing text\n\n> alpha\n> bravo\n\nWhy?");
+  assert.equal(h.editor, appendSelectionComment(h.asked[0]!, "Why?", "Existing text  "));
+  assert.equal(h.editor, "Existing text  \n\n> alpha\n> bravo\n\nWhy?");
   assert.deepEqual(h.notes, []);
+});
+
+test("main chat comment: keeps trailing whitespace, blank lines and whitespace-only drafts exactly", () => {
+  assert.equal(appendSelectionComment("q", "c", "Existing text  \n\n"), "Existing text  \n\n> q\n\nc");
+  assert.equal(appendSelectionComment("q", "c", "   "), "   \n\n> q\n\nc");
+  assert.equal(appendSelectionComment("q", "c", "line  \n"), "line  \n\n> q\n\nc");
+  assert.equal(appendSelectionComment("q", "c", "\n\n"), "\n\n> q\n\nc");
+  assert.equal(appendSelectionComment("q", "c", ""), "> q\n\nc");
+  assert.equal(appendSelectionComment("q", "   ", "keep  "), undefined);
+  assert.equal(formatSelectionComment("q", "c", "keep  \n"), "keep\n\n> q\n\nc", "thread tab keeps its trimming format");
 });
 
 test("main chat comment: repeated comments accumulate in the input in order", async () => {
