@@ -9,6 +9,7 @@ import { ensureProjectDirs, expandHome, isInside, projectPaths, realOrSelf } fro
 import { checkRuntime, hostModulesDir, resolvePiBin } from "../src/config/preflight.js";
 import type { IndexRow } from "../src/db/index-db.js";
 import type { WireClient } from "../src/protocol/client.js";
+import { readPalette } from "../src/protocol/palette.js";
 import { titleFrom } from "../src/protocol/relay.js";
 import { type DeliveryView, type DurableEvent, type Snapshot, VERSION, type WakeView } from "../src/protocol/wire.js";
 import type { RexCheck } from "../src/rex/adapter.js";
@@ -18,7 +19,7 @@ import { MEMORY, memorySection, NOTICE, projectUpdates, recordedSection, REPORT,
 import { artifactIds, memorySchema, RETIRE_MEMORY, retireMemorySchema, StringEnum, thinkingLevels, Type } from "./schemas.js";
 
 const RECEIPT = "pi-projects-receipt", STATUS = "pi-projects-status", WIDGET = "pi-projects";
-const WAKE_BATCH_MS = 1500, BUSY_POLL_MS = 300, REFRESH_TRIES = 5;
+const WAKE_BATCH_MS = 1500, BUSY_POLL_MS = 300, REFRESH_TRIES = 5, THEME_POLL_MS = 500;
 const EMOJI: Record<string, string> = { "+1": "👍", eyes: "👀", check: "✅", heart: "❤️" };
 const SECTIONS = ["pi-projects-policy", "project-instructions", MEMORY, STATE];
 
@@ -65,6 +66,9 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     shortLinks = 0;
     warnedLegacy = false;
     timers = new Set<NodeJS.Timeout>();
+    themePoll?: NodeJS.Timeout;
+    /** The colors the supervisor has now. */
+    sentPalette?: string;
     deliveries = new Map<string, DeliveryView>();
     wakes = new Map<string, WakeView>();
     wakeScheduled = false;
@@ -88,6 +92,7 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     dispose(): void {
       this.disposed = true;
       for (const timer of this.timers) clearTimeout(timer);
+      clearInterval(this.themePoll);
       this.client?.close();
       this.client = undefined;
       if (this.ctx.hasUI) this.ctx.ui.setWidget(WIDGET, undefined);
@@ -123,6 +128,8 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
         });
         if (b.disposed) { client.close(); return; }
         b.client = client;
+        b.sentPalette = undefined;
+        shareTheme(b);
         const linkedAt = Date.now();
         client.onClose = () => {
           if (b.disposed) return;
@@ -165,6 +172,24 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
         for (let i = 0; i < 100 && readLock(projectsRoot, b.projectId)?.pid === pid; i++) await new Promise((resolve) => setTimeout(resolve, 100));
       }
     }
+  }
+  /**
+   * Sends Pi's current colors to the project's panes. Pi has no event for a theme change, and the same theme name can change
+   * its colors, so the colors themselves are compared.
+   */
+  function shareTheme(b: Binding): void {
+    const { client } = b;
+    if (b.disposed || !client || client.closed) return;
+    let palette = null;
+    // Pi throws for a context it has replaced, and when it runs without a theme.
+    try { if (b.ctx.hasUI) palette = readPalette(b.ctx.ui.theme) ?? null; } catch {}
+    const key = JSON.stringify(palette);
+    if (key === b.sentPalette) return;
+    b.sentPalette = key;
+    client.request("set_palette", { palette }, 5000).catch((error: { code?: string }) => {
+      // A supervisor from before this feature refuses it; anything else is tried again.
+      if (error.code !== "BAD_REQUEST" && b.sentPalette === key) b.sentPalette = undefined;
+    });
   }
   function reconnect(b: Binding, delay: number): void {
     b.later(delay, () => {
@@ -213,6 +238,7 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     const b = bound = new Binding(projectId, ctx);
     IndexDb.use(projectsRoot, (db) => db.acquire(projectId, file));
     b.rex = check;
+    b.themePoll = setInterval(() => shareTheme(b), THEME_POLL_MS);
     if (b.disposed) return false;
     recoverTriggers(b);
     try { await link(b); } catch (error) {

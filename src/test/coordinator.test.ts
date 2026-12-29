@@ -721,14 +721,14 @@ test("quitting closes project panes but keeps the supervisor; reload keeps the p
     const lock = readLock(w.projectsRoot, w.projectId)!;
     const overview = await WireClient.connect(lock.socketPath, 1000);
     viewers.push(overview);
-    overview.onEphemeral = (frame) => closedFrames.push(`overview:${frame.type}`);
+    overview.onEphemeral = (frame) => { if (frame.type === "project_closed") closedFrames.push(`overview:${frame.type}`); };
     await overview.hello({ role: "viewer", projectId: w.projectId, scope: "overview", rexBlock: "new1" });
     await host.send("/newtask Stay open");
     await w.client.request("open_rex_view", { scope: "T01" });
     await until("the thread tab", () => read().opened.length === 2);
     const tab = await WireClient.connect(lock.socketPath, 1000);
     viewers.push(tab);
-    tab.onEphemeral = (frame) => closedFrames.push(`tab:${frame.type}`);
+    tab.onEphemeral = (frame) => { if (frame.type === "project_closed") closedFrames.push(`tab:${frame.type}`); };
     await tab.hello({ role: "viewer", projectId: w.projectId, scope: "T01", rexBlock: "new2" });
     await assert.rejects(tab.request("close_viewers"), /only available to the coordinator/);
     const pid = w.supervisorPid();

@@ -5,6 +5,7 @@ import { getAgentDir, getMarkdownTheme, getPackageDir, SessionManager, } from "@
 import { Box, Container, Markdown, Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { ensureProjectDirs, expandHome, isInside, projectPaths, realOrSelf } from "../src/config/paths.js";
 import { checkRuntime, hostModulesDir, resolvePiBin } from "../src/config/preflight.js";
+import { readPalette } from "../src/protocol/palette.js";
 import { titleFrom } from "../src/protocol/relay.js";
 import { VERSION } from "../src/protocol/wire.js";
 import { readMemoryIndex } from "../src/supervisor/memory.js";
@@ -12,7 +13,7 @@ import { COORDINATOR_POLICY, HELP, receiptLines, stateSection } from "./policy.j
 import { MEMORY, memorySection, NOTICE, projectUpdates, recordedSection, REPORT, STATE, TRIGGER, WAKE } from "./project-context.js";
 import { artifactIds, memorySchema, RETIRE_MEMORY, retireMemorySchema, StringEnum, thinkingLevels, Type } from "./schemas.js";
 const RECEIPT = "pi-projects-receipt", STATUS = "pi-projects-status", WIDGET = "pi-projects";
-const WAKE_BATCH_MS = 1500, BUSY_POLL_MS = 300, REFRESH_TRIES = 5;
+const WAKE_BATCH_MS = 1500, BUSY_POLL_MS = 300, REFRESH_TRIES = 5, THEME_POLL_MS = 500;
 const EMOJI = { "+1": "👍", eyes: "👀", check: "✅", heart: "❤️" };
 const SECTIONS = ["pi-projects-policy", "project-instructions", MEMORY, STATE];
 const reportText = (r) => {
@@ -52,6 +53,9 @@ export default function piProjectsExtension(pi) {
         shortLinks = 0;
         warnedLegacy = false;
         timers = new Set();
+        themePoll;
+        /** The colors the supervisor has now. */
+        sentPalette;
         deliveries = new Map();
         wakes = new Map();
         wakeScheduled = false;
@@ -80,6 +84,7 @@ export default function piProjectsExtension(pi) {
             this.disposed = true;
             for (const timer of this.timers)
                 clearTimeout(timer);
+            clearInterval(this.themePoll);
             this.client?.close();
             this.client = undefined;
             if (this.ctx.hasUI)
@@ -124,6 +129,8 @@ export default function piProjectsExtension(pi) {
                     return;
                 }
                 b.client = client;
+                b.sentPalette = undefined;
+                shareTheme(b);
                 const linkedAt = Date.now();
                 client.onClose = () => {
                     if (b.disposed)
@@ -181,6 +188,31 @@ export default function piProjectsExtension(pi) {
                     await new Promise((resolve) => setTimeout(resolve, 100));
             }
         }
+    }
+    /**
+     * Sends Pi's current colors to the project's panes. Pi has no event for a theme change, and the same theme name can change
+     * its colors, so the colors themselves are compared.
+     */
+    function shareTheme(b) {
+        const { client } = b;
+        if (b.disposed || !client || client.closed)
+            return;
+        let palette = null;
+        // Pi throws for a context it has replaced, and when it runs without a theme.
+        try {
+            if (b.ctx.hasUI)
+                palette = readPalette(b.ctx.ui.theme) ?? null;
+        }
+        catch { }
+        const key = JSON.stringify(palette);
+        if (key === b.sentPalette)
+            return;
+        b.sentPalette = key;
+        client.request("set_palette", { palette }, 5000).catch((error) => {
+            // A supervisor from before this feature refuses it; anything else is tried again.
+            if (error.code !== "BAD_REQUEST" && b.sentPalette === key)
+                b.sentPalette = undefined;
+        });
     }
     function reconnect(b, delay) {
         b.later(delay, () => {
@@ -243,6 +275,7 @@ export default function piProjectsExtension(pi) {
         const b = bound = new Binding(projectId, ctx);
         IndexDb.use(projectsRoot, (db) => db.acquire(projectId, file));
         b.rex = check;
+        b.themePoll = setInterval(() => shareTheme(b), THEME_POLL_MS);
         if (b.disposed)
             return false;
         recoverTriggers(b);

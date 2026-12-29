@@ -80,9 +80,9 @@ describe("viewer", { concurrency: 4 }, () => {
             await w.client.request("update_memory", { slug: "old", title: "Old decision", content: "x" });
             await v.shows(/No threads yet/);
             v.terminal.type(TAB, TAB);
-            await v.shows(/Notes \(1\)[\s\S]*Old decision/);
+            await v.shows(/Notes {2}1[\s\S]*Old decision/);
             await w.client.request("retire_memory", { slug: "old" });
-            await v.shows(/Notes \(0\)/);
+            await v.shows(/Notes {2}0/);
             assert.doesNotMatch(v.screen(), /Old decision/);
         }
         finally {
@@ -95,16 +95,16 @@ describe("viewer", { concurrency: 4 }, () => {
         const v = open(w);
         try {
             const id = await w.start("Review");
-            await v.shows(/\[D\] resolve/);
+            await v.shows(/D resolve/);
             v.terminal.type("D", "n");
-            await v.shows(/\[D\] resolve/);
+            await v.shows(/D resolve/);
             v.terminal.type("D", "y");
-            await v.shows(/\[R\] reopen/);
+            await v.shows(/R reopen/);
             v.terminal.type("R");
-            await v.shows(/\[D\] resolve/);
+            await v.shows(/D resolve/);
             assert.deepEqual(w.events.filter((e) => ["thread_resolved", "thread_reopened"].includes(e.type)).map((e) => e.payload.by), ["user", "user"]);
             await w.client.request("stop_task", { threadId: id });
-            await v.shows(/\[R\] run again/);
+            await v.shows(/R run again/);
             v.terminal.type("R");
             await until("retry", () => w.asks.some((a) => a.last.includes('kind="retry"')));
             await w.state(id, "idle");
@@ -133,11 +133,18 @@ describe("viewer", { concurrency: 4 }, () => {
         const v = open(w);
         try {
             await v.shows(/No threads yet/);
-            await v.shows(/Default model +fake\/script · low/);
+            // The default model is in the help, not in the header.
+            assert.doesNotMatch(v.screen(), /fake\/script/);
+            v.terminal.type("?");
+            await v.shows(/Help +Overview[\s\S]*Move/);
+            v.terminal.type(...Array(20).fill(DOWN));
+            await v.shows(/New threads use\n +fake\/script · low/);
+            v.terminal.type(ESC);
+            await v.shows(/No threads yet/);
             await w.start("Design workflow");
             await w.start("Add harnesses");
-            await v.shows(/NEEDS YOU \(1\)\n❯ ! T01 {2}Design workflow *\n +Run the data migration\?/);
-            await v.shows(/WORKING \(1\)\n {2}● T02 {2}Add harnesses +1\/2\n +Testing the sandbox/);
+            await v.shows(/! Needs you {3}1\n▌ {2}! T01 {2}Design workflow +now\n▌ +Run the data migration\?/);
+            await v.shows(/Working {2}1\n {3}● T02 {2}Add harnesses +1\/2 {2}now\n +Testing the sandbox/);
             assert.deepEqual([v.terminal.status.state, v.terminal.status.kind], ["blocked", "question"]);
             await assert.rejects(w.client.request("resolve_task", { threadId: "T01", userInitiated: true }), /open questions/);
             await assert.rejects(w.client.request("resolve_task", { threadId: "T02", userInitiated: true }), /stop it first/);
@@ -145,7 +152,7 @@ describe("viewer", { concurrency: 4 }, () => {
             await v.shows(/1 Run it\n.*2 Skip\n.*3 Answer in your own words/);
             v.terminal.type("1");
             await w.state("T01", "idle");
-            await v.shows(/IDLE \(1\)\n❯ ○ T01/);
+            await v.shows(/Idle {2}1\n▌ {2}○ T01/);
             assert.equal(v.terminal.status.state, "clear");
             // The selection stays on T01 although it moved below T02. Drafts survive Escape.
             v.terminal.type("r", "h", "e", "y", ESC, "r");
@@ -155,16 +162,16 @@ describe("viewer", { concurrency: 4 }, () => {
             // While T01 answers, it is above T02 again. Wait until it is back below.
             await w.state("T01", "idle");
             await sleep(150);
-            await v.shows(/IDLE \(1\)\n❯ ○ T01/);
+            await v.shows(/Idle {2}1\n▌ {2}○ T01/);
             v.terminal.type("k", "x");
-            await v.shows(/Stop T02 · Add harnesses\? y\/N/);
+            await v.shows(/Stop T02 · Add harnesses\?\n y yes {3}any other key no/);
             v.terminal.type("n");
             await sleep(150);
             assert.equal((await w.thread("T02")).thread.state, "running");
             v.terminal.type("x", "y");
             await w.state("T02", "stopped");
             v.terminal.type("/", "h", "a", "r", "n");
-            await v.shows(/1 match\n❯ ■ T02/);
+            await v.shows(/1 match\n▌ {2}■ T02/);
             v.terminal.type(ESC, "+", ..."Fix the login page", ENTER);
             await v.shows(/T03 {2}Fix the login page/);
             writeFileSync(path.join(w.workspace, "notes.md"), "# Notes for you");
@@ -173,9 +180,9 @@ describe("viewer", { concurrency: 4 }, () => {
             v.terminal.type("+", ..."notes.md", ENTER);
             await v.shows(/notes\.md +You · 15 B · now\n +Notes for you/);
             v.terminal.type(DOWN, DOWN, "p");
-            await v.shows(/Pinned \(1\)\n❯ 📄 ★ notes\.md/);
+            await v.shows(/Pinned {2}1\n▌ {2}★ notes\.md/);
             v.terminal.type(TAB);
-            await v.shows(/Notes \(0\)/);
+            await v.shows(/Notes {2}0/);
             v.terminal.type("q");
             assert.equal(v.exited(), 0);
         }
@@ -189,19 +196,19 @@ describe("viewer", { concurrency: 4 }, () => {
         const v = open(w);
         try {
             await v.shows(/No threads yet/);
-            assert.doesNotMatch(v.screen(), /PROGRESS/, "nothing is shown without progress items");
+            assert.doesNotMatch(v.screen(), /Progress/, "nothing is shown without progress items");
             const id = await w.start("Build progress");
             await w.state(id, "idle");
-            await v.shows(/IDLE \(1\)/);
+            await v.shows(/Idle {2}1/);
             await w.client.request("update_progress", { items: [
                     { status: "done", text: "Plan the work" },
                     { status: "in_progress", text: "Build the progress block with a longer label", threadId: id },
                     { status: "pending", text: "Verify in a narrow pane" },
                 ] });
-            await v.shows(/PROGRESS +1\/3 done\n.*✓ Plan the work\n.*✱ Build the progress block[\s\S]*○ Verify in a narrow pane/);
+            await v.shows(/Progress +1 of 3\n.*✓ Plan the work\n.*✱ Build the progress block[\s\S]*○ Verify in a narrow pane/);
             await v.shows(/Build the progress block[\s\S]*T01/);
             const screen = v.screen();
-            assert.ok(screen.indexOf("PROGRESS") < screen.indexOf("IDLE (1)"), "the block is above the thread list");
+            assert.ok(screen.indexOf("Progress") < screen.indexOf("Idle  1"), "the block is above the thread list");
             // Narrow: item text wraps instead of disappearing, and control codes stay out.
             await w.client.request("update_progress", { items: [
                     { status: "done", text: "Plan the work" },
@@ -209,19 +216,19 @@ describe("viewer", { concurrency: 4 }, () => {
                     { status: "pending", text: "Verify in a narrow pane" },
                 ] });
             v.terminal.resize(32);
-            await v.shows(/PROGRESS +1\/3 done/);
-            await v.shows(/Build a narrow[\s\S]*progress[\s\S]*label that wraps/);
+            await v.shows(/Progress +1 of 3/);
+            await v.shows(/Build a narrow[\s\S]*T01\n +progress label that\n +wraps/);
             assert.ok(!v.screen().includes("\u001b[31m"), "escape codes from item text are stripped");
             // Short: the block gives up lines so the thread list stays visible.
-            v.terminal.resize(60, 14);
-            await v.shows(/PROGRESS +1\/3 done/);
-            await v.shows(/IDLE \(1\)/);
+            v.terminal.resize(60, 12);
+            await v.shows(/Progress +1 of 3/);
+            await v.shows(/Idle {2}1/);
             await v.shows(/… \d+ more/);
             // Clearing hides the block again.
             v.terminal.resize(60, 40);
             await w.client.request("update_progress", { items: [] });
-            await until("the progress block to disappear", () => !/PROGRESS/.test(v.screen()));
-            await v.shows(/IDLE \(1\)/);
+            await until("the progress block to disappear", () => !/Progress/.test(v.screen()));
+            await v.shows(/Idle {2}1/);
         }
         finally {
             v.app.quit();
@@ -234,7 +241,7 @@ describe("viewer", { concurrency: 4 }, () => {
         try {
             const id = await w.start("Work");
             await w.state(id, "idle");
-            await v.shows(/IDLE \(1\)/);
+            await v.shows(/Idle {2}1/);
             const long = "Long first item ".repeat(11).trim();
             await w.client.request("update_progress", { items: [
                     { status: "done", text: long },
@@ -244,12 +251,12 @@ describe("viewer", { concurrency: 4 }, () => {
                 ] });
             // Reviewer's case: 24 columns x 30 rows, a 180-character first item and 10/12 done.
             v.terminal.resize(24, 30);
-            await v.shows(/PROGRESS +10\/12 done/);
-            await v.shows(/Current active task/);
+            await v.shows(/Progress +10 of 12/);
+            await v.shows(/Current +T01\n +active task/);
             await v.shows(/Next pending task/);
             await v.shows(/… 3 more/);
             await v.shows(/Done 10/);
-            const block = v.screen().split("PROGRESS")[1].split("─")[0];
+            const block = v.screen().split("Progress")[1].split("─")[0];
             assert.ok(block.split("\n").length >= 11, `the block uses the available lines instead of wasting them:\n${v.screen()}`);
             // A two-line block still shows the current item and an accurate hidden count.
             await w.client.request("update_progress", { items: [
@@ -257,9 +264,9 @@ describe("viewer", { concurrency: 4 }, () => {
                     { status: "in_progress", text: "Now working" },
                     { status: "pending", text: "Later work" },
                 ] });
-            v.terminal.resize(60, 13);
-            await v.shows(/PROGRESS +1\/3 done\n[^\n]*Now working[^\n]*\+2 more/);
-            await v.shows(/IDLE \(1\)/);
+            v.terminal.resize(60, 11);
+            await v.shows(/Progress +1 of 3\n[^\n]*Now working[^\n]*\+2 more/);
+            await v.shows(/Idle {2}1/);
             // The active item stays visible even when it is late in a long list at full height.
             await w.client.request("update_progress", { items: [
                     ...Array.from({ length: 10 }, (_, i) => ({ status: "done", text: `Task ${i + 1}` })),
@@ -267,7 +274,7 @@ describe("viewer", { concurrency: 4 }, () => {
                     { status: "pending", text: "After active" },
                 ] });
             v.terminal.resize(60, 40);
-            await v.shows(/PROGRESS +10\/12 done/);
+            await v.shows(/Progress +10 of 12/);
             await v.shows(/Late active item/);
             await v.shows(/After active/);
             await v.shows(/… 2 more/);
@@ -286,16 +293,16 @@ describe("viewer", { concurrency: 4 }, () => {
             for (const id of ids)
                 await w.state(id, "idle");
             v.terminal.resize(60, 16);
-            await v.shows(/IDLE \(6\)/);
+            await v.shows(/Idle {2}6/);
             for (let i = 0; i < 4; i++)
                 v.terminal.type("j");
             await sleep(100);
-            const chosen = v.screen().split("\n").find((line) => line.includes("❯"));
+            const chosen = v.screen().split("\n").find((line) => line.includes("▌"));
             const selectedId = /T\d+/.exec(chosen ?? "")?.[0];
             assert.ok(selectedId, `a thread is selected:\n${v.screen()}`);
             await w.client.request("update_progress", { items: Array.from({ length: 12 }, (_, i) => ({ status: "done", text: `Item ${i + 1}` })) });
-            await v.shows(/PROGRESS +12\/12 done/);
-            await until("the selected thread to stay visible", () => v.screen().split("\n").some((line) => line.includes("❯") && line.includes(selectedId)));
+            await v.shows(/Progress +12 of 12/);
+            await until("the selected thread to stay visible", () => v.screen().split("\n").some((line) => line.includes("▌") && line.includes(selectedId)));
         }
         finally {
             v.app.quit();
@@ -353,19 +360,19 @@ describe("viewer", { concurrency: 4 }, () => {
                 await sleep(5);
             }
             // With no threads, the newest file is selected.
-            await v.shows(/Artifacts \(2\) +\[c\] all\n❯ 📄 two\.md[\s\S]*No threads yet[\s\S]*\[Enter\] open {2}\[p\] pin {2}\[c\] all files/);
+            await v.shows(/Recent files {2}2 +c all files\n▌ {2}two\.md[\s\S]*No threads yet[\s\S]*Enter open {3}p pin {3}c all files/);
             const id = await w.start("Say hi");
             await w.state(id, "idle");
-            await v.shows(/IDLE \(1\)\n❯ ○ T01[\s\S]*\[Enter\] tab {2}\[a\] answer/);
-            v.terminal.type("k");
-            await v.shows(/📄 two\.md.*\n❯ 📄 one\.md[\s\S]*\[Enter\] open/);
+            await v.shows(/Idle {2}1\n▌ {2}○ T01[\s\S]*Enter open {3}r reply {3}D resolve/);
+            v.terminal.type("j", "j");
+            await v.shows(/two\.md.*\n▌ {2}one\.md[\s\S]*Enter open/);
             // Thread keys do nothing on a file.
             v.terminal.type("a", "x", "r", ENTER);
             await until("the file to open", () => opened.length === 1);
             assert.equal(readFileSync(opened[0], "utf8"), "one");
             const y = v.screen().split("\n").findIndex((l) => l.includes("two.md")) + 1;
             v.terminal.type(`\u001b[<0;8;${y}M`, `\u001b[<0;8;${y}m`);
-            await v.shows(/❯ 📄 two\.md/);
+            await v.shows(/▌ {2}two\.md/);
             v.terminal.type(ENTER);
             await until("the clicked file to open", () => opened.length === 2);
             assert.equal(readFileSync(opened[1], "utf8"), "two");
@@ -387,7 +394,7 @@ describe("viewer", { concurrency: 4 }, () => {
         const id = await w.start("Serve it");
         const v = open(w, id);
         try {
-            await v.shows(/T01 · Serve it +○ idle\n.*fake\/script \(project default\) · /);
+            await v.shows(/T01 {2}Serve it +○ idle\n.*fake\/script \(project default\) · low/);
             await v.shows(/New thread from project chat · M001[\s\S]*│ Please do: Serve it[\s\S]*Brief for Serve it[\s\S]*Result[\s\S]*Bold move/);
             await v.shows(/⚙ Dev server/);
             v.terminal.type("J", "1");
@@ -417,9 +424,9 @@ describe("viewer", { concurrency: 4 }, () => {
             await w.reconnect();
             await v.shows(/You · M002/);
             await until("reconnection", () => !/not running|Reconnecting|Cannot reach/.test(v.screen()));
-            await v.shows(/\[D\] resolve/);
+            await v.shows(/D resolve/);
             v.terminal.type("D", "y");
-            await v.shows(/✓ resolved[\s\S]*\[R\] reopen/);
+            await v.shows(/✓ resolved[\s\S]*R reopen/);
             v.terminal.type("R");
             await w.state(id, "idle");
             await w.client.request("shutdown", { stopJobs: true });
@@ -442,7 +449,7 @@ describe("viewer", { concurrency: 4 }, () => {
         const id = await w.start("Gate");
         const v = open(w, id);
         try {
-            await v.shows(/\? Permission · Allow bash\?/);
+            await v.shows(/! Permission +a answer\n +Allow bash\?/);
             assert.equal(v.terminal.status.kind, "permission");
             v.terminal.type("a");
             await v.shows(/1 Yes\n.*2 No\n.*3 Answer in your own words/);

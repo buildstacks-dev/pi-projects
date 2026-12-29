@@ -4,8 +4,8 @@
 
 Run several Pi agents from one conversation. You talk to a coordinator; it starts worker threads, passes your messages on word for word, and brings back reports and questions. In [Rex](https://www.superlogical.com/rex), an Overview pane and a tab per thread show the work as it happens.
 
-![A coordinator and its Overview](https://raw.githubusercontent.com/buildstacks-dev/pi-projects/main/docs/screenshot.png)
-*Demo data: the coordinator on the left, the Overview on the right.*
+![The Overview and a thread's tab](https://raw.githubusercontent.com/buildstacks-dev/pi-projects/main/docs/screenshot.png)
+*Demo data: the Overview on the left, a thread's tab on the right.*
 
 Needs macOS or Linux, Pi 1.11 or later, Node 22.19 or later, and [Rex](https://www.superlogical.com/rex). On Linux, everything except Rex itself has been tested.
 
@@ -33,6 +33,12 @@ A folder has one project, and threads run several pieces of work side by side in
 - `/project open` opens this folder's project, or the nearest one above it. Add a name or ID to open another; Pi moves to that project's folder.
 - `/project list` shows every project with its ID and folder.
 - `/project archive` sets the project aside, without deleting anything, so the folder can start a new one.
+
+## The panes
+
+The Overview lists what needs you first, then threads to retry, working, queued and idle ones, recent files and resolved threads. The bottom line shows the main keys for what is selected; `?` shows all of them, what the marks mean and the project's default model. `Esc` goes back.
+
+The panes use the colors of the theme Pi is showing, and follow it while they are open: a change in `/settings`, a light/dark switch, or an edit to your active custom theme. If Pi's colors are not available, the panes use your terminal's own.
 
 ## Project progress at a glance
 
@@ -108,7 +114,7 @@ To keep the data elsewhere, set `PI_PROJECTS_ROOT`. The folder has its own `.git
 - `/project close` stops workers and background jobs. Quitting Pi closes the project's Overview and thread panes, but the supervisor, threads and background jobs keep running; `/project open` brings the panes back.
 - If the Mac sleeps mid-run, the thread is marked interrupted. Use `/retry T01`.
 - Threads share the project folder and can change the same files, unless you ask for a worktree.
-- Threads that do not name a model use the project's default. `/project model` shows it and opens a picker, `/project model <provider/id>` sets it, and `/project model default` resets it to Pi's default for threads that inherit it, including on their next run and in restored sessions. `/project status` and the Overview show the project default. A thread started with `/newtask --model <provider/id>` (or changed with `set_thread_model` or `/retry T01 --model <provider/id>`) keeps its own model, and its tab header and start receipt show the model that will run. If a thread's model is no longer available, use `/retry T01 --model <provider/id>`.
+- Threads that do not name a model use the project's default. `/project model` shows it and opens a picker, `/project model <provider/id>` sets it, and `/project model default` resets it to Pi's default for threads that inherit it, including on their next run and in restored sessions. `/project status` and the `?` help in the Overview show the project default. A thread started with `/newtask --model <provider/id>` (or changed with `set_thread_model` or `/retry T01 --model <provider/id>`) keeps its own model, and its tab header and start receipt show the model that will run. If a thread's model is no longer available, use `/retry T01 --model <provider/id>`.
 - For new threads the coordinator may pick a model and thinking level to fit the work, choosing only from the available models in its state; a specific model or effort you ask for takes priority. It records a one-line reason, shown in the start receipt, its state and the thread header, and leaves the project defaults in place when they fit. If it is unsure about the model or effort, it may ask you; without a reply in about 10 seconds it starts with its proposal anyway, but cancelling the prompt does not start the thread. You can always override the model or effort afterwards: ask in chat (`set_thread_model`), type `/model <provider/id> [thinking level]` or `/model default` in the reply box (`r`) of a thread's tab or Overview, or use `/retry T01 --model <provider/id>` or `/newtask --model <provider/id>`. The `/model` command in the reply box changes the thread directly and is never sent to the worker. That ask-and-proceed timeout applies only to model or effort choice, never to permissions, approvals or pending questions.
 - An approval counts when you press a key for it or plainly say it, such as "yes" when only one question is open or "yes T03". A plain yes picks a one-off or simple allow option; name a wider or persistent option to choose it. Negations, mixed replies and looser wording are asked to confirm.
 - After a sudden shutdown, open Pi in the same folder and type `/project open`, then `/retry` for each interrupted thread.
