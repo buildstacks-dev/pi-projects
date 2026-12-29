@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { IndexDb } from "../db/index-db.js";
+import { scratchIdentity } from "../supervisor/core.js";
 import { outsideAgentFor } from "../supervisor/outside.js";
-import { type Ask, coordinator, installOutsideProvider, register, type Say, sleep, until, world } from "./helpers.js";
+import { type Ask, coordinator, fakeRex, homeOf, installOutsideProvider, PI_BIN, register, run, type Say, sleep, until, world } from "./helpers.js";
 
 const done: Say = { text: "ok" };
 const call = (name: string, args: unknown = {}): Say => ({ tools: [{ name, args }] });
@@ -93,6 +99,24 @@ test("outside model gates: unknown behaves as before, cancel changes nothing, co
     const inherited = await w.client.request("start_task", { title: "Inherited", brief: "b", citedMessageIds: [await w.ask("Inherited confirmed")], outsideConfirmed: true });
     await w.state(inherited.threadId, "idle");
 
+    // A scratch thread that inherits an outside default still starts after both confirmations (scratch path outside the project).
+    const scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "pi-outside-scratch-")));
+    try {
+      const identity = scratchIdentity(scratch), scratchMsg = await w.ask("Scratch inherited");
+      await assert.rejects(
+        w.client.request("start_task", { title: "Scratch inherited", brief: "b", citedMessageIds: [scratchMsg], scratch: true, cwd: scratch }),
+        (error: any) => error.code === "NEEDS_CONFIRM" && error.data?.identity === identity,
+      );
+      await assert.rejects(
+        w.client.request("start_task", { title: "Scratch inherited", brief: "b", citedMessageIds: [scratchMsg], scratch: true, cwd: scratch, confirmed: identity }),
+        (error: any) => error.code === "NEEDS_CONFIRM" && error.message === NOTICE,
+      );
+      const scratchThread = await w.client.request("start_task", { title: "Scratch inherited", brief: "b", citedMessageIds: [scratchMsg], scratch: true, cwd: scratch, confirmed: identity, outsideConfirmed: true });
+      await w.state(scratchThread.threadId, "idle");
+      assert.equal((await w.thread(scratchThread.threadId)).thread.cwd, scratch);
+      assert.equal((await w.thread(scratchThread.threadId)).thread.outsideAgent, "Acme");
+    } finally { rmSync(scratch, { recursive: true, force: true }); }
+
     // A retry of a thread never confirmed on an outside model asks; cancel changes neither model nor run.
     const plain = await w.client.request("start_task", { title: "Plain retry", brief: "b", citedMessageIds: [await w.ask("Plain please")], model: "fake/other" });
     await w.state(plain.threadId, "idle");
@@ -109,6 +133,42 @@ test("outside model gates: unknown behaves as before, cancel changes nothing, co
     await w.state(plain.threadId, "idle");
     assert.equal((await w.thread(plain.threadId)).thread.model, "outside/agent");
   } finally { await w.close(); }
+});
+
+test("without a screen the coordinator action is refused with the same explanation and starts no thread", async () => {
+  let screenless = false;
+  const w = await world((ask: Ask): Say => {
+    if (!screenless || ask.thread !== "coordinator") return done;
+    if (ask.lastRole === "tool") return { text: "Seen the refusal." };
+    if (ask.last.includes("SCREENLESS_START")) {
+      return call("start_task", { title: "No screen task", brief: "b", citedMessageIds: [tagOf(ask.last)!], model: "outside/agent", thinkingLevel: "low", modelReason: "User asked for outside/agent" });
+    }
+    return { text: "Done." };
+  }, { setup: ({ agentDir }) => installOutsideProvider(agentDir, { delayMs: 250 }) });
+  register(w);
+  let host: Awaited<ReturnType<typeof coordinator>> | undefined;
+  try {
+    host = await coordinator(w);
+    await host.send("/project open Test");
+    await until("the catalog to reach the supervisor", () => w.store((s) => s.state("model_catalog") ?? "").includes("outside/agent"));
+    await host.say("hello");
+    const session = host.sessionFile;
+    assert.ok(existsSync(session), "the coordinator session was saved");
+    await host.close();
+    host = undefined;
+    IndexDb.use(w.projectsRoot, (db) => db.acquire(w.projectId, session, 0));
+    screenless = true;
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: homeOf(w), PI_CODING_AGENT_DIR: w.agentDir, PI_OFFLINE: "1", PI_PROJECTS_TIMINGS: JSON.stringify({ updateSettleMs: 300, jobBatchMs: 100, jobPollMs: 100, stopGraceMs: 1500, stopKillMs: 1000 }), REX_BIN: fakeRex(w.dir).bin, REX_BLOCK: "chat" };
+    delete env.PI_PROJECT_ROLE; delete env.PI_PROJECTS_ROOT;
+    const extension = fileURLToPath(new URL("../../extensions/projects.js", import.meta.url));
+    const child = run(PI_BIN!, ["-p", "--session", session, "-e", extension, "SCREENLESS_START"], { cwd: w.workspace, env });
+    const { code, output } = await child.done;
+    assert.equal(code, 0, output);
+    const refusal = w.asks.filter((a) => a.thread === "coordinator").find((a) => a.lastRole === "tool" && a.last.includes("There is no screen to ask on"));
+    assert.ok(refusal, "the coordinator tool received the no-screen refusal");
+    assert.match(refusal!.last, /Outside can't use project tools: no progress updates, no messages to other threads, and it may change files without asking\. Best for one-off tasks\. There is no screen to ask on, so the action was refused\./);
+    assert.equal((await w.snapshot()).threads.length, 0, "no thread was started without a screen");
+  } finally { await host?.close(); await w.close(); }
 });
 
 test("coordinator, commands and project defaults show the notice and cancel cleanly; instructions cover outside agents", async () => {

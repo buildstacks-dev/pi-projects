@@ -416,7 +416,7 @@ export class Daemon {
       case "start_task": {
         const result = router.startTask(b, git.repo ? (id, title, cwd) => this.worktrees.plan(id, title, cwd, git.repo!) : undefined);
         const project = store.projectRow();
-        if (b.outsideConfirmed === true && this.outsideFor(b.model ?? this.defaultModel(this.taskFolder(b.cwd)))) this.markAcked(result.threadId);
+        if (b.outsideConfirmed === true && this.outsideFor(b.model ?? this.defaultModel(store.threadRow(result.threadId)!.cwd))) this.markAcked(result.threadId);
         return { ...result, worktree: !!git.repo, model: b.model ?? project.default_model ?? null, thinkingLevel: b.thinkingLevel ?? project.default_thinking };
       }
       case "check_worktree": return inspectRepo(this.taskFolder(b.cwd)).then(async (repo) => {
