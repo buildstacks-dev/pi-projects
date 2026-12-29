@@ -17,9 +17,10 @@ permissions:
   contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event.action != 'labeled' || github.event.label.name == 'test-all-os' }}
 jobs:
   test:
+    if: github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'test-all-os'
     strategy:
       fail-fast: false
       matrix:
