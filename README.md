@@ -30,9 +30,18 @@ Rex is required: `/project init` and `/project open` only run when Rex is instal
 A folder has one project, and threads run several pieces of work side by side in it.
 
 - `/project init` starts this folder's project, or opens it if there is one. New projects do not copy the coordinator's model: threads use Pi's default model until you choose a project default with `/project model`.
-- `/project open` opens this folder's project, or the nearest one above it. Add a name or ID to open another; Pi moves to that project's folder.
+- `/project open` opens this folder's project, or the nearest one above it. Add a name or ID to open another; Pi moves to that project's folder. The coordinator goes on in the project's last conversation, also after `/project close` or `/project archive`.
 - `/project list` shows every project with its ID and folder.
 - `/project archive` sets the project aside, without deleting anything, so the folder can start a new one.
+
+### Going on where you left off
+
+After you quit Pi, start `pi` in the folder and type `/project open`: the last conversation is back, on screen and in the coordinator's context.
+
+- For a fresh start, type `/new` while the project is open. The empty conversation keeps the project, and later opens resume that one.
+- `/compact` and `/tree` work as usual. `/resume` to an earlier conversation of the project takes the project back there; `/resume` to any other one leaves the project.
+- If you had already been talking before `/project open`, that conversation stays saved, and `/resume` goes back to it.
+- If the last conversation is missing, unreadable, from another folder or still open in another Pi, you are told why, and the project opens in the current conversation or a new one. Two Pi processes never share one. When you take a project over from another Pi, that one leaves the project and says so.
 
 ## The panes
 
