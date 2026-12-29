@@ -294,12 +294,16 @@ export class BaseApp {
             return;
         const text = value.trim();
         this.setPrompt();
+        this.draftSending(prompt.key);
         this.drafts.delete(prompt.key);
-        if (!text)
+        if (!text) {
+            this.draftSent(prompt.key, true);
             return;
+        }
         this.act(async () => {
             try {
                 await prompt.run(text);
+                this.draftSent(prompt.key, true);
             }
             catch (error) {
                 const later = this.draft(prompt.key);
@@ -307,6 +311,7 @@ export class BaseApp {
                 this.setDraft(prompt.key, restored);
                 if (this.prompt?.kind === "edit" && this.prompt.key === prompt.key)
                     this.editor.setText(restored);
+                this.draftSent(prompt.key, false);
                 throw error;
             }
         });
@@ -490,6 +495,10 @@ export class BaseApp {
         this.drafts.set(key, text);
     else
         this.drafts.delete(key); }
+    /** A reply draft is about to be sent; the draft is still available. */
+    draftSending(_key) { }
+    /** The send finished. On failure the draft has already been restored. */
+    draftSent(_key, _ok) { }
     showModal(component, options, hints, cancel) {
         this.closeModal();
         this.modal = { overlay: this.tui.showOverlay(component, options), component, hints, cancel };

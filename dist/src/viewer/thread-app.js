@@ -15,8 +15,10 @@ export class ThreadApp extends BaseApp {
     /** Markdown is parsed once per item and width, so live updates stay cheap in long threads. */
     cache = new Map();
     lastWidth = 0;
-    /** Quotes of comments added with c, so the footer can count what is still waiting in the draft. The draft itself is the only text sent. */
-    commentQuotes = [];
+    /** Where comments added with c sit in the reply draft. The draft itself is the only text sent. */
+    commentSpans = [];
+    spanText = "";
+    sending;
     constructor(options) {
         super(options);
         this.scope = this.threadId = options.threadId.toUpperCase();
@@ -349,22 +351,61 @@ export class ThreadApp extends BaseApp {
         this.confirm(`Stop ${job.id} · ${job.description}?`, async () => { await this.request("stop_job", { jobId: job.id }); this.say(`Stopping ${job.id}`); });
     }
     replyKey() { return `reply:${this.threadId}`; }
-    /** How many comments added with c are still in this thread's reply draft. */
-    waitingComments() {
+    /** Moves the comment spans through an edit to the draft, dropping those that were deleted. */
+    syncSpans() {
         const draft = this.draft(this.replyKey());
-        if (!draft)
-            return 0;
-        let from = 0, count = 0;
-        for (const quote of this.commentQuotes) {
-            const at = draft.indexOf(quote, from);
-            if (at < 0)
-                continue;
-            count++;
-            from = at + quote.length;
-        }
-        return count;
+        if (draft === this.spanText)
+            return;
+        const old = this.spanText;
+        let prefix = 0;
+        const shared = Math.min(old.length, draft.length);
+        while (prefix < shared && old.charCodeAt(prefix) === draft.charCodeAt(prefix))
+            prefix++;
+        let suffix = 0;
+        const rest = Math.min(old.length - prefix, draft.length - prefix);
+        while (suffix < rest && old.charCodeAt(old.length - 1 - suffix) === draft.charCodeAt(draft.length - 1 - suffix))
+            suffix++;
+        const oldEnd = old.length - suffix, newEnd = draft.length - suffix, delta = draft.length - old.length;
+        const move = (at, end) => at <= prefix ? at : at >= oldEnd ? at + delta : end ? newEnd : prefix;
+        this.commentSpans = this.commentSpans.flatMap((span) => {
+            const start = move(span.start, false), end = move(span.end, true);
+            return end > start ? [{ start, end }] : [];
+        });
+        this.spanText = draft;
     }
-    commentOnSelection(t) {
+    waitingComments() {
+        this.syncSpans();
+        return this.commentSpans.length;
+    }
+    /** The send starts with the draft still here; a failed one restores it before draftSent(false). */
+    draftSending(key) {
+        if (key !== this.replyKey())
+            return;
+        this.syncSpans();
+        this.sending = { spans: this.commentSpans, text: this.spanText };
+        this.commentSpans = [];
+        this.spanText = "";
+    }
+    draftSent(key, ok) {
+        if (key !== this.replyKey())
+            return;
+        const sent = this.sending;
+        this.sending = undefined;
+        if (!sent || ok)
+            return;
+        // The restored draft starts with the trimmed sent text; newer comments follow it.
+        const text = sent.text.trim();
+        const lead = sent.text.length - sent.text.trimStart().length;
+        const restored = this.draft(key);
+        const mapped = sent.spans.flatMap((span) => {
+            const start = Math.max(0, span.start - lead), end = Math.min(text.length, span.end - lead);
+            return end > start ? [{ start, end }] : [];
+        });
+        this.syncSpans();
+        this.commentSpans = [...mapped, ...this.commentSpans];
+        this.spanText = restored;
+    }
+    commentOnSelection() {
         const selection = this.selectedText();
         if (!selection) {
             this.say("Select text first");
@@ -377,8 +418,11 @@ export class ThreadApp extends BaseApp {
             if (!block)
                 return;
             const key = this.replyKey();
-            this.setDraft(key, formatSelectionComment(selection, value, this.draft(key)));
-            this.commentQuotes.push(block.split("\n\n")[0]);
+            const next = formatSelectionComment(selection, value, this.draft(key));
+            this.setDraft(key, next);
+            this.syncSpans();
+            this.commentSpans.push({ start: next.length - block.length, end: next.length });
+            this.spanText = next;
             this.clearSelection();
             this.setJob();
             this.render();
@@ -440,7 +484,7 @@ export class ThreadApp extends BaseApp {
             return;
         }
         switch (key) {
-            case "c": return this.commentOnSelection(t);
+            case "c": return this.commentOnSelection();
             case "r":
                 this.setJob();
                 return this.reply(t.id, t.title);

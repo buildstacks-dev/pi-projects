@@ -280,14 +280,16 @@ export abstract class BaseApp {
     if (prompt?.kind !== "edit") return;
     const text = value.trim();
     this.setPrompt();
+    this.draftSending(prompt.key);
     this.drafts.delete(prompt.key);
-    if (!text) return;
+    if (!text) { this.draftSent(prompt.key, true); return; }
     this.act(async () => {
-      try { await prompt.run(text); } catch (error) {
+      try { await prompt.run(text); this.draftSent(prompt.key, true); } catch (error) {
         const later = this.draft(prompt.key);
         const restored = later.trim() ? `${text}\n\n${later}` : text;
         this.setDraft(prompt.key, restored);
         if (this.prompt?.kind === "edit" && this.prompt.key === prompt.key) this.editor.setText(restored);
+        this.draftSent(prompt.key, false);
         throw error;
       }
     });
@@ -442,6 +444,10 @@ export abstract class BaseApp {
   protected clearSelection(): void { this.tui.resetTextSelection(); }
   protected draft(key: string): string { return this.drafts.get(key) ?? ""; }
   protected setDraft(key: string, text: string): void { if (text) this.drafts.set(key, text); else this.drafts.delete(key); }
+  /** A reply draft is about to be sent; the draft is still available. */
+  protected draftSending(_key: string): void {}
+  /** The send finished. On failure the draft has already been restored. */
+  protected draftSent(_key: string, _ok: boolean): void {}
   protected showModal(component: Component, options?: OverlayOptions, hints?: Hint[], cancel?: () => void): void {
     this.closeModal();
     this.modal = { overlay: this.tui.showOverlay(component, options), component, hints, cancel };

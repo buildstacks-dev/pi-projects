@@ -753,6 +753,7 @@ test("thread tab: a reply in flight does not wipe a newer comment draft", async 
     v.terminal.type(ESC);
     releaseSend();
     await v.shows(/Sent to T01/);
+    await v.shows(/r review 1 comment/); // a comment added during the send is still waiting
     v.terminal.type("r");
     await v.shows(/Reply directly to T01[\s\S]*> Beta target[\s\S]*Saved during send/);
     assert.doesNotMatch(v.screen(), /Reply directly to T01[\s\S]*First reply[\s\S]*Saved during send/);
@@ -851,6 +852,76 @@ test("thread tab: a comment deleted in the reply box stops counting and is not s
     await v.shows(/Sent to T01/);
     const messages = await w.client.request("list_messages", { threadId: id });
     assert.equal(messages.at(-1)?.text, "> Alpha wrapped\n\nFirst note");
+  } finally { v.app.quit(); await w.close(); }
+});
+
+test("thread tab: waiting counts do not return for manual drafts after send or empty", async () => {
+  const { w, v, rowOf, select } = await selectionThread();
+  try {
+    await v.shows(/Beta target/);
+    select(rowOf("Beta target"), 12);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."note", ENTER);
+    await v.shows(/r review 1 comment/);
+    // Sent comments leave no count behind, even for the same quote typed by hand.
+    v.terminal.type("r", ENTER);
+    await v.shows(/Sent to T01/);
+    await until("count cleared after send", () => !/review \d+ comments?/.test(v.screen()));
+    v.terminal.type("r", ..."> Beta target", ESC);
+    await v.shows(/r reply/);
+    assert.doesNotMatch(v.screen(), /review \d+ comments?/);
+
+    // An existing draft with the same quote is not a comment; deleting the appended comment leaves the count at zero.
+    select(rowOf("Beta target"), 12);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."note", ENTER);
+    await v.shows(/r review 1 comment/);
+    v.terminal.type("r");
+    await v.shows(/note/);
+    v.terminal.type("\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", ESC);
+    await v.shows(/r reply/);
+    assert.doesNotMatch(v.screen(), /review \d+ comments?/);
+    v.terminal.type("r");
+    await v.shows(/Reply directly to T01[\s\S]*> Beta target/);
+    v.terminal.type(ESC);
+    await v.shows(/r reply/);
+
+    // Emptying the draft also retires the count; typing the same quote again stays manual.
+    select(rowOf("Beta target"), 12);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."note", ENTER);
+    await v.shows(/r review 1 comment/);
+    v.terminal.type("r");
+    await v.shows(/note/);
+    v.terminal.type("\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", ESC);
+    await v.shows(/r reply/);
+    assert.doesNotMatch(v.screen(), /review \d+ comments?/);
+    v.terminal.type("r", ..."> Beta target", ESC);
+    await v.shows(/r reply/);
+    assert.doesNotMatch(v.screen(), /review \d+ comments?/);
+  } finally { v.app.quit(); await w.close(); }
+});
+
+test("thread tab: editing a quoted line keeps the comment count", async () => {
+  const { w, id, v, rowOf } = await selectionThread();
+  try {
+    await v.shows(/Beta target/);
+    const top = rowOf("Alpha wrapped"), bottom = rowOf("Beta target");
+    v.terminal.type(`\u001b[<0;2;${top}M`, `\u001b[<32;23;${bottom}M`, `\u001b[<0;23;${bottom}m`);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."multi", ENTER);
+    await v.shows(/r review 1 comment/);
+    v.terminal.type("r");
+    await v.shows(/multi/);
+    // Move to the first quoted line and append to it.
+    v.terminal.type("\u001b[A", "\u001b[A", "\u001b[A", "\u001b[A", "\u0005", ..." edited", ESC);
+    await v.shows(/r review 1 comment/);
+    v.terminal.type("r");
+    await v.shows(/> Alpha wrapped display sentence on top edited/);
+    v.terminal.type(ENTER);
+    await v.shows(/Sent to T01/);
+    const messages = await w.client.request("list_messages", { threadId: id });
+    assert.equal(messages.at(-1)?.text, "> Alpha wrapped display sentence on top edited\n> \n>  Beta target line below\n\nmulti");
   } finally { v.app.quit(); await w.close(); }
 });
 
