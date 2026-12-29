@@ -48,7 +48,7 @@ How a message travels: `extensions/projects.ts` records what the user typed and 
 - `sessions/`: one Pi session file per thread
 - `memory/`: notes, with retired ones in `memory/retired/`
 - `jobs/`, `objects/`: job output and published files
-- `run/`: socket, lock and `supervisor.log`
+- `run/`: `supervisor.lock` (the pid record), `supervisor.guard` (the lock) and `supervisor.log`; the socket is normally `run/supervisor.sock`, or under `/tmp/pi-projects-<uid>/` when the path is long
 
 `index.sqlite` beside the project folders lists all projects and which conversation belongs to each.
 
@@ -81,6 +81,9 @@ env -u PI_THREAD_ID -u PI_PROJECT_ID -u PI_PROJECT_ROLE -u PI_SUPERVISOR_SOCK -u
 | Worktrees and scratch folders | `worktree.test.ts`, `scratch.test.ts` |
 | Panes: keys, mouse, layout, colors | `viewer.test.ts`, `viewer-theme.test.ts` |
 | Opening panes in Rex | `reconciler.test.ts` |
+| Readable thread logs | `logs.test.ts` |
+| Opening files | `open-file.test.ts` |
+| Project progress | `progress.test.ts` |
 
 ### Writing one
 
@@ -112,9 +115,11 @@ Use separate project data and an empty folder, inside a Rex pane:
 
 ```bash
 PLUGIN=$PWD                      # your worktree, already built
-mkdir -p /tmp/pp-try && cd /tmp/pp-try
-PI_PROJECTS_ROOT=/tmp/pp-try-data pi --no-extensions -e "$PLUGIN/dist/extensions/projects.js"
+mkdir -p /tmp/pp-try/sessions && cd /tmp/pp-try
+PI_PROJECTS_ROOT=/tmp/pp-try-data pi --session-dir /tmp/pp-try/sessions --no-extensions -e "$PLUGIN/dist/extensions/projects.js"
 ```
+
+`--session-dir` keeps Pi's own session out of `~/.pi`.
 
 `--no-extensions` keeps an installed copy of the plugin from loading as well. It also turns off your other extensions, including ones that add model providers; add those with more `-e` options. Threads use the model you choose, so real use costs tokens. Finish with `/project stop`, then delete both folders.
 
@@ -125,7 +130,7 @@ For panes, check a normal, a narrow and a very short size, and both a dark and a
 - **Supervisor:** `run/supervisor.log` in the project's data folder.
 - **A thread:** `l` in its tab opens a readable log. The raw one is `sessions/T01.jsonl`.
 - **The database:** `sqlite3 -readonly project.sqlite "SELECT id,state,last_error FROM threads"`. Never write to a live one.
-- **What is running:** `ps -axo pid,ppid,etime,command | grep '[p]i-project-'`. Check that a process belongs to your test before you stop it.
+- **What is running:** `ps -axo pid,ppid,etime,command | grep -E '[p]i-project-|--mode rpc'`. This includes supervisors, panes and workers. Check that a process belongs to your test before you stop it.
 
 | Variable | Use |
 | --- | --- |
@@ -137,9 +142,9 @@ For panes, check a normal, a narrow and a very short size, and both a dark and a
 
 ## Common changes
 
-**A new coordinator tool.** Register it in `extensions/projects.ts`, add its operation in `daemon.ts`, and say when to use it in `COORDINATOR_POLICY`. The policy costs tokens in every conversation, so keep it short.
+**A new coordinator tool.** Register it in `extensions/projects.ts`, add the operation to `COORDINATOR_OPS` and the `handle()` switch in `daemon.ts`, and say when to use it in `COORDINATOR_POLICY`. The policy costs tokens in every conversation, so keep it short.
 
-**A new worker tool.** The same with `extensions/worker-bridge.ts`, where `RULES` tells workers how to use it. Also decide what it does for a stopped or resolved thread.
+**A new worker tool.** The same with `extensions/worker-bridge.ts`, where `RULES` tells workers how to use it. Add the operation to `WORKER_OPS` and `handleWorker()` in `daemon.ts`. Also decide what it does for a stopped or resolved thread.
 
 **A new column or table.** Add it to `src/db/schema.ts`. A new column on an existing table also needs an `ALTER TABLE` step in `migrate()`. Test opening a database made before the change.
 
