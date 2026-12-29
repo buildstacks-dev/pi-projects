@@ -78,4 +78,4 @@ npm run build && node --test --test-name-pattern="part of the name" dist/src/tes
 1. Read your own diff. Build, run the full tests, and check that `git status` shows only what you meant to change.
 2. Try the change the way a user would, in a temporary project.
 3. Push your branch and open a pull request that says what changed, how you checked it, and what you did not check. Never push to `main`, tag or publish.
-4. Reviews go on the pull request, naming the commit reviewed. Do not merge your own PR. The coordinator merges it once the review approves the latest commit and the checks pass.
+4. Reviews go on the pull request, naming the commit reviewed. Do not merge your own PR. The coordinator merges it once the review approves the latest commit and the Ubuntu jobs pass. A macOS job that has failed also blocks; one that is still waiting does not.
