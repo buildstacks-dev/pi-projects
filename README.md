@@ -168,3 +168,5 @@ Outside agents stay allowed for one-off tasks when you know these limits. Projec
 See [DEVELOPMENT.md](DEVELOPMENT.md) for setup, tests and debugging. Coding agents start with [AGENTS.md](AGENTS.md).
 
 MIT licensed. See the [changelog](CHANGELOG.md).
+
+Temporary CI check: Markdown only.
