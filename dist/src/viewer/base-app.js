@@ -61,19 +61,23 @@ export class BaseApp {
         this.options = options;
         this.lastColumns = options.terminal.columns;
         this.lastRows = options.terminal.rows;
-        const terminal = new Proxy(options.terminal, {
+        // pi-tui handles mouse input before application listeners. Observe the terminal's
+        // individual SGR events first so a new gesture cannot reuse the previous quote.
+        const terminal = options.threadId ? new Proxy(options.terminal, {
             get: (target, prop) => {
                 if (prop === "start")
                     return (onInput, onResize) => target.start((data) => this.onRawInput(data, onInput), () => { this.onTerminalResize(); onResize(); });
                 const value = Reflect.get(target, prop, target);
                 return typeof value === "function" ? value.bind(target) : value;
             },
-        });
-        this.tui = new TuiAltScreen(terminal, undefined, undefined, {
+        }) : options.terminal;
+        this.tui = new TuiAltScreen(terminal, undefined, undefined, options.threadId ? {
             copySelection: async (text) => this.onCopySelection(text),
-        });
-        const resetSelection = this.tui.resetTextSelection.bind(this.tui);
-        this.tui.resetTextSelection = () => { this.copiedSelection = undefined; resetSelection(); this.render(); };
+        } : {});
+        if (options.threadId) {
+            const resetSelection = this.tui.resetTextSelection.bind(this.tui);
+            this.tui.resetTextSelection = () => { this.copiedSelection = undefined; resetSelection(); this.render(); };
+        }
         this.renders = throttle(() => { if (!this.stopped)
             this.tui.requestRender(); });
         this.editor = new Editor(this.tui, editorTheme);
@@ -289,38 +293,30 @@ export class BaseApp {
         this.render();
     }
     onRawInput(data, forward) {
-        const single = /^\u001b\[<(\d+);(\d+);(\d+)([Mm])$/;
-        if (!single.test(data) && /\u001b\[<\d+;\d+;\d+[Mm]/.test(data) && data.replace(/\u001b\[<\d+;\d+;\d+[Mm]/g, "") === "") {
-            for (const part of data.match(/\u001b\[<\d+;\d+;\d+[Mm]/g))
-                this.onRawInput(part, forward);
-            return;
+        const packet = /^\u001b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(data);
+        if (!packet) {
+            if (data === "\u001b[O")
+                this.modalMouse = false; // terminal focus lost mid-gesture
+            return forward(data);
         }
-        const packets = [...data.matchAll(/\u001b\[<(\d+);(\d+);(\d+)([Mm])/g)].map((m) => {
-            const code = Number(m[1]), wheel = (code & 64) !== 0, motion = (code & 32) !== 0, release = m[4] === "m";
-            return { x: Number(m[2]) - 1, y: Number(m[3]) - 1, button: code & 3, wheel, type: wheel ? "wheel" : release ? "release" : motion ? "drag" : "press" };
-        });
-        if (!packets.length && data.length === 6 && data.startsWith("\u001b[M")) {
-            const code = data.charCodeAt(3) - 32, wheel = (code & 64) !== 0, motion = (code & 32) !== 0, low = code & 3;
-            packets.push({ x: data.charCodeAt(4) - 33, y: data.charCodeAt(5) - 33, button: low, wheel, type: wheel ? "wheel" : !motion && low === 3 ? "release" : motion ? "drag" : "press" });
-        }
-        if (packets.length === 1 && this.modal && !packets[0].wheel) {
-            const p = packets[0], b = this.modal.overlay.getBounds();
-            const inside = !!b && p.x >= b.col && p.x < b.col + b.width && p.y >= b.row && p.y < b.row + b.height;
-            if (p.type === "press" && inside) {
-                this.modalMouse = true;
-                return;
-            }
+        const code = Number(packet[1]), release = packet[4] === "m";
+        const wheel = (code & 64) !== 0, press = !release && (code & 32) === 0;
+        if (!wheel && this.modal) {
+            const x = Number(packet[2]) - 1, y = Number(packet[3]) - 1, b = this.modal.overlay.getBounds();
+            const inside = b && x >= b.col && x < b.col + b.width && y >= b.row && y < b.row + b.height;
+            // The editor already has focus. Keep its clicks out of the underlying selection gesture.
+            if (press)
+                this.modalMouse = !!inside;
             if (this.modalMouse) {
-                if (p.type === "release")
+                if (release)
                     this.modalMouse = false;
                 return;
             }
         }
-        for (const p of packets)
-            if (p.type === "press" && p.button === 0) {
-                this.copiedSelection = undefined;
-                this.render();
-            }
+        if (!wheel && press && (code & 3) === 0) {
+            this.copiedSelection = undefined;
+            this.render();
+        }
         forward(data);
     }
     onTerminalResize() {
@@ -434,7 +430,9 @@ export class BaseApp {
             this.helpScroll.scrollToStart();
         // The other view keeps its scroll position while it is not laid out.
         this.tui.setLayoutRoot(open ? this.helpRoot : this.root);
-        if (!open) {
+        // The new root has no laid-out scroll view yet. Rebuild it before handling an
+        // immediate `c` after Escape, then refresh the footer against that layout.
+        if (!open && this.copiedSelection) {
             this.tui.renderNow();
             if (this.selectedText())
                 this.tui.renderNow();

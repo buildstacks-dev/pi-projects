@@ -499,12 +499,6 @@ describe("viewer", { concurrency: 4 }, () => {
             await v.shows(/c comment {3}r reply/);
             assert.equal(copied().at(-1), "Alpha heading");
             assert.doesNotMatch(v.screen(), /Comment on selection/);
-            // Opening Help (?) and returning with Escape preserves the live selection and its c comment action.
-            v.terminal.type("?");
-            await v.shows(/comment on selected text/);
-            v.terminal.type(ESC);
-            await v.shows(/c comment {3}r reply/);
-            assert.equal(v.app.tui.hasActiveSelection(), true, "closing Help keeps the selection active");
             // Typing q or ? inside the comment overlay enters text instead of quitting or opening Help;
             // footer does not advertise c/r while typing; clicking inside the box + Escape keeps the selection.
             v.terminal.type("c");
@@ -519,24 +513,6 @@ describe("viewer", { concurrency: 4 }, () => {
             assert.equal(v.app.tui.hasActiveSelection(), true, "clicking inside the box and pressing Escape preserves the active selection");
             await v.shows(/c comment {3}r reply/);
             assert.doesNotMatch(v.screen(), /Reply directly to|quick question/);
-            // Starting a replacement drag (press + drag without release) invalidates the previous selection immediately.
-            const line1 = rowOf("First styled line"), line2 = rowOf("Second plain line");
-            assert.ok(line1 > 0 && line2 > line1);
-            const copiesBeforeDrag = copied().length;
-            v.terminal.type(`\u001b[<0;2;${line1}M`, `\u001b[<32;18;${line1}M`);
-            await until("unreleased replacement drag hides stale c comment", () => v.app.tui.hasActiveSelection() && !/\bc comment\b/.test(v.screen()));
-            v.terminal.type("c");
-            await v.shows(/Select text first/);
-            assert.doesNotMatch(v.screen(), /Comment on selection|Alpha heading[\s\S]*Comment on selection/);
-            assert.equal(copied().length, copiesBeforeDrag, "no extra clipboard write before release");
-            // Releasing finishes the replacement selection and offers the new text.
-            v.terminal.type(`\u001b[<0;18;${line1}m`);
-            await v.shows(/c comment {3}r reply/);
-            assert.equal(copied().length, copiesBeforeDrag + 1);
-            assert.equal(copied().at(-1), "First styled line");
-            // Restore selection on Alpha heading for the draft steps below.
-            v.terminal.type(`\u001b[<0;2;${alphaRow}M`, `\u001b[<32;14;${alphaRow}M`, `\u001b[<0;14;${alphaRow}m`);
-            await until("Alpha heading re-selected", () => copied().at(-1) === "Alpha heading");
             // Empty submit closes the overlay without modifying the draft.
             v.terminal.type("c");
             await v.shows(/Comment on selection/);
@@ -570,6 +546,8 @@ describe("viewer", { concurrency: 4 }, () => {
             await v.shows(/Select text first/);
             assert.doesNotMatch(v.screen(), /Comment on selection/);
             // Multi-line selection with styled Markdown appends to the existing reply draft, preserving its text.
+            const line1 = rowOf("First styled line"), line2 = rowOf("Second plain line");
+            assert.ok(line1 > 0 && line2 > line1);
             v.terminal.type(`\u001b[<0;2;${line1}M`, `\u001b[<32;40;${line2}M`, `\u001b[<0;40;${line2}m`);
             await v.shows(/c comment/);
             v.terminal.type("c");
@@ -590,82 +568,147 @@ describe("viewer", { concurrency: 4 }, () => {
             await w.close();
         }
     });
-    test("thread tab: bracket-pasted large draft survives Esc + comment append, resize invalidates reflowed selection, and in-flight send keeps a newer draft", async () => {
-        const w = await world((ask) => {
-            if (ask.last.includes("<direct-message"))
-                return call("post_update", { text: "Received" });
-            return ask.lastRole === "tool" ? done : call("post_update", { text: "Alpha wrapped display sentence on top\n\nBeta target line below" });
-        });
-        const id = await w.start("Paste and reflow");
+    async function selectionThread(columns = 70) {
+        const w = await world((ask) => ask.lastRole === "tool" || ask.last.includes("<direct-message") ? done : call("post_update", {
+            text: "Alpha wrapped display sentence on top\n\nBeta target line below",
+        }));
+        const id = await w.start("Selection regressions");
         await w.state(id, "idle");
-        const v = open(w, id, 38);
-        const rowOf = (needle) => v.screen().split("\n").findIndex((l) => l.includes(needle)) + 1;
+        const v = open(w, id, columns);
+        const rowOf = (needle) => {
+            const row = v.screen().split("\n").findIndex((line) => line.includes(needle)) + 1;
+            assert.ok(row > 0, `${needle} is visible`);
+            return row;
+        };
+        const release = (row, end) => v.terminal.type(`\u001b[<0;${end};${row}m`);
+        const select = (row, end, complete = true) => {
+            v.terminal.type(`\u001b[<0;2;${row}M`, `\u001b[<32;${end};${row}M`);
+            if (complete)
+                release(row, end);
+        };
+        return { w, id, v, rowOf, select, release };
+    }
+    test("thread tab: an unreleased replacement drag cannot quote the previous selection", async () => {
+        const { w, v, rowOf, select, release } = await selectionThread();
+        const clipboardWrites = () => v.terminal.writes.filter((line) => line.startsWith("\u001b]52;c;"));
         try {
             await v.shows(/Alpha wrapped[\s\S]*Beta target/);
-            // 1. Selecting on a wrapped row at 38 columns and resizing to 26 columns clears the reflowed selection instead of quoting stale text.
-            const wrappedRow = rowOf("Alpha wrapped") + 1;
-            assert.ok(wrappedRow > 1);
-            v.terminal.type(`\u001b[<0;2;${wrappedRow}M`, `\u001b[<32;10;${wrappedRow}M`, `\u001b[<0;10;${wrappedRow}m`);
+            select(rowOf("Alpha wrapped"), 14);
             await v.shows(/c comment/);
-            v.terminal.resize(26);
-            await until("resize invalidates reflowed selection", () => !v.app.tui.hasActiveSelection() && !/\bc comment\b/.test(v.screen()));
+            const before = clipboardWrites().length;
+            const beta = rowOf("Beta target");
+            select(beta, 12, false);
+            assert.equal(v.app.tui.hasActiveSelection(), true);
             v.terminal.type("c");
             await v.shows(/Select text first/);
-            assert.doesNotMatch(v.screen(), /Comment on selection/);
-            // 2. Layout toggles that shift content (such as expand/collapse) also clear the selection instead of leaving a mismatched highlight.
-            v.terminal.resize(70);
-            await v.shows(/─{68}/);
-            const betaRow0 = rowOf("Beta target line below");
-            assert.ok(betaRow0 > 0);
-            v.terminal.type(`\u001b[<0;2;${betaRow0}M`, `\u001b[<32;12;${betaRow0}M`, `\u001b[<0;12;${betaRow0}m`);
+            assert.doesNotMatch(v.screen(), /Comment on selection|c comment/);
+            assert.equal(clipboardWrites().length, before);
+            release(beta, 12);
             await v.shows(/c comment/);
-            v.terminal.type("e");
-            await until("expand clears selection that could shift rows", () => !v.app.tui.hasActiveSelection() && !/\bc comment\b/.test(v.screen()));
-            v.terminal.type("e");
-            // 3. Bracket-pasting 3,600 chars into reply, pressing Esc, selecting text, and adding a comment sends the full 3,600 chars (not [paste #1 ...]).
-            const largePaste = "PastedSegment-".repeat(250) + "TAIL3600"; // 3,508 chars (>1,000-char paste marker threshold)
-            v.terminal.type("r");
-            await v.shows(/Reply directly to T01/);
-            v.terminal.type(`\u001b[200~${largePaste}\u001b[201~`, ESC);
-            await until("large paste draft saved", () => !/Enter send/.test(v.screen()));
-            const betaRow = rowOf("Beta target line below");
-            assert.ok(betaRow > 0);
-            v.terminal.type(`\u001b[<0;2;${betaRow}M`, `\u001b[<32;12;${betaRow}M`, `\u001b[<0;12;${betaRow}m`);
-            await v.shows(/c comment/);
+            assert.deepEqual(clipboardWrites().slice(before), [`\u001b]52;c;${Buffer.from("Beta target").toString("base64")}\u0007`]);
             v.terminal.type("c");
             await v.shows(/Comment on selection[\s\S]*▎ Beta target/);
-            v.terminal.type(..."Appended after paste", ENTER);
+        }
+        finally {
+            v.app.quit();
+            await w.close();
+        }
+    });
+    test("thread tab: Help preserves a selection and its comment action", async () => {
+        const { w, v, rowOf, select } = await selectionThread();
+        try {
+            await v.shows(/Beta target/);
+            select(rowOf("Beta target"), 12);
+            await v.shows(/c comment/);
+            v.terminal.type("?");
+            await v.shows(/comment on selected text/);
+            v.terminal.type(ESC);
+            await v.shows(/c comment {3}r reply/);
+            assert.equal(v.app.tui.hasActiveSelection(), true);
+            v.terminal.type("c");
+            await v.shows(/Comment on selection[\s\S]*▎ Beta target/);
+        }
+        finally {
+            v.app.quit();
+            await w.close();
+        }
+    });
+    test("thread tab: resize and expand invalidate a reflowed selection", async () => {
+        const { w, v, rowOf, select } = await selectionThread(38);
+        try {
+            await v.shows(/Alpha wrapped[\s\S]*Beta target/);
+            select(rowOf("Alpha wrapped") + 1, 10);
+            await v.shows(/c comment/);
+            v.terminal.resize(26);
+            await v.shows(/─{24}/);
+            v.terminal.type("c");
+            await v.shows(/Select text first/);
+            assert.equal(v.app.tui.hasActiveSelection(), false);
+            assert.doesNotMatch(v.screen(), /Comment on selection|c comment/);
+            v.terminal.resize(70);
+            await v.shows(/─{68}/);
+            select(rowOf("Beta target"), 12);
+            await v.shows(/c comment/);
+            v.terminal.type("e");
+            await until("expand clears selection", () => !v.app.tui.hasActiveSelection() && !/\bc comment\b/.test(v.screen()));
+        }
+        finally {
+            v.app.quit();
+            await w.close();
+        }
+    });
+    test("thread tab: sends the full bracket-pasted draft after Esc and appending a comment", async () => {
+        const { w, id, v, rowOf, select } = await selectionThread();
+        try {
+            await v.shows(/Beta target/);
+            const largePaste = "Pasted segment ".repeat(239) + "TAIL";
+            assert.equal(largePaste.length, 3589);
+            v.terminal.type("r");
+            await v.shows(/Reply directly to T01/);
+            v.terminal.type(`\u001b[200~${largePaste}\u001b[201~`);
+            await v.shows(/\[paste #1/);
+            v.terminal.type(ESC);
+            await until("large paste draft saved", () => !/Enter send/.test(v.screen()));
+            select(rowOf("Beta target"), 12);
+            await v.shows(/c comment/);
+            v.terminal.type("c", ..."Appended after paste", ENTER);
             await v.shows(/Enter send {3}Esc save draft/);
-            // Hold the outgoing reply_thread request briefly so we can also verify a newer comment draft saved mid-send is not wiped when send resolves.
-            const origRequest = v.app.request.bind(v.app);
-            let releaseSend;
-            const gate = new Promise((resolve) => { releaseSend = resolve; });
-            v.app.request = async (op, body) => {
-                if (op === "reply_thread")
-                    await gate;
-                return origRequest(op, body);
-            };
             v.terminal.type(ENTER);
-            await until("reply editor closes while send is in flight", () => !/Enter send/.test(v.screen()));
-            // Add a new comment draft and press Esc before the in-flight send finishes.
-            v.terminal.type(`\u001b[<0;2;${betaRow}M`, `\u001b[<32;12;${betaRow}M`, `\u001b[<0;12;${betaRow}m`);
+            await v.shows(/Sent to T01/);
+            const messages = await w.client.request("list_messages", { threadId: id });
+            assert.equal(messages.at(-1)?.text, `${largePaste}\n\n> Beta target\n\nAppended after paste`);
+        }
+        finally {
+            v.app.quit();
+            await w.close();
+        }
+    });
+    test("thread tab: a reply in flight does not wipe a newer comment draft", async () => {
+        const { w, v, rowOf, select } = await selectionThread();
+        const original = v.app.request.bind(v.app);
+        let releaseSend;
+        const gate = new Promise((resolve) => { releaseSend = resolve; });
+        v.app.request = async (op, body) => {
+            if (op === "reply_thread")
+                await gate;
+            return original(op, body);
+        };
+        try {
+            await v.shows(/Beta target/);
+            v.terminal.type("r", ..."First reply", ENTER);
+            select(rowOf("Beta target"), 12);
             await v.shows(/c comment/);
             v.terminal.type("c", ..."Saved during send", ENTER);
             await v.shows(/Saved during send/);
             v.terminal.type(ESC);
             releaseSend();
-            v.app.request = origRequest;
-            await until("large pasted reply reaches worker", () => w.asks.some((a) => a.thread === id && a.last.includes("Appended after paste")));
-            const messages = await w.client.request("list_messages", { threadId: id });
-            const outgoing = messages.at(-1)?.text ?? "";
-            assert.ok(!outgoing.includes("[paste #"), `paste marker leaked into outgoing message: ${outgoing.slice(0, 120)}`);
-            assert.equal(outgoing, `${largePaste}\n\n> Beta target\n\nAppended after paste`);
-            await w.state(id, "idle");
-            // Reopening reply after the in-flight send settled still has the newer draft saved mid-send.
+            await v.shows(/Sent to T01/);
             v.terminal.type("r");
             await v.shows(/Reply directly to T01[\s\S]*> Beta target[\s\S]*Saved during send/);
+            assert.doesNotMatch(v.screen(), /Reply directly to T01[\s\S]*First reply[\s\S]*Saved during send/);
         }
         finally {
+            releaseSend();
             v.app.quit();
             await w.close();
         }
