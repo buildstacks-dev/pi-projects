@@ -1,6 +1,6 @@
-import { HStack, Markdown, ScrollView, VStack } from "@earendil-works/pi-tui";
-import { BaseApp, Lines } from "./base-app.js";
-import { accent, added, age, bold, check, chip, clean, clip, cut, dim, duration, EMOJI, error, italic, markdownTheme, muted, oneLine, output, paint, panelBg, peer, removed, roomy, row, rule, scrollbar, STATE, styled, success, thinking, warning, wrap } from "./style.js";
+import { CURSOR_MARKER, Editor, HStack, Markdown, stripTerminalSequences, truncateToWidth, visibleWidth, VStack } from "@earendil-works/pi-tui";
+import { BaseApp, hintLine, Lines } from "./base-app.js";
+import { accent, added, age, bold, check, chip, clean, clip, cut, dim, duration, editorTheme, EMOJI, error, italic, markdownTheme, muted, oneLine, output, paint, panelBg, peer, removed, roomy, row, rule, scrollbar, STATE, styled, success, thinking, warning, wrap } from "./style.js";
 const SPLIT_WIDTH = 120, CHECKLIST_SHOWN = 4, OUTPUT_SHOWN = 6, STREAM_KEPT = 400;
 const LIVE_MIN = 30, MAIN_MIN = 40, STEP = 4;
 export class ThreadApp extends BaseApp {
@@ -19,7 +19,7 @@ export class ThreadApp extends BaseApp {
         super(options);
         this.scope = this.threadId = options.threadId.toUpperCase();
         this.clockMs = 1000;
-        const pane = (build) => new ScrollView(new Lines(build), { follow: "end", primary: true, scrollbar: "auto", ...scrollbar });
+        const pane = (build) => this.selectablePane(build, { follow: "end", primary: true, scrollbar: "auto", ...scrollbar });
         // One blank column on each side keeps the text off the edges and the divider.
         this.main = pane((width) => { const w = Math.max(8, width - 2); return (this.job ? this.renderJob(w) : [...this.renderTimeline(w), ...this.renderSteps(w)]).map((line) => ` ${line}`); });
         this.live = pane((width) => { const w = Math.max(8, width - 2); return this.shade([...this.renderStream(w), ...(this.split() ? [] : this.renderSteps(w))], width); });
@@ -69,6 +69,7 @@ export class ThreadApp extends BaseApp {
     resize(liveWidth) {
         const total = this.options.terminal.columns;
         this.share = Math.max(LIVE_MIN, Math.min(total - MAIN_MIN - 1, liveWidth)) / total;
+        this.clearSelection();
     }
     arrange(total) {
         const live = this.split() ? this.liveWidth(total) : this.detailed && !this.job ? total : 0;
@@ -226,9 +227,10 @@ export class ThreadApp extends BaseApp {
             ...list.items.flatMap((i) => wrap(i.status === "done" ? muted(oneLine(i.text)) : oneLine(i.text), width - 4).map((line, n) => `${n ? "    " : `  ${check(i.status)} `}${line}`))];
     }
     hints() {
+        const comment = this.hasCommentSelection() ? [["c", "comment"]] : [];
         if (this.job)
-            return [["Esc", "back"], ...(this.job.status === "running" ? [["x", "stop job"]] : []), ["J", "jobs"], ["q", "close"]];
-        const keys = this.pendingDecisions().length ? [["a", "answer"], ["r", "reply"]] : [["r", "reply"]];
+            return [...comment, ["Esc", "back"], ...(this.job.status === "running" ? [["x", "stop job"]] : []), ["J", "jobs"], ["q", "close"]];
+        const keys = [...comment, ...(this.pendingDecisions().length ? [["a", "answer"], ["r", "reply"]] : [["r", "reply"]])];
         keys.push(...this.stateKeys(this.thread, "s"), ["v", this.detailed ? "summary" : "live detail"]);
         if (this.detail?.artifacts.length)
             keys.push(["o", "open file"]);
@@ -239,7 +241,7 @@ export class ThreadApp extends BaseApp {
     helpGroups() {
         const t = this.thread;
         return [
-            { title: "This thread", keys: [["r", "reply to it"], ["a", "answer its question"], ["s", "stop it"], ["D", "resolve it"], ["R", "reopen or run again"], ["o", "open a file it made"], ["J", "its background jobs"], ["l", "open its log"]] },
+            { title: "This thread", keys: [["r", "reply to it"], ["c", "comment on selected text"], ["a", "answer its question"], ["s", "stop it"], ["D", "resolve it"], ["R", "reopen or run again"], ["o", "open a file it made"], ["J", "its background jobs"], ["l", "open its log"]] },
             { title: "View", keys: [["v", "live detail or summary"], ["e", "expand or collapse"], ["< >", "width of live detail, also , . or drag"], ["PgUp", "scroll, also PgDn and the wheel"], ["x", "stop the open job"], ["Esc", "back from a job"]] },
             { title: "Project", keys: [["L", "open all logs"], ["E", "choose the log editor"], ["q", "close this pane, also Ctrl+C"]] },
             this.marks(),
@@ -316,14 +318,87 @@ export class ThreadApp extends BaseApp {
         return [row(`${muted(j.id)}  ${bold(oneLine(j.description))}`, muted(`${j.status}${j.exitCode === null ? "" : ` · exit ${j.exitCode}`}`), width), ...wrap(styled(`$ ${clean(j.command)}`, muted), width), "", ...wrap(clean(j.output) || muted("(no output yet)"), width)];
     }
     // Keys ------------------------------------------------------------------------------------------------------------------------------------------
-    back() { this.job = undefined; }
+    selectionView() {
+        return this.job ? `job:${this.job.id}` : this.detailed ? "live" : "timeline";
+    }
+    setJob(job) {
+        if (this.job?.id !== job?.id)
+            this.clearSelection();
+        this.job = job;
+    }
+    back() { this.setJob(); }
     event(event) {
         if (this.job && event.type.startsWith("job_"))
             this.showJob(this.job.id);
     }
-    showJob(id) { this.act(async () => { this.job = await this.request("job_output", { jobId: id, tailLines: 500 }); this.render(); }); }
+    showJob(id) {
+        this.act(async () => { this.setJob(await this.request("job_output", { jobId: id, tailLines: 500 })); this.render(); });
+    }
     stopJob(job) {
         this.confirm(`Stop ${job.id} · ${job.description}?`, async () => { await this.request("stop_job", { jobId: job.id }); this.say(`Stopping ${job.id}`); });
+    }
+    commentOnSelection(t) {
+        const selection = this.selectedText();
+        if (!selection) {
+            this.say("Select text first");
+            return;
+        }
+        const commentEditor = new Editor(this.tui, editorTheme, { paddingX: 0 });
+        commentEditor.onSubmit = (value) => {
+            this.closeModal();
+            const key = `reply:${t.id}`;
+            const next = formatSelectionComment(selection, value, this.draft(key));
+            if (!next)
+                return;
+            this.setDraft(key, next);
+            this.clearSelection();
+            this.setJob();
+            this.reply(t.id, t.title);
+        };
+        const previewText = stripTerminalSequences(selection).replace(/\r\n?/g, "\n").split("\n").map((l) => clean(l).trimEnd()).join("\n");
+        const bubble = {
+            get focused() { return commentEditor.focused; },
+            set focused(value) { commentEditor.focused = value; },
+            handleInput: (data) => commentEditor.handleInput(data),
+            handleMouse: (event) => (event.type === "press" || event.type === "click" ? { handled: true, focus: true, render: false } : undefined),
+            invalidate: () => commentEditor.invalidate(),
+            render: (width) => {
+                const bg = panelBg();
+                if (width < 6)
+                    return [paint(truncateToWidth(bold("Comment"), width), width, bg)];
+                const inner = width - 4, rows = this.options.terminal.rows || 40;
+                const budget = Math.max(4, Math.min(rows >= 10 ? rows - 3 : rows, 12)), interior = Math.max(1, budget - 3);
+                const frame = (line) => {
+                    const clipped = truncateToWidth(line, inner);
+                    return paint(`${rule("│")} ${clipped}${" ".repeat(Math.max(0, inner - visibleWidth(clipped)))} ${rule("│")}`, width, bg);
+                };
+                const previewMax = interior >= 6 ? 2 : interior >= 4 ? 1 : 0;
+                const preview = previewMax ? clip(previewText, Math.max(1, inner - 2), "", previewMax).map((line) => `${accent("▎")} ${muted(line)}`) : [];
+                const editorBudget = Math.max(1, interior - preview.length);
+                const rawBox = commentEditor.render(inner);
+                let shownBox = rawBox;
+                if (rawBox.length > editorBudget) {
+                    const middle = rawBox.slice(1, -1);
+                    const cursor = Math.max(0, middle.findIndex((line) => line.includes(CURSOR_MARKER) || line.includes("\u001b_pi:fc\u0007") || line.includes("\u001b[7m")));
+                    if (editorBudget >= 3) {
+                        const keep = editorBudget - 2, from = Math.max(0, Math.min(cursor - Math.floor(keep / 2), middle.length - keep));
+                        shownBox = [rawBox[0], ...middle.slice(from, from + keep), rawBox.at(-1)];
+                    }
+                    else {
+                        const from = Math.max(0, Math.min(cursor - Math.floor(editorBudget / 2), middle.length - editorBudget));
+                        shownBox = middle.slice(from, from + editorBudget);
+                    }
+                }
+                const label = inner >= 22 ? " Comment on selection " : inner >= 10 ? " Comment " : "";
+                const dashes = Math.max(0, width - 2 - (label ? visibleWidth(label) + 1 : 0));
+                const top = paint(`${rule(`┌${label ? "─" : ""}`)}${label ? bold(accent(label)) : ""}${rule(`${"─".repeat(dashes)}┐`)}`, width, bg);
+                const keys = inner < 22 ? [["Enter", "add"], ["Esc", "no"]]
+                    : [["Enter", inner < 31 ? "add" : "add to draft"], ["Esc", "cancel"], ["Shift+Enter", "new line"]];
+                const bottom = paint(rule(`└${"─".repeat(width - 2)}┘`), width, bg);
+                return [top, ...preview.map(frame), ...shownBox.map(frame), frame(hintLine(keys, inner)), bottom];
+            },
+        };
+        this.showModal(bubble, { anchor: "bottom-center", width: 64, maxHeight: "100%", offsetY: -2, margin: { left: 1, right: 1 } }, [["Enter", "add to draft"], ["Esc", "cancel"], ["Shift+Enter", "new line"]]);
     }
     key(key) {
         const t = this.thread, d = this.detail;
@@ -337,11 +412,13 @@ export class ThreadApp extends BaseApp {
             return;
         }
         switch (key) {
+            case "c": return this.commentOnSelection(t);
             case "r":
-                this.job = undefined;
+                this.setJob();
                 return this.reply(t.id, t.title);
             case "v":
                 this.detailed = !this.detailed;
+                this.clearSelection();
                 this.act(async () => {
                     if (!this.client)
                         return;
@@ -364,6 +441,7 @@ export class ThreadApp extends BaseApp {
                 return this.saveShare();
             case "e":
                 this.expanded = !this.expanded;
+                this.clearSelection();
                 return;
             case "a": {
                 if (!d.decisions.length)
@@ -393,6 +471,18 @@ export class ThreadApp extends BaseApp {
             }
         }
     }
+}
+/** Formats a quoted selection and comment for a thread's reply draft, or undefined when either is blank. */
+export function formatSelectionComment(selection, comment, draft = "") {
+    const note = clean(stripTerminalSequences(comment).replace(/\r\n?/g, "\n")).trim();
+    if (!note)
+        return undefined;
+    const raw = stripTerminalSequences(selection).replace(/\r\n?/g, "\n");
+    if (!clean(raw).trim())
+        return undefined;
+    const quote = raw.split("\n").map((line) => `> ${clean(line).trimEnd()}`).join("\n");
+    const block = `${quote}\n\n${note}`;
+    return draft.trim() ? `${draft.trimEnd()}\n\n${block}` : block;
 }
 /** Colors added and removed lines when the output looks like a diff. */
 function paintDiff(text) {
