@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { getAgentDir, getMarkdownTheme, getPackageDir, SessionManager, } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Markdown, Text, truncateToWidth } from "@earendil-works/pi-tui";
@@ -9,11 +9,12 @@ import { readPalette } from "../src/protocol/palette.js";
 import { titleFrom } from "../src/protocol/relay.js";
 import { VERSION } from "../src/protocol/wire.js";
 import { readMemoryIndex } from "../src/supervisor/memory.js";
+import { whyNotResume } from "./conversation.js";
 import { COORDINATOR_POLICY, HELP, receiptLines, stateSection } from "./policy.js";
 import { MEMORY, memorySection, NOTICE, projectUpdates, recordedSection, REPORT, STATE, TRIGGER, WAKE } from "./project-context.js";
 import { artifactIds, memorySchema, RETIRE_MEMORY, retireMemorySchema, StringEnum, thinkingLevels, Type } from "./schemas.js";
 const RECEIPT = "pi-projects-receipt", STATUS = "pi-projects-status", WIDGET = "pi-projects";
-const WAKE_BATCH_MS = 1500, BUSY_POLL_MS = 300, REFRESH_TRIES = 5, THEME_POLL_MS = 500;
+const WAKE_BATCH_MS = 1500, BUSY_POLL_MS = 300, REFRESH_TRIES = 5, THEME_POLL_MS = 500, LEASE_POLL_MS = 2000;
 const EMOJI = { "+1": "👍", eyes: "👀", check: "✅", heart: "❤️" };
 const SECTIONS = ["pi-projects-policy", "project-instructions", MEMORY, STATE];
 const reportText = (r) => {
@@ -22,27 +23,6 @@ const reportText = (r) => {
 };
 const CARRIED = Symbol.for("pi-projects.carried");
 const carrier = globalThis;
-/** Why the project in `root` cannot go back to this conversation, or undefined if it can. Reads the file without repairing it. */
-function whyNotResume(file, root) {
-    if (!existsSync(file))
-        return "was never saved or is gone";
-    try {
-        const fd = openSync(file, "r");
-        try {
-            const chunk = Buffer.alloc(65_536);
-            const header = JSON.parse(chunk.toString("utf8", 0, readSync(fd, chunk, 0, chunk.length, 0)).split("\n")[0]);
-            if (header.type !== "session" || typeof header.id !== "string")
-                return "cannot be read";
-            return realOrSelf(String(header.cwd)) === root ? undefined : "belongs to another folder";
-        }
-        finally {
-            closeSync(fd);
-        }
-    }
-    catch {
-        return "cannot be read";
-    }
-}
 const STALE = " pi-projects-state could not be updated just now, so check with inspect_task first.";
 export default function piProjectsExtension(pi) {
     // Workers load this package too, through the user's own settings.
@@ -77,6 +57,9 @@ export default function piProjectsExtension(pi) {
         warnedLegacy = false;
         timers = new Set();
         themePoll;
+        leasePoll;
+        /** See IndexDb.lostTo(). */
+        lostTo = () => undefined;
         /** The colors the supervisor has now. */
         sentPalette;
         deliveries = new Map();
@@ -108,6 +91,7 @@ export default function piProjectsExtension(pi) {
             for (const timer of this.timers)
                 clearTimeout(timer);
             clearInterval(this.themePoll);
+            clearInterval(this.leasePoll);
             this.client?.close();
             this.client = undefined;
             if (this.ctx.hasUI)
@@ -120,10 +104,37 @@ export default function piProjectsExtension(pi) {
     const need = () => {
         if (!bound)
             throw new Error("No project is open in this conversation. Use /project init or /project open.");
+        if (steppedDown(bound))
+            throw new Error("This project is not open here any more. Use /project open.");
         if (!bound.client || bound.client.closed)
             throw new Error("The project supervisor is reconnecting. Try again in a moment.");
         return bound;
     };
+    /**
+     * Leaves the project once another Pi has taken it over. Otherwise both would show its reports and start turns for them.
+     * Asked before anything is shown, sent or run for the project.
+     */
+    function steppedDown(b) {
+        if (b.disposed)
+            return true;
+        let other;
+        // An index that is busy for a moment says nothing about the owner.
+        try {
+            other = b.lostTo();
+        }
+        catch {
+            return false;
+        }
+        if (other === undefined)
+            return false;
+        const name = b.snapshot?.project.name ?? "The project";
+        if (bound === b)
+            unbind(true);
+        else
+            b.dispose();
+        notify(b.ctx, `${name} is not open here any more, because another Pi${other ? ` (PID ${other})` : ""} has taken it over. This conversation stays saved.`, "warning");
+        return true;
+    }
     // Connection ----------------------------------------------------------------------------------------------------------------------
     async function link(b) {
         const { connectSupervisor, installedVersion, readLock, findRex } = await load();
@@ -239,6 +250,8 @@ export default function piProjectsExtension(pi) {
     }
     function reconnect(b, delay) {
         b.later(delay, () => {
+            if (steppedDown(b))
+                return;
             link(b).then(() => b.render(), (error) => {
                 if (b.disposed)
                     return;
@@ -303,7 +316,7 @@ export default function piProjectsExtension(pi) {
         }
         if (holder && holder !== over && !await askTakeover(ctx, holder))
             return false;
-        const opened = IndexDb.use(projectsRoot, (db) => db.open(projectId, file, holder));
+        const opened = IndexDb.use(projectsRoot, (db) => db.open(projectId, file, { over: holder }));
         const name = IndexDb.use(projectsRoot, (db) => db.get(projectId).name);
         if (opened.taken)
             throw new Error(archivedBehind(name, opened.taken));
@@ -320,6 +333,8 @@ export default function piProjectsExtension(pi) {
         unbind(false);
         const b = bound = new Binding(projectId, ctx);
         b.rex = check;
+        b.lostTo = () => IndexDb.use(projectsRoot, (db) => db.lostTo(projectId));
+        b.leasePoll = setInterval(() => steppedDown(b), LEASE_POLL_MS);
         b.themePoll = setInterval(() => shareTheme(b), THEME_POLL_MS);
         if (b.disposed)
             return false;
@@ -437,7 +452,7 @@ export default function piProjectsExtension(pi) {
                 await b.pause(1000);
                 continue;
             }
-            if (b.disposed || !b.ctx.isIdle())
+            if (steppedDown(b) || !b.ctx.isIdle())
                 continue;
             const trigger = b.triggers.shift();
             if (trigger?.recovered && !stillOpen(b, trigger.report))
@@ -487,7 +502,7 @@ export default function piProjectsExtension(pi) {
             void refresh(b); }).catch(() => { });
     }
     function handle(b, event) {
-        if (b.disposed)
+        if (steppedDown(b))
             return;
         const p = event.payload;
         switch (event.type) {
@@ -664,6 +679,8 @@ export default function piProjectsExtension(pi) {
             }
             return { action: "handled" };
         }
+        if (steppedDown(b))
+            return { action: "continue" };
         try {
             if (!b.client)
                 throw new Error("offline");
@@ -680,7 +697,7 @@ export default function piProjectsExtension(pi) {
         }
     });
     pi.on("message_end", async (event) => {
-        if (!bound?.client || event.message.role !== "assistant")
+        if (!bound?.client || event.message.role !== "assistant" || steppedDown(bound))
             return;
         const text = event.message.content.filter((c) => c.type === "text").map((c) => c.text).join("\n").trim();
         if (text)
@@ -691,7 +708,7 @@ export default function piProjectsExtension(pi) {
     pi.on("before_agent_start", async (event, ctx) => {
         const sections = event.systemPromptOptions.sections;
         const b = bound;
-        if (!b) {
+        if (!b || steppedDown(b)) {
             for (const name of SECTIONS)
                 delete sections[name];
             return;
@@ -1039,7 +1056,7 @@ export default function piProjectsExtension(pi) {
     const SEVERAL = "This folder has several projects from an earlier version. Open which one? To keep only one, open each of the others and use /project archive.";
     async function init(name, ctx) {
         if (bound)
-            throw new Error(`This conversation already holds ${bound.snapshot?.project.name ?? "a project"}. Use /project close first, or /new.`);
+            throw new Error(`This conversation already holds ${bound.snapshot?.project.name ?? "a project"}. Use /project close first.`);
         const rex = await requireRex(ctx);
         if (!rex.available)
             return;
@@ -1090,7 +1107,7 @@ export default function piProjectsExtension(pi) {
      * switching also moves Pi to the project's folder, with its tools, settings and instructions.
      */
     async function finishOpen(ctx, row, rex) {
-        const { IndexDb } = await load();
+        const { IndexDb, sameFile } = await load();
         const check = rex ?? await requireRex(ctx);
         if (!check.available)
             return;
@@ -1109,8 +1126,8 @@ export default function piProjectsExtension(pi) {
             return;
         // Another Pi may still be writing to the conversation that the project is taken over from.
         const other = holder ?? inLast;
-        const problem = last && last !== current ? (other ? `may still be in use by another Pi (PID ${other})` : whyNotResume(last, root)) : undefined;
-        const resume = last && last !== current && !problem ? last : undefined;
+        const problem = last && !sameFile(last, current) ? (other ? `may still be in use by another Pi (PID ${other})` : whyNotResume(last, root)) : undefined;
+        const resume = last && !sameFile(last, current) && !problem ? last : undefined;
         const stay = here && !resume && !inCurrent;
         const note = problem ? ` Its last conversation ${problem}, so the project is in ${stay ? "this" : "a new"} one. That conversation: ${last}` : "";
         if (stay) {
@@ -1152,7 +1169,7 @@ export default function piProjectsExtension(pi) {
         const dropFresh = () => { if (!resume)
             rmSync(target, { force: true }); };
         // The next conversation's session_start finds its project through this entry.
-        const { taken, blocker, before } = IndexDb.use(projectsRoot, (db) => db.open(id, target, over));
+        const { taken, blocker, before } = IndexDb.use(projectsRoot, (db) => db.open(id, target, { over, arriving: true }));
         if (!before) {
             dropFresh();
             throw new Error(taken ? archivedBehind(row.name, taken) : openedElsewhere(row.name, blocker));
@@ -1164,7 +1181,8 @@ export default function piProjectsExtension(pi) {
             if (old && !old.disposed)
                 void old.client?.request("open_rex_view", { scope: "overview", focus: false }, 30_000).catch(() => { });
         };
-        const tell = hasMessages && !old ? " The conversation you were in stays saved; /resume goes back to it." : "";
+        const tell = !hasMessages ? "" : ` The conversation you were in stays saved; ${old ? `/project open ${old.projectId} goes back to it`
+            : `/resume goes back to it${row.workspace_root === realOrSelf(ctx.cwd) ? "" : " (press Tab there to list all folders)"}`}.`;
         // The pane beside this chat shows one project. The old project's work goes on without it.
         await old?.client?.request("close_overview", {}, 2000).catch(() => { });
         let next;
@@ -1184,6 +1202,15 @@ export default function piProjectsExtension(pi) {
         }
         if (hasMessages && !existsSync(left))
             writeFileSync(left, transcript.map((e) => `${JSON.stringify(e)}\n`).join(""), { mode: 0o600, flag: "wx" });
+        // The conversation is there, but the project could not be opened in it, and bind() has said why.
+        if (IndexDb.use(projectsRoot, (db) => { const failed = db.arriving(id) || db.lostTo(id) !== undefined; if (failed) {
+            db.undoOpen(id, target, before);
+            db.enter(target);
+        } return failed; })) {
+            if (next)
+                notify(next, `${row.name} is not open.${tell}`, "warning");
+            return;
+        }
         // Said last, because Pi's own "Resumed session" line replaces whatever was there.
         if (next)
             announce(next, row, !!readLock(projectsRoot, id), said + tell);

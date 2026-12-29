@@ -192,10 +192,11 @@ A folder has at most one active project. Threads already run several pieces of w
 - **`/project open`:** opens this folder's project, or the nearest one in a folder above, as Git finds a repository. If there is none, it asks which project from another folder to open.
 - **`/project open <name or id>`:** opens any project by ID, name or part of a name. Active projects are matched before archived ones.
 - **The last conversation is resumed:** in any folder, opening switches to the conversation the project was last open in, also after a close or an archive. It is never a question.
-  - It is not resumed if it is missing, unreadable, belongs to another folder, or is open in another live Pi, which includes the one the project is taken over from. The user is told why. The current conversation then takes the project, or a new one if the current one is in another folder or also open in another Pi.
+  - It is not resumed if it is missing, unreadable, damaged (`extensions/conversation.ts` checks that the entries link up to the first one; only a cut-off last line is accepted), belongs to another folder, or is open in another live Pi, which includes the one the project is taken over from. The user is told why. The current conversation then takes the project, or a new one if the current one is in another folder or also open in another Pi.
   - A conversation with messages that is left this way stays saved, and the user is told that `/resume` goes back to it.
   - `/new` and `/fork` in an open project take it along, and so does `/resume` to a conversation that held it before. Reports whose turn had not come yet move too. `/resume` to any other conversation leaves the project.
   - A cancelled or failed switch puts the index back as it was, including another Pi's lease and the archived mark.
+  - A Pi whose project was taken over leaves it: it checks the lease before it shows an event, starts a turn or runs a command, and every 2 seconds. While the other Pi is still switching (`arriving`), it stays.
 - **Pi moves with the project:** the coordinator and the workers always use the project's folder. Pi ties a conversation to one folder, so when the project belongs to another one, `/project open` switches with `ctx.switchSession()`:
   - Pi then reloads its tools, settings, `AGENTS.md` and trust for the new folder. The earlier conversation stays saved.
   - The earlier project's threads keep running. Its Overview pane closes and the new project's opens in its place.
@@ -1011,10 +1012,11 @@ CREATE TABLE IF NOT EXISTS conversations (      -- Every conversation that has h
 CREATE TABLE IF NOT EXISTS open_conversations ( -- The conversation each running Pi is in, with or without a project
   pid INTEGER NOT NULL,
   session_file TEXT NOT NULL,
+  arriving INTEGER NOT NULL DEFAULT 0,          -- 1 while that Pi is still switching to it
   PRIMARY KEY (pid, session_file)
 );
 ```
-*(Two links: `coordinator_session_file` means "open now, or when Pi quit", so `session_start` rebinds from it, and closing or archiving clears it. `conversations` is kept, and its newest row is the last conversation. An index from an earlier version has only the first link, which is used and then recorded. `open_conversations` matters after `/project close`: that Pi has no lease any more but is still in the conversation. `IndexDb.open()` checks the lease and this table and makes the change in one transaction.)*
+*(Two links: `coordinator_session_file` means "open now, or when Pi quit", so `session_start` rebinds from it, and closing or archiving clears it. `conversations` is kept, and its newest row is the last conversation. An index from an earlier version has only the first link, which is used and then recorded. `open_conversations` matters after `/project close`: that Pi has no lease any more but is still in the conversation. Files are compared by device and inode, so a link does not hide one. `IndexDb.open()` checks the lease and this table and makes the change in one transaction.)*
 
 *(Coordinator lease rule: if `active_coordinator_pid` is set and `process.kill(pid, 0)` succeeds on another live Pi process, `/project open` prompts `Another Pi session (PID <pid>) owns this project. Take over coordinator lease?` before rebinding.)*
 

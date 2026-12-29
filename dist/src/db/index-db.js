@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 export const PRAGMAS = `
@@ -7,6 +7,24 @@ PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 `;
+/** True if both paths lead to one file, also through links. A conversation that Pi has not saved yet is known only by its folder and name. */
+export function sameFile(a, b) {
+    if (a === b)
+        return true;
+    const stat = (file) => statSync(file, { bigint: true, throwIfNoEntry: false });
+    try {
+        const [x, y] = [stat(a), stat(b)];
+        if (x && y)
+            return x.dev === y.dev && x.ino === y.ino;
+        if (x || y)
+            return false;
+        const real = (file) => path.join(realpathSync(path.dirname(file)), path.basename(file));
+        return real(a) === real(b);
+    }
+    catch {
+        return false;
+    }
+}
 export function pidAlive(pid) {
     if (!pid)
         return false;
@@ -68,9 +86,11 @@ CREATE TABLE IF NOT EXISTS conversations (
   PRIMARY KEY (project_id, session_file)
 );
 -- The conversation each running Pi is in, with or without a project, so that no other Pi opens the same file.
+-- "arriving" is set while a Pi is still switching to it. Until that is done, the switch can be undone.
 CREATE TABLE IF NOT EXISTS open_conversations (
   pid INTEGER NOT NULL,
   session_file TEXT NOT NULL,
+  arriving INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (pid, session_file)
 );`);
         // Indexes made before archiving existed lack the column. Another process may add it at the same moment.
@@ -152,9 +172,24 @@ CREATE TABLE IF NOT EXISTS open_conversations (
     }
     /** Another live Pi that has this conversation open. A Pi with an earlier version is only known by the project it holds. */
     openIn(file, self = process.pid) {
-        const pids = this.db.prepare(`SELECT pid FROM open_conversations WHERE session_file=?1
-      UNION SELECT active_coordinator_pid FROM projects_index WHERE coordinator_session_file=?1 AND active_coordinator_pid IS NOT NULL`).all(file);
-        return pids.map((row) => row.pid).find((pid) => pid !== self && pidAlive(pid));
+        const rows = this.db.prepare(`SELECT pid, session_file FROM open_conversations UNION SELECT active_coordinator_pid, coordinator_session_file
+      FROM projects_index WHERE active_coordinator_pid IS NOT NULL AND coordinator_session_file IS NOT NULL`).all();
+        return rows.find((row) => row.pid !== self && pidAlive(row.pid) && sameFile(row.session_file, file))?.pid;
+    }
+    /** True while a Pi has claimed the project for a conversation, but has not opened it there yet. */
+    arriving(id) {
+        return !!this.db.prepare(`SELECT 1 FROM projects_index p JOIN open_conversations o ON o.pid=p.active_coordinator_pid AND o.session_file=p.coordinator_session_file
+      WHERE p.project_id=? AND o.arriving=1`).get(id);
+    }
+    /** For the Pi that has the project open: who has it now instead (0 for nobody), or undefined while it is still this one. */
+    lostTo(id, self = process.pid) {
+        const row = this.get(id);
+        if (!row || row.active_coordinator_pid === self)
+            return undefined;
+        // A switch that is not done yet can still be cancelled, which gives the project back.
+        if (pidAlive(row.active_coordinator_pid) && this.arriving(id))
+            return undefined;
+        return row.active_coordinator_pid ?? 0;
     }
     /** Records that this Pi is now in this conversation and no other. */
     enter(file, pid = process.pid) {
@@ -162,8 +197,8 @@ CREATE TABLE IF NOT EXISTS open_conversations (
             for (const row of this.db.prepare("SELECT DISTINCT pid FROM open_conversations").all())
                 if (!pidAlive(row.pid))
                     this.db.prepare("DELETE FROM open_conversations WHERE pid=?").run(row.pid);
-            this.db.prepare("DELETE FROM open_conversations WHERE pid=?").run(pid);
-            this.db.prepare("INSERT INTO open_conversations (pid,session_file) VALUES (?,?)").run(pid, file);
+            this.db.prepare("DELETE FROM open_conversations WHERE pid=? AND session_file<>?").run(pid, file);
+            this.db.prepare("INSERT OR IGNORE INTO open_conversations (pid,session_file) VALUES (?,?)").run(pid, file);
         });
     }
     leave(file, pid = process.pid) {
@@ -171,9 +206,10 @@ CREATE TABLE IF NOT EXISTS open_conversations (
     }
     /**
      * Opens the project in a conversation for this Pi, and brings it back if it was archived. The checks and the change are one
-     * step, so two Pi processes cannot both open it. `over` is the Pi the user agreed to take the project over from.
+     * step, so two Pi processes cannot both open it. `over` is the Pi the user agreed to take the project over from. `arriving` is for a
+     * conversation that Pi still has to switch to.
      */
-    open(id, file, over, pid = process.pid) {
+    open(id, file, { over, arriving = false, pid = process.pid } = {}) {
         return this.atomically(() => {
             const row = this.get(id);
             const taken = row.archived_at ? this.byWorkspace(row.workspace_root)[0] : undefined;
@@ -186,7 +222,7 @@ CREATE TABLE IF NOT EXISTS open_conversations (
             const rows = this.db.prepare("SELECT * FROM projects_index WHERE project_id=? OR coordinator_session_file=?").all(id, file);
             const used = this.db.prepare("SELECT used_at FROM conversations WHERE project_id=? AND session_file=?").get(id, file);
             this.db.prepare("UPDATE projects_index SET archived_at=NULL WHERE project_id=?").run(id);
-            this.bindTo(id, file, pid);
+            this.bindTo(id, file, pid, arriving);
             return { before: { rows, usedAt: used?.used_at } };
         });
     }
@@ -214,15 +250,15 @@ CREATE TABLE IF NOT EXISTS open_conversations (
     acquire(id, sessionFile, pid = process.pid) {
         this.atomically(() => this.bindTo(id, sessionFile, pid));
     }
-    bindTo(id, file, pid) {
+    bindTo(id, file, pid, arriving = false) {
         const now = Date.now();
         // An earlier version of the plugin did not record the conversation that is replaced here.
         const previous = this.get(id)?.coordinator_session_file;
         if (previous)
             this.db.prepare("INSERT OR IGNORE INTO conversations (project_id,session_file,used_at) VALUES (?,?,?)").run(id, previous, now);
-        this.db.prepare(`INSERT INTO conversations (project_id,session_file,used_at) VALUES (?1,?2,max(?3,(SELECT coalesce(max(used_at),0)+1 FROM conversations WHERE project_id=?1)))
-      ON CONFLICT DO UPDATE SET used_at=excluded.used_at`).run(id, file, now);
-        this.db.prepare("INSERT OR IGNORE INTO open_conversations (pid,session_file) VALUES (?,?)").run(pid, file);
+        this.db.prepare(`INSERT INTO conversations (project_id,session_file,used_at) VALUES (?,?,max(?,(SELECT coalesce(max(used_at),0)+1 FROM conversations WHERE project_id=?)))
+      ON CONFLICT DO UPDATE SET used_at=excluded.used_at`).run(id, file, now, id);
+        this.db.prepare("INSERT INTO open_conversations (pid,session_file,arriving) VALUES (?,?,?) ON CONFLICT DO UPDATE SET arriving=excluded.arriving").run(pid, file, arriving ? 1 : 0);
         // One session coordinates one project at a time.
         this.db.prepare("UPDATE projects_index SET coordinator_session_file = NULL WHERE coordinator_session_file = ? AND project_id <> ?").run(file, id);
         this.db.prepare("UPDATE projects_index SET coordinator_session_file=?, active_coordinator_pid=?, lease_updated_at=?, updated_at=? WHERE project_id=?")

@@ -41,7 +41,7 @@ After you quit Pi, start `pi` in the folder and type `/project open`: the last c
 - For a fresh start, type `/new` while the project is open. The empty conversation keeps the project, and later opens resume that one.
 - `/compact` and `/tree` work as usual. `/resume` to an earlier conversation of the project takes the project back there; `/resume` to any other one leaves the project.
 - If you had already been talking before `/project open`, that conversation stays saved, and `/resume` goes back to it.
-- If the last conversation is missing, unreadable, from another folder or still open in another Pi, you are told why, and the project opens in the current conversation or a new one. Two Pi processes never share one.
+- If the last conversation is missing, unreadable, from another folder or still open in another Pi, you are told why, and the project opens in the current conversation or a new one. Two Pi processes never share one. When you take a project over from another Pi, that one leaves the project and says so.
 
 ## The panes
 

@@ -173,7 +173,7 @@ Enter goes to the thread's tab. l opens its log in your editor, L opens all logs
 
 The project's conversation
 /project open goes back to the conversation the project was last open in. /new starts an empty one that keeps the project, and /project open resumes that one from then on. /compact and /tree work as usual, and /resume to an earlier conversation of the project takes the project back there.
-A conversation that is missing, unreadable, in another folder or still open in another Pi is not resumed. You are told why, and the project opens in the current conversation or a new one.
+A conversation that is missing, damaged, in another folder or still open in another Pi is not resumed. You are told why, and the project opens in the current conversation or a new one.
 
 Known limits
 - Enter can only switch tabs while Remote Control is on in Rex's settings.

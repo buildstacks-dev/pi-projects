@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, test } from "node:test";
-import { IndexDb } from "../db/index-db.js";
+import { IndexDb, sameFile } from "../db/index-db.js";
 import { type Ask, coordinator, type Host, register, type Say, sleep, until, type World, world } from "./helpers.js";
 
 const done: Say = { text: "ok" };
@@ -159,9 +159,11 @@ test("a last conversation that cannot be used is explained, and the current one 
   const elsewhere = path.join(w.dir, "elsewhere");
   mkdirSync(elsewhere);
   const header = (cwd: string) => `${JSON.stringify({ type: "session", version: 3, id: "x", timestamp: new Date().toISOString(), cwd })}\n`;
+  const entry = (id: string, parentId: string | null) => `${JSON.stringify({ type: "message", id, parentId, timestamp: new Date().toISOString(), message: { role: "user", content: `Line ${id}`, timestamp: 1 } })}\n`;
   const cases: [string, string | undefined, RegExp][] = [
     ["gone", undefined, /was never saved or is gone/], ["garbage", "not a session\n", /cannot be read/],
-    ["empty", "", /cannot be read/], ["foreign", header(elsewhere), /belongs to another folder/],
+    ["empty", "", /cannot be read/], ["cut", `${header(w.workspace)}{"type":"message","id":"1234",\n`, /is damaged/],
+    ["gap", `${header(w.workspace)}${entry("a", null)}{"type":"mess\n${entry("c", "b")}`, /is damaged/], ["foreign", header(elsewhere), /belongs to another folder/],
   ];
   for (const [name, text, why] of cases) {
     const target = path.join(w.dir, `${name}.jsonl`);
@@ -176,6 +178,94 @@ test("a last conversation that cannot be used is explained, and the current one 
     if (text !== undefined) assert.equal(readFileSync(target, "utf8"), text, "the file is left alone");
     await host.close();
   }
+  // Only the last line was cut off: the rest is still there.
+  const torn = path.join(w.dir, "torn.jsonl");
+  writeFileSync(torn, `${header(w.workspace)}${entry("a", null)}${entry("b", "a")}{"type":"mess`);
+  index(w, (db) => { db.acquire(w.projectId, torn); db.unbind(w.projectId); db.leave(torn); });
+  const host = await start();
+  await host.send("/project open");
+  assert.equal(await file(host), torn);
+  await host.say("Go on");
+  assert.match(lastAsk(w).all, /Line a[\s\S]*Line b/);
+}));
+
+test("a conversation that is open through a link counts as open", () => setup(async (w, start) => {
+  const first = await start();
+  await first.send("/project open");
+  await first.say("Original");
+  await first.send("/project close");
+  await first.close();
+  const link = path.join(w.dir, "link.jsonl"), folder = path.join(w.dir, "folder");
+  symlinkSync(first.sessionFile, link);
+  symlinkSync(path.dirname(first.sessionFile), folder);
+  const base = path.basename(first.sessionFile), unsaved = "not-saved-yet.jsonl";
+  assert.ok(sameFile(path.join(folder, unsaved), path.join(path.dirname(first.sessionFile), unsaved)));
+  assert.ok(!sameFile(path.join(folder, unsaved), first.sessionFile));
+  for (const alias of [link, path.join(folder, base)]) {
+    const holder = await start({ session: alias });
+    const host = await start();
+    await host.send("/project open");
+    assert.equal(await file(host), host.sessionFile, alias);
+    assert.match(host.notices.at(-1)!, new RegExp(`in use by another Pi \\(PID ${holder.pi.pid}\\)`));
+    await host.send("/project close");
+    await holder.close();
+    await host.close();
+    index(w, (db) => { db.acquire(w.projectId, first.sessionFile); db.unbind(w.projectId); db.leave(first.sessionFile); });
+  }
+  // The same Pi in the same file: the project simply opens there.
+  const same = await start({ session: link });
+  await same.send("/project open");
+  assert.equal(await file(same), link);
+  assert.match(same.notices.at(-1)!, /Project Test is open\. Threads use/);
+}));
+
+test("a Pi whose project is taken over leaves it, so reports and wakes come once", () => setup(async (w, start) => {
+  const one = await start();
+  await one.send("/project open");
+  await one.say("First Pi");
+  const two = await start();
+  // A takeover whose switch is still open, and is then cancelled, does not count.
+  const claimed = index(w, (db) => db.open(w.projectId, "/not/there", { over: one.pi.pid, arriving: true, pid: two.pi.pid }));
+  await sleep(2500);
+  await one.say("Still here");
+  assert.match(lastAsk(w).last, /\[M\d+/);
+  index(w, (db) => db.undoOpen(w.projectId, "/not/there", claimed.before!, two.pi.pid));
+  assert.equal(index(w, (db) => db.leaseHolder(w.projectId)), one.pi.pid);
+
+  await two.send("/project open");
+  await until("the first Pi to leave", () => one.notices.some((n) => new RegExp(`not open here any more, because another Pi \\(PID ${two.pi.pid}\\)`).test(n)), 5000);
+  await two.say("Second Pi");
+  await w.start("Report once");
+  await w.state("T01", "idle");
+  const wakes = () => w.asks.filter((a) => a.thread === "coordinator" && /finished with a report and is idle/.test(a.last)).length;
+  await until("the wake", () => wakes() > 0);
+  await sleep(2000);
+  assert.equal(wakes(), 1);
+  assert.equal((await two.entries("pi-projects-report")).length, 1);
+  assert.equal((await one.entries("pi-projects-report")).length, 0);
+  await one.say("Without the project");
+  assert.doesNotMatch(lastAsk(w).last, /\[M\d+/);
+  assert.ok(!lastAsk(w).tools.includes("start_task"));
+  await one.send("/project open");
+  assert.match(one.dialogs.at(-1).title, /Take over/);
+}));
+
+test("leaving a project's conversation for another project says how to return", () => setup(async (w, start) => {
+  const other = path.join(w.dir, "other");
+  mkdirSync(other);
+  const host = await start({ cwd: other });
+  await host.say("No project yet");
+  await host.send("/project open Test");
+  assert.match(host.notices.at(-1)!, /stays saved; \/resume goes back to it \(press Tab there to list all folders\)/);
+  await host.send("/project close");
+  await host.send(`/go ${host.sessionFile}`);
+  await host.send("/project init Other");
+  await host.say("In Other");
+  const id = index(w, (db) => db.list().find((p) => p.name === "Other")!.project_id);
+  await host.send("/project open Test");
+  assert.match(host.notices.at(-1)!, new RegExp(`stays saved; /project open ${id} goes back to it`));
+  await host.send(`/project open ${id}`);
+  assert.equal(await file(host), host.sessionFile);
 }));
 
 test("two Pi processes never share the project's conversation", () => setup(async (w, start) => {
@@ -329,8 +419,8 @@ test("only one of two processes can open a project, and undo respects a later ow
   index(w, (db) => {
     const mine = db.open(w.projectId, "/a");
     assert.ok(mine.before);
-    assert.deepEqual(db.open(w.projectId, "/b", undefined, other), { blocker: process.pid });
-    assert.ok(db.open(w.projectId, "/b", process.pid, other).before);
+    assert.deepEqual(db.open(w.projectId, "/b", { pid: other }), { blocker: process.pid });
+    assert.ok(db.open(w.projectId, "/b", { over: process.pid, pid: other }).before);
     db.undoOpen(w.projectId, "/a", mine.before!);
     assert.equal(db.get(w.projectId)!.active_coordinator_pid, other);
     assert.equal(db.lastConversation(w.projectId), "/b");
