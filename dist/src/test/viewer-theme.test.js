@@ -26,12 +26,17 @@ class FakeTerminal {
         this.rows = rows;
     }
     start(onInput, onResize) { this.onInput = onInput; this.onResize = onResize; }
+    clipboard = [];
     stop() { }
     async drainInput() { }
-    write() { }
     moveBy() { }
     hideCursor() { }
     showCursor() { }
+    write(data) {
+        const copy = /^\u001b\]52;c;([^\u0007]*)\u0007$/.exec(data);
+        if (copy)
+            this.clipboard.push(Buffer.from(copy[1], "base64").toString());
+    }
     clearLine() { }
     clearFromCursor() { }
     clearScreen() { }
@@ -553,6 +558,71 @@ export default (pi) => pi.registerCommand("recolor", { handler: async (args) => 
             v.app.tui.renderNow();
             assert.equal(v.app.tui.hasActiveSelection(), false);
             assert.doesNotMatch(v.screen(), /Comment on selection|c comment/);
+        }
+        finally {
+            v.app.quit();
+        }
+    });
+    function streamingSelection() {
+        const t = thread(1, { state: "running" });
+        const v = offline(60, 40, { threads: [t] }, "T01", { thread: t, decisions: [], artifacts: [], jobs: [], timeline: [] });
+        v.inner.detailed = true;
+        const item = (id, text, append = false) => {
+            v.inner.ephemeral({ item: { id, kind: "text", text }, append });
+            v.app.tui.renderNow();
+        };
+        item("first", "Stable first line");
+        item("second", "Streaming");
+        const row = v.screen().split("\n").findIndex((line) => line.includes("Stable first line")) + 1;
+        assert.ok(row > 0);
+        const drag = () => v.terminal.type(`\u001b[<0;2;${row}M`, `\u001b[<32;18;${row}M`);
+        const release = () => v.terminal.type(`\u001b[<0;18;${row}m`);
+        return { v, item, drag, release };
+    }
+    test("thread tab: a token below an active live drag does not interrupt copy-on-release", () => {
+        const { v, item, drag, release } = streamingSelection();
+        try {
+            drag();
+            assert.equal(v.app.tui.hasActiveSelection(), true);
+            item("second", " more", true);
+            assert.match(v.screen(), /Streaming more/);
+            assert.deepEqual(v.terminal.clipboard, [], "copy waits for release");
+            release();
+            assert.deepEqual(v.terminal.clipboard, ["Stable first line"]);
+            assert.equal(v.app.tui.hasActiveSelection(), true);
+        }
+        finally {
+            v.app.quit();
+        }
+    });
+    test("thread tab: streaming below a completed live selection keeps the quote available", async () => {
+        const { v, item, drag, release } = streamingSelection();
+        try {
+            drag();
+            release();
+            await v.shows(/c comment/);
+            item("second", " more", true);
+            v.terminal.type("c");
+            await v.shows(/Comment on selection[\s\S]*▎ Stable first line/);
+            assert.deepEqual(v.terminal.clipboard, ["Stable first line"]);
+        }
+        finally {
+            v.app.quit();
+        }
+    });
+    test("thread tab: replacing selected live text invalidates its quote without resetting pi-tui", async () => {
+        const { v, item, drag, release } = streamingSelection();
+        try {
+            drag();
+            release();
+            await v.shows(/c comment/);
+            item("first", "Replaced first line");
+            assert.equal(v.app.tui.hasActiveSelection(), true, "only the remembered quote is invalidated on render");
+            item("first", "Stable first line");
+            v.terminal.type("c", "c");
+            await v.shows(/Select text first/);
+            assert.doesNotMatch(v.screen(), /Comment on selection|c comment/);
+            assert.deepEqual(v.terminal.clipboard, ["Stable first line"]);
         }
         finally {
             v.app.quit();

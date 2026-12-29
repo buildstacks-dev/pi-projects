@@ -44,9 +44,13 @@ const pad = (text: string, width: number): string => text + " ".repeat(Math.max(
 
 type SelectionSource = { lines: readonly string[] };
 type SelectionCell = { x: number; y: number };
-type SelectionGesture = { view: string; start: SelectionCell; end: SelectionCell; source?: SelectionSource };
+type DocumentAnchor = { source: SelectionSource; pane: ScrollView; row: number; top: number };
+type SelectionGesture = { view: string; start: SelectionCell; end: SelectionCell; document?: DocumentAnchor };
+type DocumentSelection = { source: SelectionSource; row: number; lines: string[] };
 type FixedSelection = { start: SelectionCell; end: SelectionCell; lines: string[] };
-type CapturedSelection = { view: string; text: string; source?: SelectionSource; fixed?: FixedSelection };
+type CapturedSelection = { view: string; text: string; document?: DocumentSelection; fixed?: FixedSelection };
+const documentRows = (lines: readonly string[], row: number, count: number): string[] =>
+  lines.slice(row, row + count).map((line) => stripTerminalSequences(line).trimEnd());
 
 /** Observe completed frames, not the temporary absence of a layout while drawing one. */
 class ThreadScreen extends TuiAltScreen {
@@ -79,6 +83,7 @@ export abstract class BaseApp {
   private readonly helpRoot: Component;
   private paletteTimer?: NodeJS.Timeout;
   private selection?: CapturedSelection;
+  private staleDocumentSelection = false;
   private gesture?: SelectionGesture;
   private renderedSelectionView?: string;
   private modal?: { overlay: OverlayHandle; component: Component; hints?: Hint[]; cancel?: () => void };
@@ -102,6 +107,7 @@ export abstract class BaseApp {
     this.tui = options.threadId
       ? new ThreadScreen(terminal, (text) => this.onCopySelection(text), () => this.onSelectionFrame(), () => {
         this.gesture = this.selection = undefined;
+        this.staleDocumentSelection = false;
         this.render();
       })
       : new TuiAltScreen(terminal);
@@ -308,6 +314,7 @@ export abstract class BaseApp {
       const view = this.selectionContext();
       this.gesture = view !== undefined && view === this.renderedSelectionView ? { view, start: { x, y }, end: { x, y } } : undefined;
       this.selection = undefined;
+      this.staleDocumentSelection = false;
       this.render();
     }
     if (release && this.gesture) this.gesture.end = { x, y };
@@ -332,19 +339,49 @@ export abstract class BaseApp {
     const source: SelectionSource = { lines: [] };
     const content = new Lines((width) => {
       const next = build(width);
-      // Scroll selections use document coordinates. A pure append does not move
-      // them, but any change to the old prefix may put different text underneath.
-      if ((this.selection?.source === source || this.gesture?.source === source)
-        && (next.length < source.lines.length || source.lines.some((line, i) => line !== next[i]))) this.clearSelection();
+      const saved = this.selection?.document;
+      if (saved?.source === source) {
+        const current = documentRows(next, saved.row, saved.lines.length);
+        if (saved.lines.some((line, i) => line !== current[i])) {
+          // Forget only our quote. The frame may be in the middle of a drag;
+          // mouse selection and copy-on-release belong entirely to pi-tui.
+          this.selection = undefined;
+          this.staleDocumentSelection = true;
+          this.render();
+        }
+      }
       source.lines = next;
       return next;
     });
     const pane = new ScrollView(content, options);
     pane.handleMouse = (event) => {
-      if (this.gesture && event.type === "press" && event.button === "left") this.gesture.source = source;
+      const g = this.gesture;
+      if (g && event.type === "press" && event.button === "left") {
+        const row = Math.max(0, Math.min(source.lines.length - 1, pane.scrollTop + event.y));
+        g.document = { source, pane, row, top: event.screenY - event.y };
+      } else if (g?.document?.pane === pane && event.type === "release") {
+        g.document.top = event.screenY - event.y;
+      }
       return undefined; // pi-tui still selects, scrolls and copies as usual
     };
     return pane;
+  }
+  private captureDocument(anchor: DocumentAnchor, end: SelectionCell, text: string): DocumentSelection | undefined {
+    const { source, pane, row, top } = anchor;
+    const quote = text.split("\n");
+    // pi-tui keeps the press row in document coordinates even while scrolling.
+    // The copied line count gives the span without depending on private bounds
+    // (including a reverse drag, a wrapped line, or a multi-click).
+    const back = row - quote.length + 1;
+    const endRow = pane.scrollTop + Math.max(0, Math.min(pane.viewportHeight - 1, end.y - top));
+    for (const start of new Set(endRow < row ? [back, row] : [row, back])) {
+      if (start < 0) continue;
+      const lines = documentRows(source.lines, start, quote.length);
+      if (lines.length !== quote.length) continue;
+      const matches = quote.every((part, i) => quote.length === 1 ? lines[i]!.includes(part)
+        : i === 0 ? lines[i]!.endsWith(part) : i === quote.length - 1 ? lines[i]!.startsWith(part) : lines[i] === part);
+      if (matches) return { source, row: start, lines };
+    }
   }
   private fixedLines(start: SelectionCell, end: SelectionCell): string[] {
     // Outside a scroll view pi-tui uses screen coordinates. Compare the selected
@@ -362,8 +399,10 @@ export abstract class BaseApp {
     if (g && g.view === this.selectionContext() && text.trim()) {
       const forward = g.start.y < g.end.y || (g.start.y === g.end.y && g.start.x <= g.end.x);
       const [start, end] = forward ? [g.start, g.end] : [g.end, g.start];
-      this.selection = g.source ? { view: g.view, text, source: g.source }
-        : { view: g.view, text, fixed: { start, end, lines: this.fixedLines(start, end) } };
+      if (g.document) {
+        const document = this.captureDocument(g.document, g.end, text);
+        if (document) this.selection = { view: g.view, text, document };
+      } else this.selection = { view: g.view, text, fixed: { start, end, lines: this.fixedLines(start, end) } };
       this.render();
     }
     return true;
@@ -391,6 +430,9 @@ export abstract class BaseApp {
   protected hasCommentSelection(): boolean { return !!this.selection && this.selection.view === this.selectionContext(); }
   protected selectedText(): string | undefined {
     this.checkSelection();
+    // An explicit comment attempt can dismiss an outdated, completed highlight.
+    // Rendering never resets pi-tui on a document edit, and a new press forgets this flag.
+    if (this.staleDocumentSelection && !this.gesture) this.clearSelection();
     return this.hasCommentSelection() ? this.selection!.text : undefined;
   }
   protected clearSelection(): void { this.tui.resetTextSelection(); }
