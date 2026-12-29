@@ -1,9 +1,8 @@
-import { HStack, Markdown, ScrollView, VStack, visibleWidth } from "@earendil-works/pi-tui";
+import { HStack, Markdown, ScrollView, VStack } from "@earendil-works/pi-tui";
 import { BaseApp, Lines } from "./base-app.js";
-import { age, bold, clean, cyan, dim, duration, EMOJI, green, italic, magenta, markdownTheme, oneLine, red, row, STATE, wrap, yellow } from "./style.js";
+import { accent, added, age, bold, check, chip, clean, clip, cut, dim, duration, EMOJI, error, italic, markdownTheme, muted, oneLine, output, paint, panelBg, peer, removed, roomy, row, rule, scrollbar, STATE, styled, success, thinking, warning, wrap } from "./style.js";
 const SPLIT_WIDTH = 120, CHECKLIST_SHOWN = 4, OUTPUT_SHOWN = 6, STREAM_KEPT = 400;
 const LIVE_MIN = 30, MAIN_MIN = 40, STEP = 4;
-const CHECK = { done: green("✓"), in_progress: cyan("✱"), pending: dim("○") };
 export class ThreadApp extends BaseApp {
     scope;
     threadId;
@@ -20,11 +19,11 @@ export class ThreadApp extends BaseApp {
         super(options);
         this.scope = this.threadId = options.threadId.toUpperCase();
         this.clockMs = 1000;
-        const pane = (build) => new ScrollView(new Lines(build), { follow: "end", primary: true, scrollbar: "auto" });
-        // One blank column on each side keeps the text off the divider.
-        this.main = pane((width) => { const w = this.split() ? width - 1 : width; return this.job ? this.renderJob(w) : this.renderTimeline(w); });
+        const pane = (build) => new ScrollView(new Lines(build), { follow: "end", primary: true, scrollbar: "auto", ...scrollbar });
+        // One blank column on each side keeps the text off the edges and the divider.
+        this.main = pane((width) => { const w = Math.max(8, width - 2); return (this.job ? this.renderJob(w) : this.renderTimeline(w)).map((line) => ` ${line}`); });
         this.live = pane((width) => this.shade(this.renderStream(Math.max(8, width - 2)), width));
-        this.divider = new Lines(() => Array.from({ length: this.options.terminal.rows }, () => (this.dragging ? cyan("┃") : dim("│"))));
+        this.divider = new Lines(() => Array.from({ length: this.options.terminal.rows }, () => (this.dragging ? accent("┃") : rule("│"))));
         this.divider.handleMouse = (event) => {
             if (event.type === "press" && event.button === "left") {
                 this.dragging = true;
@@ -42,7 +41,7 @@ export class ThreadApp extends BaseApp {
             return undefined;
         };
         this.loadShare();
-        this.tui.setLayoutRoot(new VStack([
+        this.layout(new VStack([
             // The header is laid out first, so the columns below always match the current width.
             { component: new Lines((width) => { this.arrange(width); return this.renderHeader(width); }), shrink: 0 },
             { component: this.columns, grow: 1, shrink: 1, basis: 0, minSize: 1 },
@@ -50,33 +49,7 @@ export class ThreadApp extends BaseApp {
             { component: this.footer, shrink: 0 },
         ]));
     }
-    start() {
-        super.start();
-        let exact = false;
-        const use = ({ background, foreground }) => {
-            if (!background)
-                return;
-            exact = true;
-            // A small step from the terminal's own background toward its text color suits light and dark themes.
-            const to = foreground ?? (background.r + background.g + background.b > 382 ? { r: 0, g: 0, b: 0 } : { r: 255, g: 255, b: 255 });
-            const mix = (from, target) => Math.round(from + (target - from) * 0.07);
-            this.tint = `\u001b[48;2;${mix(background.r, to.r)};${mix(background.g, to.g)};${mix(background.b, to.b)}m`;
-            this.render();
-        };
-        // Rex may report only "dark" or "light", so a plain gray stands in until the exact background is known.
-        const scheme = (value) => {
-            if (exact)
-                return;
-            this.tint = value === "dark" ? "\u001b[48;5;235m" : "\u001b[48;5;254m";
-            this.render();
-        };
-        const ask = () => void this.tui.queryTerminalColors({ timeoutMs: 1000, onLateReply: use }).then(use, () => { });
-        // Fires for the reply to the query below, and again when the terminal switches theme.
-        this.tui.onTerminalColorSchemeChange((value) => { exact = false; scheme(value); ask(); });
-        this.tui.setTerminalColorSchemeNotifications(true);
-        this.options.terminal.write("\u001b[?996n");
-        ask();
-    }
+    restyled() { this.cache.clear(); }
     // Columns -------------------------------------------------------------------------------------------------------------------------------
     columns = new HStack();
     main;
@@ -85,7 +58,6 @@ export class ThreadApp extends BaseApp {
     arranged = "";
     share = 0.4;
     dragging = false;
-    tint = "";
     loadShare() {
         const { liveShare } = this.settings();
         if (liveShare > 0 && liveShare < 1)
@@ -118,11 +90,8 @@ export class ThreadApp extends BaseApp {
     shade(lines, width) {
         if (!this.split())
             return lines.map((line) => ` ${line}`);
-        const missing = Math.max(0, this.live.viewportHeight - lines.length);
-        const rows = [...lines, ...Array(missing).fill("")];
-        if (!this.tint)
-            return rows.map((line) => ` ${line}`);
-        return rows.map((line) => `${this.tint} ${line.replaceAll("\u001b[0m", `\u001b[0m${this.tint}`)}${" ".repeat(Math.max(0, width - 1 - visibleWidth(line)))}\u001b[49m`);
+        const missing = Math.max(0, this.live.viewportHeight - lines.length), background = panelBg();
+        return [...lines, ...Array(missing).fill("")].map((line) => (background ? paint(` ${line}`, width, background) : ` ${line}`));
     }
     get thread() { return this.detail?.thread; }
     async load(client) {
@@ -162,81 +131,100 @@ export class ThreadApp extends BaseApp {
             this.stream.splice(0, this.stream.length - STREAM_KEPT);
     }
     // Header, cards and footer --------------------------------------------------------------------------------------------------------------
-    renderHeader(width) {
-        const t = this.thread;
+    renderHeader(full) {
+        const t = this.thread, width = Math.max(8, full - 2), short = !roomy(this.options.terminal.rows || 40);
         if (!t)
-            return [bold(this.threadId), dim("─".repeat(width))];
+            return [bold(this.threadId), rule("─".repeat(width))].map((line) => ` ${line}`);
         const state = STATE[t.state];
         const projectDefault = this.snapshot?.project.defaultModel;
         const name = t.model ?? projectDefault ?? "Pi's default model";
         const source = !t.model && projectDefault ? " (project default)" : "";
         const model = `${name}${source} · ${t.thinkingLevel}`;
-        const elapsed = t.runStartedAt ? ` · ${duration(Date.now() - t.runStartedAt)}` : "";
-        const lines = [
-            row(bold(`${t.id} · ${oneLine(t.title)}`), state.color(`${state.mark} ${state.label}`), width),
-            row(dim(`${model} · ${t.worktree ? `⎇ ${t.worktree.branch}` : t.cwd.replace(process.env.HOME ?? "\0", "~")}`), dim(`$${Math.max(t.costUsd, this.stats?.cost ?? 0).toFixed(2)}${elapsed}`), width),
-        ];
+        const place = t.worktree ? `⎇ ${t.worktree.branch}` : t.cwd.replace(process.env.HOME ?? "\0", "~");
+        const spent = `$${Math.max(t.costUsd, this.stats?.cost ?? 0).toFixed(2)}${t.runStartedAt ? ` · ${duration(Date.now() - t.runStartedAt)}` : ""}`;
+        const lines = [row(`${muted(t.id)}  ${bold(oneLine(t.title))}`, state.color(`${state.mark} ${state.label}`), width)];
+        // The model and effort always show in full; the rest gives way to them.
+        const together = `${model} · ${place}`;
+        if (together.length + spent.length < width)
+            lines.push(row(muted(together), dim(spent), width));
+        else if (short)
+            lines.push(...wrap(muted(model.length > width ? `${name} · ${t.thinkingLevel}` : model), width));
+        else
+            lines.push(...wrap(muted(model), width), row(muted(place), dim(spent), width));
         if (t.modelReason)
-            lines.push(dim(t.modelReason));
+            lines.push(...clip(muted(oneLine(t.modelReason)), width, "", short ? 1 : 2));
         if (this.detailed && this.stats) {
             const { tokens, context } = this.stats;
             const parts = [context?.percent != null ? `context ${Math.round(context.percent)}%` : "", tokens ? `in ${tokens.input ?? 0} · out ${tokens.output ?? 0} · cache ${tokens.cacheRead ?? 0}` : ""].filter(Boolean);
             if (parts.length)
-                lines.push(dim(parts.join(" · ")));
+                lines.push(cut(dim(parts.join(" · ")), width));
         }
-        return [...lines, dim("─".repeat(width))];
+        return [...lines, rule("─".repeat(width))].map((line) => ` ${line}`);
     }
-    renderCards(width) {
-        const d = this.detail;
+    /** What needs attention first, then what is running, the steps and the files. A short pane shows the top of this list. */
+    renderCards(full) {
+        const d = this.detail, width = Math.max(8, full - 2);
         if (!d || this.job)
             return [];
-        const lines = [];
+        const blocks = [];
         if (d.notice)
-            lines.push(...wrap(yellow(clean(d.notice)), width, "", 3));
-        if (d.thread.lastError && ["failed", "interrupted"].includes(d.thread.state))
-            lines.push(...wrap(red(clean(d.thread.lastError)), width, "", 4), dim("[R] run again"));
+            blocks.push(wrap(styled(clean(d.notice), warning), width, "", 3));
+        if (d.thread.lastError && ["failed", "interrupted"].includes(d.thread.state)) {
+            const { mark, color } = STATE[d.thread.state];
+            blocks.push(wrap(styled(clean(d.thread.lastError), error), width - 2, "", 4).map((line, i) => `${i ? "  " : `${color(mark)} `}${line}`));
+        }
         if (!this.prompt)
-            for (const q of d.decisions) {
-                lines.push(...wrap(yellow(`? ${q.kind === "permission" ? "Permission" : "Question"} · ${clean(q.question)}`), width, "", 6));
-                if (q.options)
-                    lines.push(...wrap(q.options.map((o, i) => `${bold(String(i + 1))} ${oneLine(o.label)}`).join("   "), width, "  "));
-                lines.push(dim("  [a] answer"));
-            }
-        for (const j of d.jobs.filter((x) => x.status === "running"))
-            lines.push(row(`${magenta("⚙")} ${oneLine(j.description)}`, dim(`${duration(Date.now() - j.startedAt)} · [J]`), width));
+            for (const q of d.decisions)
+                blocks.push([
+                    row(chip(q.kind === "permission" ? "! Permission" : "! Needs you"), `${bold("a")} ${muted("answer")}`, width), ...wrap(clean(q.question), width, "  ", 6),
+                    ...(q.options ? wrap(q.options.map((o, i) => `${bold(String(i + 1))} ${oneLine(o.label)}`).join("   "), width, "  ") : []),
+                ]);
+        const jobs = d.jobs.filter((x) => x.status === "running");
+        if (jobs.length)
+            blocks.push(jobs.map((j) => row(`${accent("⚙")} ${oneLine(j.description)}`, muted(duration(Date.now() - j.startedAt)), width)));
         const list = d.thread.checklist;
         if (list) {
             const done = list.items.filter((i) => i.status === "done").length;
-            lines.push(row(bold(oneLine(list.heading)), dim(`${done}/${list.items.length}`), width));
             // Collapsed, the list centers on the current step.
             const at = Math.max(0, list.items.findIndex((i) => i.status !== "done"));
             const start = this.expanded ? 0 : Math.max(0, Math.min(at - 1, list.items.length - CHECKLIST_SHOWN));
             const shown = this.expanded ? list.items : list.items.slice(start, start + CHECKLIST_SHOWN);
-            for (const i of shown)
-                lines.push(row(` ${CHECK[i.status]} ${i.status === "done" ? dim(oneLine(i.text)) : oneLine(i.text)}`, "", width));
-            if (shown.length < list.items.length)
-                lines.push(dim(` [e] show ${list.items.length - shown.length} more`));
+            blocks.push([row(muted(oneLine(list.heading)), muted(`${done} of ${list.items.length}`), width),
+                ...shown.map((i) => cut(`  ${check(i.status)} ${i.status === "done" ? muted(oneLine(i.text)) : oneLine(i.text)}`, width)),
+                ...(shown.length < list.items.length ? [`  ${bold("e")} ${muted(`show ${list.items.length - shown.length} more`)}`] : [])]);
         }
         if (d.artifacts.length)
-            lines.push(...wrap(d.artifacts.slice(0, 5).map((a) => cyan(`[${a.mimeType.startsWith("image/") ? "🖼" : "📄"} ${oneLine(a.title)}${a.version > 1 ? ` v${a.version}` : ""}]`)).join(" "), width, "", 2));
-        return lines.length ? [dim("─".repeat(width)), ...lines] : [];
+            blocks.push([cut(`${muted("Files")}  ${d.artifacts.slice(0, 5).map((a) => `${oneLine(a.title)}${a.version > 1 ? muted(` v${a.version}`) : ""}`).join(muted(" · "))}`, width)]);
+        if (!blocks.length)
+            return [];
+        const rows = this.options.terminal.rows || 40;
+        const lines = blocks.flatMap((block, i) => (i && roomy(rows) ? ["", ...block] : block));
+        // The conversation keeps a few lines even in a short pane, but there a question or an error matters more.
+        const urgent = !roomy(rows) && (d.decisions.length > 0 || !!d.thread.lastError);
+        const room = Math.max(1, rows - this.renderHeader(full).length - this.footer.render(full).length - 1 - (urgent ? 1 : 3));
+        const kept = lines.length > room ? [...lines.slice(0, Math.max(0, room - 1)), muted(`… ${lines.length - Math.max(0, room - 1)} more lines`)] : lines;
+        return [rule("─".repeat(width)), ...kept].map((line) => ` ${line}`);
     }
-    hints(width) {
+    hints() {
         if (this.job)
-            return ["[Esc] back  [x] stop job  [J] jobs  [q] close"];
-        const t = this.thread, keys = ["[r] reply"];
-        if (this.pendingDecisions().length)
-            keys.push("[a] answer");
-        keys.push(this.detailed ? "[v] summary" : "[v] live detail", "[e] expand");
-        if (this.split())
-            keys.push("[<] [>] or drag: width");
+            return [["Esc", "back"], ...(this.job.status === "running" ? [["x", "stop job"]] : []), ["J", "jobs"], ["q", "close"]];
+        const keys = this.pendingDecisions().length ? [["a", "answer"], ["r", "reply"]] : [["r", "reply"]];
+        keys.push(...this.stateKeys(this.thread, "s"), ["v", this.detailed ? "summary" : "live detail"]);
         if (this.detail?.artifacts.length)
-            keys.push("[o] open file");
+            keys.push(["o", "open file"]);
         if (this.detail?.jobs.length)
-            keys.push("[J] jobs");
-        keys.push("[l] log", "[L] all logs");
-        keys.push(...this.stateKeys(t, "s"));
-        return wrap([...keys, "[q] close"].join("  "), width);
+            keys.push(["J", "jobs"]);
+        return [...keys, ["e", this.expanded ? "collapse" : "expand"], ["l", "log"]];
+    }
+    helpGroups() {
+        const t = this.thread;
+        return [
+            { title: "This thread", keys: [["r", "reply to it"], ["a", "answer its question"], ["s", "stop it"], ["D", "resolve it"], ["R", "reopen or run again"], ["o", "open a file it made"], ["J", "its background jobs"], ["l", "open its log"]] },
+            { title: "View", keys: [["v", "live detail or summary"], ["e", "expand or collapse"], ["< >", "width of live detail, or drag"], ["PgUp", "scroll, also PgDn and the wheel"], ["Esc", "back from a job"]] },
+            { title: "Project", keys: [["L", "open all logs"], ["E", "choose the log editor"], ["q", "close this pane"]] },
+            this.marks(),
+            { title: "Model", text: [...(t ? [`${t.model ?? this.snapshot?.project.defaultModel ?? "Pi's default model"} · ${t.thinkingLevel}`] : []), ...(t?.modelReason ? [oneLine(t.modelReason)] : []), "Change it by typing /model in the reply box"] },
+        ];
     }
     // Timeline ----------------------------------------------------------------------------------------------------------------------------------
     cached(key, signature, build) {
@@ -260,25 +248,25 @@ export class ThreadApp extends BaseApp {
         const i = item;
         const messages = () => i.messages.flatMap((m) => {
             const extras = [m.images ? dim(`${m.images} image(s)`) : "", m.reactions.map((e) => EMOJI[e] ?? e).join("")].filter(Boolean).join(" ");
-            return [...wrap(clean(m.text), width, m.author === "user" ? `${cyan("│")} ` : `${dim("│")} `, this.expanded ? Infinity : 30), ...(extras ? [`${dim("│")} ${extras}`] : [])];
+            return [...wrap(clean(m.text), width, m.author === "user" ? `${accent("│")} ` : `${dim("│")} `, this.expanded ? Infinity : 30), ...(extras ? [`${dim("│")} ${extras}`] : [])];
         });
         const status = i.status && i.status !== "applied" ? ` · ${i.status === "accepted" ? "queued" : i.status}` : "";
-        const note = i.note ? wrap(italic(`Coordinator: ${clean(i.note)}`), width, `${dim("│")} `) : [];
+        const note = i.note ? wrap(styled(`Coordinator: ${clean(i.note)}`, italic), width, `${dim("│")} `) : [];
         const ids = () => i.messages.map((m) => m.id).join(", ");
         switch (item.kind) {
             case "task": return [
-                row(dim(`New thread from project chat · ${ids()}${status}`), dim(age(item.at)), width), ...messages(),
-                ...(this.thread?.brief && !i.messages.some((m) => m.text.trim() === this.thread.brief.trim()) ? wrap(italic(`Brief: ${clean(this.thread.brief)}`), width, `${dim("│")} `, this.expanded ? Infinity : 6) : []),
+                row(muted(`New thread from project chat · ${ids()}${status}`), dim(age(item.at)), width), ...messages(),
+                ...(this.thread?.brief && !i.messages.some((m) => m.text.trim() === this.thread.brief.trim()) ? wrap(styled(`Brief: ${clean(this.thread.brief)}`, (l) => italic(muted(l))), width, `${dim("│")} `, this.expanded ? Infinity : 6) : []),
             ];
-            case "project_relay": return [row(dim(`${i.messages.length} message${i.messages.length === 1 ? "" : "s"} forwarded from project chat ↗ · ${ids()}${status}`), dim(age(item.at)), width), ...messages(), ...note];
-            case "direct_thread": return [row(dim(`You · ${ids()}${status}`), dim(age(item.at)), width), ...messages()];
-            case "decision_answer": return i.messages.length ? [row(dim(`Answer from project chat · ${ids()}${status}`), dim(age(item.at)), width), ...messages()] : [dim(`Answer sent${status}`)];
-            case "peer_in": return [row(magenta(`↔ From ${i.peer} · ${oneLine(i.summary)}`), dim(age(item.at)), width), ...(this.expanded ? wrap(clean(i.text), width, "  ") : [])];
-            case "peer_out": return [row(magenta(`↔ Sent to ${i.peer} · ${oneLine(i.summary)}`), dim(age(item.at)), width), ...(this.expanded ? wrap(clean(i.text), width, "  ") : [])];
-            case "job": return [row(dim(`⚙ ${oneLine(String(i.text ?? "Background job finished"))}`), dim(age(item.at)), width)];
+            case "project_relay": return [row(muted(`${i.messages.length} message${i.messages.length === 1 ? "" : "s"} forwarded from project chat ↗ · ${ids()}${status}`), dim(age(item.at)), width), ...messages(), ...note];
+            case "direct_thread": return [row(muted(`You · ${ids()}${status}`), dim(age(item.at)), width), ...messages()];
+            case "decision_answer": return i.messages.length ? [row(muted(`Answer from project chat · ${ids()}${status}`), dim(age(item.at)), width), ...messages()] : [muted(`Answer sent${status}`)];
+            case "peer_in": return [row(peer(`↔ From ${i.peer} · ${oneLine(i.summary)}`), dim(age(item.at)), width), ...(this.expanded ? wrap(clean(i.text), width, "  ") : [])];
+            case "peer_out": return [row(peer(`↔ Sent to ${i.peer} · ${oneLine(i.summary)}`), dim(age(item.at)), width), ...(this.expanded ? wrap(clean(i.text), width, "  ") : [])];
+            case "job": return [row(muted(`⚙ ${oneLine(String(i.text ?? "Background job finished"))}`), dim(age(item.at)), width)];
             case "decision": return [
-                row(yellow(`? ${i.id}${i.status === "pending" ? "" : ` · ${i.outcome ?? i.status}`}`), dim(age(item.at)), width), ...wrap(clean(i.question), width, "  "),
-                ...(i.answer ? wrap(green(`→ ${clean(i.answer)}`), width, "  ") : []),
+                row(warning(`? ${i.id}${i.status === "pending" ? "" : ` · ${i.outcome ?? i.status}`}`), dim(age(item.at)), width), ...wrap(clean(i.question), width, "  "),
+                ...(i.answer ? wrap(styled(`→ ${clean(i.answer)}`, success), width, "  ") : []),
             ];
             case "update": return [
                 ...new Markdown(clean(i.text), 0, 0, markdownTheme).render(width).map((line) => line.trimEnd()),
@@ -289,23 +277,23 @@ export class ThreadApp extends BaseApp {
     }
     renderStream(width) {
         if (!this.stream.length)
-            return [dim(this.thread?.state === "running" ? "Waiting for the next output…" : "Live output appears here while the thread runs.")];
+            return [muted(this.thread?.state === "running" ? "Waiting for the next output…" : "Live output appears here while the thread runs.")];
         const max = this.expanded ? Infinity : OUTPUT_SHOWN;
         return this.stream.flatMap((s) => {
             if (s.kind === "tool") {
-                const color = s.error ? red : s.done ? green : cyan;
-                const output = clean(s.text).trimEnd();
-                return [...wrap(`${color(s.done ? (s.error ? "✗" : "✓") : "▶")} ${bold(clean(s.tool ?? ""))} ${dim(clean(s.args ?? ""))}`, width, "", this.expanded ? Infinity : 3), ...(output ? wrap(paintDiff(output), width, "  ", max) : []), ""];
+                const color = s.error ? error : s.done ? success : accent;
+                const text = clean(s.text).trimEnd();
+                return [...wrap(`${color(s.done ? (s.error ? "✗" : "✓") : "▶")} ${bold(clean(s.tool ?? ""))} ${styled(clean(s.args ?? ""), muted)}`, width, "", this.expanded ? Infinity : 3), ...(text ? wrap(paintDiff(text), width, "  ", max) : []), ""];
             }
             const text = clean(s.text).trim();
             if (!text)
                 return [];
-            return [...(s.kind === "thinking" ? wrap(dim(italic(text)), width, "", max) : s.kind === "status" ? wrap(yellow(text), width) : wrap(text, width)), ""];
+            return [...(s.kind === "thinking" ? wrap(styled(text, (l) => thinking(italic(l))), width, "", max) : s.kind === "status" ? wrap(styled(text, warning), width) : wrap(text, width)), ""];
         });
     }
     renderJob(width) {
         const j = this.job;
-        return [row(bold(`${j.id} · ${oneLine(j.description)}`), dim(`${j.status}${j.exitCode === null ? "" : ` · exit ${j.exitCode}`}`), width), ...wrap(dim(`$ ${clean(j.command)}`), width), "", ...wrap(clean(j.output) || dim("(no output yet)"), width)];
+        return [row(`${muted(j.id)}  ${bold(oneLine(j.description))}`, muted(`${j.status}${j.exitCode === null ? "" : ` · exit ${j.exitCode}`}`), width), ...wrap(styled(`$ ${clean(j.command)}`, muted), width), "", ...wrap(clean(j.output) || muted("(no output yet)"), width)];
     }
     // Keys ------------------------------------------------------------------------------------------------------------------------------------------
     back() { this.job = undefined; }
@@ -389,6 +377,6 @@ export class ThreadApp extends BaseApp {
 /** Colors added and removed lines when the output looks like a diff. */
 function paintDiff(text) {
     if (!/^[+-]\s*\d+ |^@@ /m.test(text))
-        return text;
-    return text.split("\n").map((l) => (l.startsWith("+") ? green(l) : l.startsWith("-") ? red(l) : l)).join("\n");
+        return styled(text, output);
+    return styled(text, (l) => (l.startsWith("+") ? added(l) : l.startsWith("-") ? removed(l) : output(l)));
 }

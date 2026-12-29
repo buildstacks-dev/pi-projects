@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The Overview and thread tabs use the colors of the theme Pi is showing and follow changes while they are open, including the `system` theme, `light/dark` pairs and edits to the active custom theme. The colors go from the coordinator to the panes only; they are not project events and never reach a model. Without them the panes use the terminal's own colors, as before.
+- New layout for both panes. The selected item has a full-width background and a bar, "Needs you" is the one filled label, headings are quiet, and progress and age line up in columns. Recent files moved below the active threads. Questions and errors wrap instead of being cut to one line, and short panes keep the model, the question and the keys in view.
+- The bottom of each pane is one line with the main keys. `?` shows all keys, what the marks mean, and the project's default model, which is no longer in the Overview header. All shortcuts work as before.
+
 - Changes to the project's state and note list no longer rewrite the start of the prompt on models that take no system messages mid-conversation. They are sent as short `<project-update>` blocks, marked as project data and not as user words or approval, at the point where Pi recorded them, for every model, in the coordinator and in threads. This is worked out from the session itself, so it holds after a resume, `/reload` or compaction. A note list or supervisor that cannot be read for a moment is no longer taken as a deletion.
 - Notes can be retired with `retire_memory`, by the coordinator and by threads. A retired note leaves the index and Overview, and its contents are kept in `memory/retired/`. The slug `index` is now refused, because it would overwrite the list on disks that ignore case. Agents are told to keep only lasting facts in memory and to check affected notes when a thread is resolved.
 - Finished-thread wakes, failures and answers typed in a thread's tab now wait until the coordinator's current turn has ended, so that it always acts on the current state. A wake is dropped if its thread is resolved in the meantime.

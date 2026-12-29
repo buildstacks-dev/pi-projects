@@ -5,6 +5,7 @@ import { ensureProjectDirs, projectPaths } from "../config/paths.js";
 import { pidAlive } from "../db/index-db.js";
 import { Store } from "../db/store.js";
 import { formatSystem } from "../protocol/relay.js";
+import { parsePalette } from "../protocol/palette.js";
 import { LineDecoder, PROTOCOL, VERSION, WireError } from "../protocol/wire.js";
 import { RexReconciler } from "../rex/reconciler.js";
 import { createRepo, firstCommitProblem, inspectRepo, previewFirstCommit } from "../git/worktrees.js";
@@ -20,12 +21,12 @@ import { LogWriter } from "./log-writer.js";
 import { parseAction, WorktreeManager } from "./worktree-manager.js";
 const COORDINATOR_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "record_chat_message", "start_task", "route_message", "reply_thread",
     "answer_decision", "decision_text", "stop_task", "retry_task", "set_thread_model", "resolve_task", "inspect_task", "list_tasks", "list_messages", "stop_job", "job_output",
-    "attach_context", "pin_artifact", "update_memory", "retire_memory", "update_progress", "open_rex_view", "close_overview", "close_viewers", "ack_events", "ack_wakes", "set_project", "shutdown", "check_worktree", "init_repo", "finish_worktree", "write_logs"]);
+    "attach_context", "pin_artifact", "update_memory", "retire_memory", "update_progress", "open_rex_view", "close_overview", "close_viewers", "ack_events", "ack_wakes", "set_palette", "set_project", "shutdown", "check_worktree", "init_repo", "finish_worktree", "write_logs"]);
 const WORKER_OPS = new Set(["worker_checklist", "worker_post", "worker_decision", "worker_react", "worker_list_peers", "worker_peer_send",
     "worker_publish_artifact", "worker_resolve", "worker_no_reply", "worker_close_decision", "worker_update_memory", "worker_retire_memory", "worker_start_job", "worker_list_jobs",
     "worker_job_output", "worker_stop_job", "worker_dialog", "worker_unshowable", "worker_screen", "get_worker_context"]);
 const READ_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "inspect_task", "list_tasks", "list_messages", "job_output", "worker_list_peers",
-    "worker_list_jobs", "worker_job_output", "worker_dialog", "worker_screen", "get_worker_context", "open_rex_view", "close_overview", "close_viewers", "ack_events", "shutdown", "check_worktree", "init_repo", "write_logs"]);
+    "worker_list_jobs", "worker_job_output", "worker_dialog", "worker_screen", "get_worker_context", "open_rex_view", "close_overview", "close_viewers", "ack_events", "set_palette", "shutdown", "check_worktree", "init_repo", "write_logs"]);
 export class Daemon {
     options;
     paths;
@@ -197,6 +198,8 @@ export class Daemon {
         socket.on("close", () => {
             this.clients.delete(client);
             this.idleSince = Date.now();
+            if (client.palette)
+                this.sharePalette();
             if (client.role === "viewer" && client.scope && ![...this.clients].some((c) => c.role === "viewer" && c.scope === client.scope))
                 this.rex.detached(client.scope, client.rexBlock);
         });
@@ -264,7 +267,7 @@ export class Daemon {
         else
             this.rex.attached(client.scope, client.rexBlock);
         const after = body.role === "coordinator" ? Number(body.afterSeq ?? this.store.state("coordinator_seq") ?? 0) : body.afterSeq;
-        return { version: VERSION, protocol: PROTOCOL, snapshot: this.snapshot(), missed: after === undefined ? [] : this.store.eventsAfter(Number(after)) };
+        return { version: VERSION, protocol: PROTOCOL, snapshot: this.snapshot(), ...(body.role === "viewer" ? { palette: this.palette() } : {}), missed: after === undefined ? [] : this.store.eventsAfter(Number(after)) };
     }
     broadcast(events) {
         const frames = events.map((event) => JSON.stringify({ v: PROTOCOL, ...event }) + "\n").join("");
@@ -272,6 +275,19 @@ export class Daemon {
             if (client.role === "coordinator" || client.role === "viewer")
                 client.socket.write(frames);
         this.scheduler?.wake();
+    }
+    /** The colors of the newest coordinator that sent any. After a takeover the old Pi may still be connected. */
+    palette() { return [...this.clients].filter((c) => c.palette).at(-1)?.palette ?? null; }
+    sharedPalette = "null";
+    /** Tells open panes, and only them, when the colors differ from the last ones sent. */
+    sharePalette() {
+        const palette = this.palette(), key = JSON.stringify(palette);
+        if (key === this.sharedPalette)
+            return;
+        this.sharedPalette = key;
+        for (const c of this.clients)
+            if (c.role === "viewer")
+                c.socket.write(JSON.stringify({ v: PROTOCOL, ephemeral: true, type: "palette", palette }) + "\n");
     }
     ephemeral(threadId, frame) {
         let line;
@@ -337,6 +353,13 @@ export class Daemon {
                 client.detailed.add(id);
                 void this.runner.sendStats(id);
                 return { items: this.runner.stream(id) };
+            }
+            case "set_palette": {
+                if (role !== "coordinator")
+                    throw new WireError("BAD_REQUEST", "Only the coordinator shares its theme");
+                client.palette = parsePalette(b.palette);
+                this.sharePalette();
+                return {};
             }
             case "ack_events": {
                 if (role === "coordinator" && Number(b.seq) > Number(store.state("coordinator_seq") ?? 0))

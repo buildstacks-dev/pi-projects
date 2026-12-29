@@ -2,12 +2,15 @@ import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { findEditors } from "./editors.js";
 import { openFile } from "./open-file.js";
-import { decodePrintableKey, Editor, isKeyRelease, matchesKey, TuiAltScreen, truncateToWidth, } from "@earendil-works/pi-tui";
+import { decodePrintableKey, Editor, isKeyRelease, matchesKey, ScrollView, TuiAltScreen, truncateToWidth, visibleWidth, VStack, } from "@earendil-works/pi-tui";
 import { WireClient } from "../protocol/client.js";
 import { readLock } from "../protocol/launch.js";
+import { parsePalette } from "../protocol/palette.js";
 import { VERSION } from "../protocol/wire.js";
-import { bold, clean, cyan, dim, editorTheme, oneLine, red, wrap, yellow } from "./style.js";
+import { accent, bold, clean, editorTheme, error as failure, muted, oneLine, paint, roomy, row, rule, scrollbar, setPalette, setTint, STATE, styled, warning, wrap } from "./style.js";
 import { throttle } from "./render-throttle.js";
+/** How long a pane keeps Pi's last colors while no coordinator is connected, so a reload does not flash. */
+const PALETTE_GRACE_MS = 5000;
 /** Lines that are rebuilt on every render. */
 export class Lines {
     build;
@@ -15,9 +18,18 @@ export class Lines {
     constructor(build) {
         this.build = build;
     }
-    render(width) { return this.build(width).map((line) => truncateToWidth(line, width)); }
+    render(width) { return this.build(width).map((line) => paint(truncateToWidth(line, width))); }
     invalidate() { }
 }
+/** One line of keys. The least useful are left out when they do not fit; `last` always stays. */
+export function hintLine(hints, width, last) {
+    const draw = ([key, label]) => `${bold(key)} ${muted(label)}`;
+    const shown = hints.map(draw), end = last ? [draw(last)] : [];
+    while (shown.length && visibleWidth([...shown, ...end].join("   ")) > width)
+        shown.pop();
+    return [...shown, ...end].join("   ");
+}
+const pad = (text, width) => text + " ".repeat(Math.max(0, width - visibleWidth(text)));
 /** Connection, prompts, notices and key handling shared by the Overview pane and the worker tabs. */
 export class BaseApp {
     options;
@@ -35,6 +47,11 @@ export class BaseApp {
     loading = false;
     loadAgain = false;
     stopped = false;
+    root;
+    help = false;
+    helpScroll = new ScrollView(new Lines((width) => this.renderHelp(width)), { primary: true, scrollbar: "auto", ...scrollbar });
+    helpRoot;
+    paletteTimer;
     constructor(options) {
         this.options = options;
         this.tui = new TuiAltScreen(options.terminal);
@@ -44,21 +61,29 @@ export class BaseApp {
         this.editor.onSubmit = (text) => this.submit(text);
         this.editor.onChange = (text) => { if (this.prompt?.kind === "edit")
             this.drafts.set(this.prompt.key, text); };
-        this.footer = { render: (width) => this.renderFooter(width), invalidate: () => this.editor.invalidate() };
+        this.footer = { render: (width) => this.renderFooter(width).map((line) => paint(line)), invalidate: () => this.editor.invalidate() };
+        this.helpRoot = new VStack([
+            { component: new Lines((width) => [` ${row(bold("Help"), muted(this.scope === "overview" ? "Overview" : this.scope), width - 2)}`]), shrink: 0 },
+            { component: this.helpScroll, grow: 1, shrink: 1, basis: 0, minSize: 1 }, { component: this.footer, shrink: 0 },
+        ]);
         this.tui.addInputListener((data) => this.input(data));
         this.clock = setInterval(() => this.render(), this.clockMs);
     }
     clockMs = 5000;
+    /** The colors changed: forget anything that was styled before. */
+    restyled() { }
+    layout(root) { this.root = root; this.tui.setLayoutRoot(root); }
     event(_event) { }
     ephemeral(_frame) { }
     /** Escape with nothing open. */
     back() { }
-    start() { this.tui.start(); void this.connect(); }
+    start() { this.tui.start(); this.watchTerminal(); void this.connect(); }
     quit(code = 0) {
         if (this.stopped)
             return;
         this.stopped = true;
         clearInterval(this.clock);
+        clearTimeout(this.paletteTimer);
         this.renders.dispose();
         this.client?.close();
         this.options.terminal.setProgramStatus({ state: "clear" });
@@ -66,6 +91,51 @@ export class BaseApp {
         this.options.onExit(code);
     }
     render() { this.renders.request(); }
+    // Colors ----------------------------------------------------------------------------------------------------------------------------
+    /** Applies the palette the project shares. Without a usable one, the last colors stay for a moment and then the terminal's own return. */
+    usePalette(value) {
+        const palette = parsePalette(value);
+        if (palette) {
+            clearTimeout(this.paletteTimer);
+            this.paletteTimer = undefined;
+            setPalette(palette);
+            this.repaint();
+        }
+        else if (!this.stopped)
+            this.paletteTimer ??= setTimeout(() => { this.paletteTimer = undefined; setPalette(undefined); this.repaint(); }, PALETTE_GRACE_MS);
+    }
+    repaint() {
+        this.restyled();
+        this.editor.invalidate();
+        this.render();
+    }
+    /** Follows the terminal's own background, for panes that have no palette. */
+    watchTerminal() {
+        let exact = false;
+        const use = ({ background, foreground }) => {
+            if (!background)
+                return;
+            exact = true;
+            // A small step from the terminal's own background toward its text color suits light and dark themes.
+            const to = foreground ?? (background.r + background.g + background.b > 382 ? { r: 0, g: 0, b: 0 } : { r: 255, g: 255, b: 255 });
+            const mix = (from, target) => Math.round(from + (target - from) * 0.07);
+            setTint(`\u001b[48;2;${mix(background.r, to.r)};${mix(background.g, to.g)};${mix(background.b, to.b)}m`);
+            this.render();
+        };
+        // Rex may report only "dark" or "light", so a plain gray stands in until the exact background is known.
+        const scheme = (value) => {
+            if (exact)
+                return;
+            setTint(value === "dark" ? "\u001b[48;5;235m" : "\u001b[48;5;254m");
+            this.render();
+        };
+        const ask = () => void this.tui.queryTerminalColors({ timeoutMs: 1000, onLateReply: use }).then(use, () => { });
+        // Fires for the reply to the query below, and again when the terminal switches theme.
+        this.tui.onTerminalColorSchemeChange((value) => { exact = false; scheme(value); ask(); });
+        this.tui.setTerminalColorSchemeNotifications(true);
+        this.options.terminal.write("\u001b[?996n");
+        ask();
+    }
     // Connection ------------------------------------------------------------------------------------------------------------------------
     async connect() {
         while (!this.stopped) {
@@ -82,14 +152,17 @@ export class BaseApp {
                     }
                     this.client = client;
                     this.snapshot = hello.snapshot;
+                    this.usePalette(hello.palette);
                     client.onEvent = (event) => { this.event(event); void this.refresh(); };
                     client.onEphemeral = (frame) => { if (frame.type === "project_closed")
                         this.quit();
+                    else if (frame.type === "palette")
+                        this.usePalette(frame.palette);
                     else {
                         this.ephemeral(frame);
                         this.render();
                     } };
-                    client.onClose = () => { this.client = undefined; this.offline = "Reconnecting…"; this.render(); if (!this.stopped)
+                    client.onClose = () => { this.client = undefined; this.offline = "Reconnecting…"; this.usePalette(undefined); this.render(); if (!this.stopped)
                         setTimeout(() => void this.connect(), 300); };
                     await this.refresh();
                     return;
@@ -176,26 +249,61 @@ export class BaseApp {
         });
     }
     closePrompt() { this.prompt = undefined; this.tui.setFocus(null); this.render(); }
-    renderFooter(width) {
-        const lines = [dim("─".repeat(width))];
+    renderFooter(full) {
+        const width = Math.max(8, full - 2), rows = this.options.terminal.rows || 40, short = !roomy(rows);
+        const lines = [];
         if (!this.client)
-            lines.push(yellow(this.offline));
+            lines.push(warning(this.offline));
         if (this.notice && this.notice.until > Date.now())
-            lines.push(...wrap(this.notice.error ? red(this.notice.text) : cyan(this.notice.text), width, "", 3));
+            lines.push(...wrap((this.notice.error ? failure : accent)(this.notice.text), width, "", 3));
         const prompt = this.prompt;
+        const question = prompt ? wrap(styled(clean(prompt.text), prompt.kind === "confirm" ? warning : bold), width, "", short ? 4 : 8) : [];
         if (prompt?.kind === "confirm")
-            lines.push(...wrap(`${yellow(clean(prompt.text))} ${bold("y/N")}`, width));
+            lines.push(...question, hintLine([["y", "yes"], ["any other key", "no"]], width));
         else if (prompt?.kind === "pick") {
-            lines.push(...wrap(bold(clean(prompt.text)), width, "", 8));
-            prompt.choices.forEach((c, i) => lines.push(...wrap(`${i === prompt.index ? cyan("›") : " "} ${i < 9 ? bold(String(i + 1)) : " "} ${i === prompt.index ? cyan(oneLine(c.label)) : oneLine(c.label)}${c.description ? dim(` · ${oneLine(c.description)}`) : ""}`, width, "", 2)));
-            lines.push(dim("[Enter] choose  [Esc] cancel"));
+            lines.push(...question);
+            // Keep the chosen row in view when a short pane cannot show them all.
+            const room = Math.max(1, rows - 7 - lines.length), all = prompt.choices.length;
+            const first = all <= room ? 0 : Math.max(0, Math.min(prompt.index - Math.floor(room / 2), all - room));
+            prompt.choices.slice(first, first + room).forEach((c, n) => {
+                const i = first + n, on = i === prompt.index;
+                lines.push(...wrap(`${on ? accent("›") : " "} ${i < 9 ? bold(String(i + 1)) : " "} ${on ? accent(oneLine(c.label)) : oneLine(c.label)}${c.description ? muted(` · ${oneLine(c.description)}`) : ""}`, width, "", all > room || short ? 1 : 2));
+            });
+            lines.push(hintLine([["Enter", "choose"], ["Esc", "cancel"], ...(all > room ? [["↑ ↓", `${all} choices`]] : [])], width));
         }
         else if (prompt?.kind === "edit") {
-            lines.push(...wrap(bold(clean(prompt.text)), width, "", 8), ...this.editor.render(width), dim("Enter send · Shift+Enter new line · Esc save draft"));
+            lines.push(...question, ...this.editor.render(width), hintLine([["Enter", "send"], ["Esc", "save draft"], ["Shift+Enter", "new line"]], width));
         }
+        else if (this.help)
+            lines.push(hintLine([["Esc", "back"], ["↑ ↓", "scroll"]], width));
         else
-            lines.push(...this.hints(width).map(dim));
-        return lines;
+            lines.push(hintLine(this.hints(width < 62), width, ["?", "help"]));
+        return [rule("─".repeat(width)), ...lines].map((line) => ` ${line}`);
+    }
+    renderHelp(full) {
+        const width = Math.max(8, full - 2);
+        const block = (group, w) => [bold(accent(group.title)),
+            ...(group.keys ?? []).flatMap(([key, label]) => wrap(muted(label), Math.max(8, w - 10)).map((line, i) => `${i ? " ".repeat(10) : `  ${pad(bold(key), 8)}`}${line}`)),
+            ...(group.text ?? []).flatMap((text) => wrap(muted(text), w, "  ")), ""];
+        const groups = this.helpGroups();
+        if (width < 76)
+            return ["", ...groups.flatMap((group) => block(group, width))].map((line) => ` ${line}`);
+        const half = Math.floor(width / 2), columns = [[], []];
+        groups.forEach((group, i) => columns[i % 2].push(...block(group, half - 2)));
+        return ["", ...Array.from({ length: Math.max(columns[0].length, columns[1].length) }, (_, i) => ` ${pad(columns[0][i] ?? "", half)}${columns[1][i] ?? ""}`)];
+    }
+    /** What the marks mean, for the help of both panes. */
+    marks = () => ({ title: "Marks", keys: [
+            ...["waiting_user", "running", "queued", "idle", "stopped", "interrupted", "failed", "resolved"].map((s) => [STATE[s].color(STATE[s].mark), STATE[s].label]),
+            ["⎇", "has its own worktree"], ["⚙", "background jobs running"]
+        ] });
+    toggleHelp(open) {
+        this.help = open;
+        if (open)
+            this.helpScroll.scrollToStart();
+        // The other view keeps its scroll position while it is not laid out.
+        this.tui.setLayoutRoot(open ? this.helpRoot : this.root);
+        this.render();
     }
     // Keys --------------------------------------------------------------------------------------------------------------------------------------
     input(data) {
@@ -239,6 +347,23 @@ export class BaseApp {
                 this.closePrompt();
                 this.act((direct ?? prompt.choices[prompt.index]).run);
             }
+            return { consume: true };
+        }
+        if (this.help) {
+            if (escape || char === "?")
+                this.toggleHelp(false);
+            else if (char === "q")
+                this.quit();
+            else if (matchesKey(data, "up") || char === "k")
+                this.helpScroll.scrollBy(-1);
+            else if (matchesKey(data, "down") || char === "j")
+                this.helpScroll.scrollBy(1);
+            else if (!char)
+                return undefined;
+            return { consume: true };
+        }
+        if (char === "?" && !this.capturesText()) {
+            this.toggleHelp(true);
             return { consume: true };
         }
         if (escape) {
@@ -335,10 +460,10 @@ export class BaseApp {
         if (!t || t.state === "stopping")
             return [];
         if (t.state === "resolved")
-            return ["[R] reopen"];
+            return [["R", "reopen"]];
         if (["running", "waiting_user", "queued"].includes(t.state))
-            return [`[${stop}] stop`];
-        return t.state === "idle" ? ["[D] resolve"] : ["[D] resolve", "[R] run again"];
+            return [[stop, "stop"]];
+        return t.state === "idle" ? [["D", "resolve"]] : [["R", "run again"], ["D", "resolve"]];
     }
     resolveThread(t) {
         if (t.state === "resolved")
@@ -388,7 +513,7 @@ export class BaseApp {
             if (!file)
                 throw new Error(this.offline);
             const known = findEditors().find((e) => e.name === editor);
-            this.say(`${await openFile(file, { editor: known })} · [E] changes the editor`);
+            this.say(`${await openFile(file, { editor: known })} · E changes the editor`);
         });
     }
     chooseEditor(then) {
