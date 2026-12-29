@@ -4,7 +4,7 @@ import path from "node:path";
 import {
   type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, getMarkdownTheme, getPackageDir, SessionManager,
 } from "@earendil-works/pi-coding-agent";
-import { Box, Container, Markdown, Text, truncateToWidth, type TUI } from "@earendil-works/pi-tui";
+import { Box, Container, getNativeClipboard, Markdown, Text, truncateToWidth, type TUI } from "@earendil-works/pi-tui";
 import { installedBuild } from "../src/config/build.js";
 import { ensureProjectDirs, expandHome, isInside, projectPaths, realOrSelf } from "../src/config/paths.js";
 import { checkRuntime, hostModulesDir, resolvePiBin } from "../src/config/preflight.js";
@@ -17,6 +17,7 @@ import type { RexCheck } from "../src/rex/adapter.js";
 import { readMemoryIndex } from "../src/supervisor/memory.js";
 import { isOutsideApi } from "../src/supervisor/outside.js";
 import { whyNotResume } from "./conversation.js";
+import { askForComment, COMMENT_SHORTCUT, commentOnSelection, isRemoteClipboard } from "./chat-comment.js";
 import { COORDINATOR_POLICY, HELP, receiptLines, stateSection } from "./policy.js";
 import { MEMORY, memorySection, NOTICE, projectUpdates, recordedSection, REPORT, STATE, TRIGGER, WAKE } from "./project-context.js";
 import { artifactIds, memorySchema, RETIRE_MEMORY, retireMemorySchema, StringEnum, thinkingLevels, Type } from "./schemas.js";
@@ -692,6 +693,25 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     const index = readMemoryIndex(paths);
     set(MEMORY, index === undefined ? recordedSection(ctx, MEMORY, b.projectId) : memorySection(paths.memory, index));
     set(STATE, b.snapshot ? stateSection(b.snapshot, knownModels(ctx), outsideModels(ctx)) : recordedSection(ctx, STATE, b.projectId));
+  });
+
+  // Main-chat comments on selected text ----------------------------------------------------------------------------------------------------
+  pi.registerShortcut(COMMENT_SHORTCUT, {
+    description: "Pi Projects: comment on selected text",
+    handler: async (ctx) => {
+      const b = bound;
+      if (!b || b.disposed || steppedDown(b) || ctx.mode !== "tui") return;
+      const tui = b.tui;
+      await commentOnSelection({
+        tui,
+        clipboard: getNativeClipboard(),
+        remote: isRemoteClipboard(),
+        getEditorText: () => ctx.ui.getEditorText(),
+        setEditorText: (text) => ctx.ui.setEditorText(text),
+        askComment: (selection) => askForComment(ctx.ui, tui!, selection),
+        notify: (message, level) => notify(ctx, message, level),
+      });
+    },
   });
 
   // Coordinator tools ------------------------------------------------------------------------------------------------------------------------------

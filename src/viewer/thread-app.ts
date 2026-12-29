@@ -3,7 +3,10 @@ import { type Component, CURSOR_MARKER, Editor, type Focusable, HStack, Markdown
 import type { WireClient } from "../protocol/client.js";
 import type { DecisionView, JobView, ThreadDetail, ThreadView, TimelineItem } from "../protocol/wire.js";
 import { BaseApp, type Choice, type HelpGroup, type Hint, hintLine, Lines, type ViewerOptions } from "./base-app.js";
+import { formatSelectionComment, selectionLines } from "./comment.js";
 import { accent, added, age, bold, check, chip, clean, clip, cut, dim, duration, editorTheme, EMOJI, error, italic, markdownTheme, muted, oneLine, output, paint, panelBg, peer, removed, roomy, row, rule, scrollbar, STATE, styled, success, thinking, warning, wrap } from "./style.js";
+
+export { formatSelectionComment } from "./comment.js";
 
 interface StreamItem { kind: "text" | "thinking" | "tool" | "status"; id: string; text: string; tool?: string; args?: string; done?: boolean; error?: boolean }
 const SPLIT_WIDTH = 120, CHECKLIST_SHOWN = 4, OUTPUT_SHOWN = 6, STREAM_KEPT = 400;
@@ -409,7 +412,7 @@ export class ThreadApp extends BaseApp {
       this.setJob();
       this.render();
     };
-    const previewText = stripTerminalSequences(selection).replace(/\r\n?/g, "\n").split("\n").map((l) => clean(l).trimEnd()).join("\n");
+    const previewText = selectionLines(selection).join("\n");
     const bubble: Component & Focusable = {
       get focused() { return commentEditor.focused; },
       set focused(value: boolean) { commentEditor.focused = value; },
@@ -501,16 +504,6 @@ export class ThreadApp extends BaseApp {
       }
     }
   }
-}
-/** Formats a quoted selection and comment for a thread's reply draft, or undefined when either is blank. */
-export function formatSelectionComment(selection: string, comment: string, draft = ""): string | undefined {
-  const note = clean(stripTerminalSequences(comment).replace(/\r\n?/g, "\n")).trim();
-  if (!note) return undefined;
-  const raw = stripTerminalSequences(selection).replace(/\r\n?/g, "\n");
-  if (!clean(raw).trim()) return undefined;
-  const quote = raw.split("\n").map((line) => `> ${clean(line).trimEnd()}`).join("\n");
-  const block = `${quote}\n\n${note}`;
-  return draft.trim() ? `${draft.trimEnd()}\n\n${block}` : block;
 }
 /** Colors added and removed lines when the output looks like a diff. */
 function paintDiff(text: string): string {

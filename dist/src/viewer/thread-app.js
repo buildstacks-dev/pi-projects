@@ -1,6 +1,8 @@
-import { CURSOR_MARKER, Editor, HStack, Markdown, stripTerminalSequences, truncateToWidth, visibleWidth, VStack } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, Editor, HStack, Markdown, truncateToWidth, visibleWidth, VStack } from "@earendil-works/pi-tui";
 import { BaseApp, hintLine, Lines } from "./base-app.js";
+import { formatSelectionComment, selectionLines } from "./comment.js";
 import { accent, added, age, bold, check, chip, clean, clip, cut, dim, duration, editorTheme, EMOJI, error, italic, markdownTheme, muted, oneLine, output, paint, panelBg, peer, removed, roomy, row, rule, scrollbar, STATE, styled, success, thinking, warning, wrap } from "./style.js";
+export { formatSelectionComment } from "./comment.js";
 const SPLIT_WIDTH = 120, CHECKLIST_SHOWN = 4, OUTPUT_SHOWN = 6, STREAM_KEPT = 400;
 const LIVE_MIN = 30, MAIN_MIN = 40, STEP = 4;
 export class ThreadApp extends BaseApp {
@@ -478,7 +480,7 @@ export class ThreadApp extends BaseApp {
             this.setJob();
             this.render();
         };
-        const previewText = stripTerminalSequences(selection).replace(/\r\n?/g, "\n").split("\n").map((l) => clean(l).trimEnd()).join("\n");
+        const previewText = selectionLines(selection).join("\n");
         const bubble = {
             get focused() { return commentEditor.focused; },
             set focused(value) { commentEditor.focused = value; },
@@ -594,18 +596,6 @@ export class ThreadApp extends BaseApp {
             }
         }
     }
-}
-/** Formats a quoted selection and comment for a thread's reply draft, or undefined when either is blank. */
-export function formatSelectionComment(selection, comment, draft = "") {
-    const note = clean(stripTerminalSequences(comment).replace(/\r\n?/g, "\n")).trim();
-    if (!note)
-        return undefined;
-    const raw = stripTerminalSequences(selection).replace(/\r\n?/g, "\n");
-    if (!clean(raw).trim())
-        return undefined;
-    const quote = raw.split("\n").map((line) => `> ${clean(line).trimEnd()}`).join("\n");
-    const block = `${quote}\n\n${note}`;
-    return draft.trim() ? `${draft.trimEnd()}\n\n${block}` : block;
 }
 /** Colors added and removed lines when the output looks like a diff. */
 function paintDiff(text) {
