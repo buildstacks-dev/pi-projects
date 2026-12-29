@@ -542,7 +542,7 @@ describe("coordinator", { concurrency: 5 }, () => {
         assert.equal(readFileSync(ignore, "utf8"), "# mine\n", "the user's own file is kept");
         await w.close();
     });
-    test("closing waits until the supervisor has gone, so the project can be opened again at once", async () => {
+    test("stopping waits until the supervisor has gone, so the project can be opened again at once", async () => {
         const w = await world(() => done);
         register(w);
         const host = await coordinator(w);
@@ -550,7 +550,7 @@ describe("coordinator", { concurrency: 5 }, () => {
             for (let i = 0; i < 2; i++) {
                 await host.send("/project open Test");
                 assert.match(host.notices.at(-1), /Project Test is open/);
-                await host.send("/project close");
+                await host.send("/project stop");
                 assert.equal(readLock(w.projectsRoot, w.projectId), undefined);
             }
         }

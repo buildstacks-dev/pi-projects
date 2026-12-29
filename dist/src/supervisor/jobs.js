@@ -18,6 +18,8 @@ export class JobManager {
     finished = new Map();
     batchTimers = new Map();
     poll;
+    disposed = false;
+    detached = false;
     constructor(core, router) {
         this.core = core;
         this.router = router;
@@ -29,6 +31,8 @@ export class JobManager {
     running(threadId) {
         return this.store.all("SELECT * FROM jobs WHERE status='running' AND (? IS NULL OR thread_id=?) ORDER BY id", threadId ?? null, threadId ?? null);
     }
+    /** Jobs have ended whose threads were not told yet. */
+    get reporting() { return this.finished.size > 0; }
     job(id, threadId) {
         const match = /^j0*(\d+)$/i.exec(String(id ?? "").trim());
         const row = match && this.store.get("SELECT * FROM jobs WHERE id=?", "J" + match[1].padStart(3, "0"));
@@ -95,6 +99,8 @@ export class JobManager {
             this.finish(job.id, null, "stopped");
     }
     finish(id, code, status) {
+        if (this.detached)
+            return; // The next supervisor finds the job gone and reports it.
         this.stopping.delete(id);
         this.store.tx(() => {
             const job = this.store.get("SELECT * FROM jobs WHERE id=?", id);
@@ -114,6 +120,10 @@ export class JobManager {
         const list = this.finished.get(threadId) ?? [];
         list.push(jobId);
         this.finished.set(threadId, list);
+        if (this.disposed) {
+            this.flush(threadId);
+            return;
+        }
         if (this.batchTimers.has(threadId))
             return;
         this.batchTimers.set(threadId, setTimeout(() => this.flush(threadId), this.core.timings.jobBatchMs));
@@ -166,8 +176,11 @@ export class JobManager {
                 this.finish(job.id, null, "lost");
     }
     dispose() {
+        this.disposed = true;
         clearInterval(this.poll);
         for (const threadId of [...this.batchTimers.keys()])
             this.flush(threadId);
     }
+    /** The database is about to close. Running jobs go on without this process. */
+    detach() { this.detached = true; }
 }

@@ -71,6 +71,7 @@ export class WorkerRunner {
   }
   runId(threadId: string): string | null { return this.workers.get(threadId)?.runId ?? null; }
   activeCount(): number { return [...this.workers.values()].filter((w) => w.active).length; }
+  activeThreads(): string[] { return [...this.workers.values()].filter((w) => w.active).map((w) => w.threadId).sort(); }
   /** Waiting for the user or for the screen, so it is not using a model and need not hold up other threads. */
   private paused(w: Worker): boolean {
     return this.screen.isWaiting(w.threadId) || this.store.pendingDecisions(w.threadId).some((d) => d.source === "rpc_ui");
@@ -121,6 +122,7 @@ export class WorkerRunner {
     w.active = true;
     w.configuring = true;
     const worker = w;
+    const first = this.queued(threadId).map((d) => d.id as string);
     this.store.tx(() => {
       this.beginRun(worker, "starting");
       this.store.setThreadState(threadId, "running");
@@ -130,7 +132,7 @@ export class WorkerRunner {
       else validateScratch(this.store, this.store.threadRow(threadId)!); // Revalidate before reusing an idle process.
       await this.configure(worker);
       worker.configuring = false;
-      this.flush(worker);
+      this.flush(worker, first);
     })().catch((error: Error) => {
       if (worker.dying || worker.stopping) return;
       const detail = worker.proc?.stderrTail.trim();
@@ -249,12 +251,22 @@ export class WorkerRunner {
     return { args: [], notice: hasSettings && !trusted ? "Project settings skipped: run /trust in this folder to enable them." : "", trusted };
   }
 
-  /** Sends every queued delivery for the thread, in creation order. Safe to call repeatedly. */
-  flush(w: Worker | string): void {
+  private queued(threadId: string): Row[] {
+    return this.store.all("SELECT * FROM deliveries WHERE thread_id=? AND status='queued' ORDER BY created_at, id", threadId);
+  }
+  /**
+   * Sends every queued delivery for the thread, in creation order. Safe to call repeatedly. A launch names the ones it is for: if an
+   * update came up while Pi was starting, only those go out, and later ones wait for the next supervisor.
+   */
+  flush(w: Worker | string, first?: string[]): void {
     const worker = typeof w === "string" ? this.workers.get(w) : w;
     if (!worker) return;
-    const rows = this.store.all("SELECT * FROM deliveries WHERE thread_id=? AND status='queued' ORDER BY created_at, id", worker.threadId)
-      .filter((d) => !worker.inflight.has(d.id));
+    let rows = this.queued(worker.threadId).filter((d) => !worker.inflight.has(d.id));
+    if (first && this.core.held()) {
+      const own = rows.filter((d) => first.includes(d.id));
+      // A message can be replaced while Pi starts, as an answer replaces a relay. The turn still needs one.
+      rows = own.length ? own : rows.slice(0, 1);
+    }
     for (const row of rows) {
       worker.inflight.add(row.id);
       worker.sendChain = worker.sendChain.then(() => this.deliver(worker, row)).catch((error: Error) => {

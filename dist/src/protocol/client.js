@@ -19,7 +19,7 @@ export class WireClient {
             this.closed = true;
             for (const [, entry] of this.pending) {
                 clearTimeout(entry.timer);
-                entry.reject(new WireError("INTERNAL_ERROR", "Supervisor connection closed"));
+                entry.reject(new WireError("DISCONNECTED", "Supervisor connection closed"));
             }
             this.pending.clear();
             this.onClose?.();
@@ -38,7 +38,7 @@ export class WireClient {
     }
     request(op, body = {}, timeoutMs = 30_000, reqId = randomUUID()) {
         if (this.closed)
-            return Promise.reject(new WireError("INTERNAL_ERROR", "Supervisor connection closed"));
+            return Promise.reject(new WireError("DISCONNECTED", "Supervisor connection closed"));
         return new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
                 this.pending.delete(reqId);

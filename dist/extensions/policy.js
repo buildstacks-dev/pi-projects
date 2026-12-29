@@ -1,3 +1,4 @@
+import { restartText } from "../src/protocol/wire.js";
 /** Static, so models with prompt caching keep it cached. Nothing here may change between turns. */
 export const COORDINATOR_POLICY = `You coordinate a Pi project. The user talks to you in one conversation; workers carry out tasks in their own threads (T01, T02, ...). You are a full agent with your own tools and judgment. Work like a good colleague: brief, calm, and clear about who is doing what.
 
@@ -74,6 +75,8 @@ export function stateSection(s, availableModels = []) {
     lines.push(`Project: ${s.project.name}${s.project.goal ? ` — ${s.project.goal}` : ""}`);
     lines.push(`Folders: ${[s.project.workspaceRoot, ...s.project.allowedRoots].join(", ")}`);
     lines.push(`Default model: ${s.project.defaultModel ?? "Pi's default model"} (${s.project.defaultThinking})`);
+    if (s.restart)
+        lines.push(`Restart pending: ${restartText(s)}`);
     const progress = s.progress?.items ?? [];
     if (progress.length) {
         const marks = { done: "✓", in_progress: "✱", pending: "○" };
@@ -156,8 +159,10 @@ export const HELP = `Pi Projects
 /project goal <text>          Describe what the project is for
 /project workers <n>          How many threads may run at once (default 2)
 /project status               Summary of threads, questions and jobs
-/project close                Stop workers and leave the project. Opening it again resumes its conversation
-/project archive              Close the project and set it aside, so this folder can start a new one
+/project close                Leave the project. Threads, queued work and background jobs go on; /project open shows what happened
+/project stop                 End its threads, jobs and supervisor, after showing what that interrupts, and leave it
+/project restart              Restart the supervisor for a plugin update now, instead of when running turns have ended
+/project archive              Stop the project and set it aside, so this folder can start a new one
 /project model [provider/id|default]  Show or pick the default model for threads that do not name one
 /newtask [--worktree] [--model <provider/id>] <brief>
                               Start a thread directly, with --worktree on its own branch and copy of the files
@@ -188,4 +193,5 @@ Known limits
 - A thread cannot show an extension that draws its own screen, so that step is stopped and you are told. One thread at a time uses the screen or a browser.
 - Rex is required. /project init and /project open need Rex installed, running, and Pi started inside a Rex pane. Without Rex they refuse without starting a supervisor or binding the project.
 - Quitting Pi closes the project's Overview and thread panes, while the supervisor, threads and background jobs keep running. /project open brings the panes back.
+- After a plugin update the project's supervisor restarts by itself once running turns have ended. Until then new turns and messages wait in the queue; the line above the editor says which threads it waits for. Background jobs keep running. Pi itself has to be quit and started again to use the new version.
 - Workers run as you, without a sandbox. The approval rules guide honest agents; they do not contain a malicious one.`;

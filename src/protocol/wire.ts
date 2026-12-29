@@ -7,7 +7,7 @@ export const VERSION = "0.8.0-beta.1";
 export type ErrorCode =
   | "BAD_REQUEST" | "NOT_FOUND" | "STALE_REVISION" | "IDEMPOTENCY_CONFLICT" | "CYCLE_DETECTED"
   | "PEER_LOOP_LIMIT" | "TARGET_RESOLVED" | "DECISION_NOT_PENDING" | "JOBS_RUNNING" | "JOB_LIMIT"
-  | "PATH_DENIED" | "REX_UNAVAILABLE" | "PROTOCOL_MISMATCH" | "NEEDS_GIT" | "NEEDS_CONFIRM" | "INTERNAL_ERROR";
+  | "PATH_DENIED" | "REX_UNAVAILABLE" | "PROTOCOL_MISMATCH" | "NEEDS_GIT" | "NEEDS_CONFIRM" | "RESTARTING" | "DISCONNECTED" | "INTERNAL_ERROR";
 
 export class WireError extends Error {
   constructor(readonly code: ErrorCode, message: string, readonly data?: unknown) {
@@ -65,11 +65,31 @@ export interface DeliveryView {
 }
 export interface MemoryView { slug: string; title: string; path: string; updatedAt: number }
 export interface WakeView { threadId: string; title: string; kind: "finished" | "resolved"; summary: string | null; at: number }
+/** The plugin's code changed on disk. The supervisor restarts once the turns in `holding` have ended; new ones wait for that. */
+export interface RestartView { holding: string[]; problem: string | null }
 export interface Snapshot {
   seq: number; version: string; project: ProjectView; threads: ThreadView[]; decisions: DecisionView[];
   artifacts: ArtifactView[]; jobs: JobView[]; deliveries: DeliveryView[]; memory: MemoryView[];
   pendingWakes: WakeView[]; progress: ProjectProgress;
   rexAvailable: boolean; coordinatorAttached: boolean;
+  /** Missing from a supervisor that does not notice updates itself. */
+  restart?: RestartView | null;
+}
+/** What stopping would end. A turn is named with its start, so that a yes to one turn does not cover the thread's next one. */
+export interface Work { turns: string[]; queued: string[]; jobs: string[] }
+export function workOf(threads: ThreadView[], jobs: JobView[]): Work {
+  return {
+    turns: threads.filter((t) => t.runStartedAt && t.state !== "stopping").map((t) => `${t.id}@${t.runStartedAt}`),
+    queued: threads.filter((t) => t.state === "queued" && !t.runStartedAt).map((t) => t.id), jobs: jobs.map((j) => j.id),
+  };
+}
+/** Why new turns are waiting while the plugin's code has changed on disk. */
+export function restartText({ restart, threads }: Snapshot): string {
+  if (!restart) return "";
+  const waits = restart.holding.map((id) => (threads.find((t) => t.id === id)?.state === "waiting_user" ? `${id} (needs the user)` : id));
+  if (restart.problem) return `${restart.problem} New turns wait until this is fixed; queued work is kept.`;
+  return waits.length ? `Pi Projects was updated. The project's supervisor restarts when these turns have ended: ${waits.join(", ")}. New turns wait until then.`
+    : "Pi Projects was updated. The project's supervisor is about to restart; new turns wait for a moment.";
 }
 export interface TimelineItem { at: number; kind: string; id: string; [key: string]: unknown }
 export interface ThreadDetail {

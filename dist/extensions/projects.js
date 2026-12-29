@@ -1,13 +1,14 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { getAgentDir, getMarkdownTheme, getPackageDir, SessionManager, } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Markdown, Text, truncateToWidth } from "@earendil-works/pi-tui";
+import { installedBuild } from "../src/config/build.js";
 import { ensureProjectDirs, expandHome, isInside, projectPaths, realOrSelf } from "../src/config/paths.js";
 import { checkRuntime, hostModulesDir, resolvePiBin } from "../src/config/preflight.js";
 import { readPalette } from "../src/protocol/palette.js";
 import { titleFrom } from "../src/protocol/relay.js";
-import { VERSION } from "../src/protocol/wire.js";
+import { restartText, VERSION, workOf } from "../src/protocol/wire.js";
 import { readMemoryIndex } from "../src/supervisor/memory.js";
 import { whyNotResume } from "./conversation.js";
 import { COORDINATOR_POLICY, HELP, receiptLines, stateSection } from "./policy.js";
@@ -21,6 +22,7 @@ const reportText = (r) => {
     const label = { update: "", decision: " needs the user's answer", failed: " failed", interrupted: " was interrupted", resolved: " is resolved", reply: "" }[r.kind];
     return `[${r.threadId} · ${r.title}]${label}${r.decisionId ? ` (${r.decisionId})` : ""}\n${r.body}`;
 };
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const CARRIED = Symbol.for("pi-projects.carried");
 const carrier = globalThis;
 const STALE = " pi-projects-state could not be updated just now, so check with inspect_task first.";
@@ -34,6 +36,8 @@ export default function piProjectsExtension(pi) {
             ctx.ui.notify(runtime.problem, "warning"); });
         return;
     }
+    /** The code this Pi has loaded. */
+    const loadedBuild = installedBuild();
     // node:sqlite must not be touched before the check above.
     const load = async () => ({
         ...(await import("../src/db/index-db.js")), ...(await import("../src/db/store.js")),
@@ -55,6 +59,13 @@ export default function piProjectsExtension(pi) {
         warnedUpdate = false;
         shortLinks = 0;
         warnedLegacy = false;
+        /** The supervisor is from before it could notice updates itself, so this Pi asks it to restart. */
+        legacy = false;
+        toldRestart = "";
+        /** The project is being stopped from here, so its supervisor is not started again. */
+        leaving = false;
+        /** Events that already have a card in this conversation. */
+        shown = new Set();
         timers = new Set();
         themePoll;
         leasePoll;
@@ -110,6 +121,26 @@ export default function piProjectsExtension(pi) {
             throw new Error("The project supervisor is reconnecting. Try again in a moment.");
         return bound;
     };
+    /** Waits while the supervisor restarts, which takes a second or two after an update. */
+    async function ready(ms = 15_000, gone) {
+        const b = bound;
+        // The connection to a supervisor that is ending stays open for a moment, so `gone` does not count.
+        for (const end = Date.now() + ms; b && bound === b && (!b.client || b.client.closed || b.client === gone) && !b.warnedOffline && Date.now() < end;)
+            await new Promise((resolve) => setTimeout(resolve, 100));
+        return need();
+    }
+    /** A request that a restart cannot lose or do twice: the supervisor knows a repeated one by its ID. */
+    async function send(op, body = {}, timeoutMs) {
+        const b = await ready(), { client } = b, id = randomUUID();
+        return client.request(op, body, timeoutMs, id).catch(async (error) => {
+            if (error.code !== "RESTARTING" && error.code !== "DISCONNECTED")
+                throw error;
+            const next = bound === b ? await ready(30_000, client) : undefined;
+            if (!next || next !== b || next.client === client)
+                throw error;
+            return next.client.request(op, body, timeoutMs, id);
+        });
+    }
     /**
      * Leaves the project once another Pi has taken it over. Otherwise both would show its reports and start turns for them.
      * Asked before anything is shown, sent or run for the project.
@@ -156,8 +187,15 @@ export default function piProjectsExtension(pi) {
                 client.onEvent = (event) => early.push(event);
                 const hello = await client.hello({
                     role: "coordinator", projectId: b.projectId, scope: "project", rexBlock: process.env.REX_BLOCK, rexBin,
-                    version: VERSION, installed, pid: process.pid, projectTrusted: b.ctx.isProjectTrusted(),
+                    version: VERSION, installed, pid: process.pid, projectTrusted: b.ctx.isProjectTrusted(), ...(b.ackSeq ? { afterSeq: b.ackSeq } : {}),
                 });
+                b.legacy = !hello.build;
+                // A supervisor from before #26 restarts between turns when it hears of another version, and only then.
+                if (b.legacy)
+                    await client.hello({
+                        role: "coordinator", projectId: b.projectId, scope: "project", rexBlock: process.env.REX_BLOCK, rexBin,
+                        version: VERSION, installed: `${installed ?? VERSION}+update`, pid: process.pid, projectTrusted: b.ctx.isProjectTrusted(),
+                    });
                 if (b.disposed) {
                     client.close();
                     return;
@@ -167,7 +205,7 @@ export default function piProjectsExtension(pi) {
                 shareTheme(b);
                 const linkedAt = Date.now();
                 client.onClose = () => {
-                    if (b.disposed)
+                    if (b.disposed || b.leaving)
                         return;
                     b.client = undefined;
                     b.render();
@@ -178,9 +216,10 @@ export default function piProjectsExtension(pi) {
                     reconnect(b, Math.min(300 * 2 ** b.shortLinks, 10_000));
                 };
                 b.warnedOffline = false;
-                if (installed && installed !== VERSION && !b.warnedUpdate) {
+                const now = installedBuild();
+                if (((installed && installed !== VERSION) || (now && loadedBuild && now !== loadedBuild)) && !b.warnedUpdate) {
                     b.warnedUpdate = true;
-                    notify(b.ctx, `Pi Projects was updated from ${VERSION} to ${installed} while Pi was running. Quit Pi and start it again to use the new version.`, "warning");
+                    notify(b.ctx, `Pi Projects was updated${installed && installed !== VERSION ? ` from ${VERSION} to ${installed}` : ""} while Pi was running. Quit Pi and start it again to use the new version here. Threads keep running.`, "warning");
                 }
                 apply(b, hello.snapshot);
                 // Recover wakes the previous session either never saw or did not finish delivering.
@@ -197,7 +236,7 @@ export default function piProjectsExtension(pi) {
                     // A supervisor from before durable wakes sends no pendingWakes and no reportDelivered flag.
                     b.warnedLegacy = true;
                     b.wakes.clear();
-                    notify(b.ctx, "The project supervisor is older than this plugin. Finished threads will not wake you until it restarts. Reopen the project or restart Pi to update it.", "warning");
+                    notify(b.ctx, "The project supervisor is older than this plugin. Finished threads will not wake you until it restarts, which it does as soon as no thread is working.", "warning");
                 }
                 const seen = new Set();
                 for (const event of [...hello.missed, ...early])
@@ -265,6 +304,15 @@ export default function piProjectsExtension(pi) {
     }
     function apply(b, snapshot) {
         b.snapshot = snapshot;
+        const { restart } = snapshot, told = restart ? restart.problem ?? "pending" : "";
+        if (restart && told !== b.toldRestart && (restart.problem || restart.holding.length)) {
+            b.toldRestart = told;
+            notify(b.ctx, `${restartText(snapshot)}${restart.holding.length ? " To interrupt them instead of waiting, use /project restart." : ""}`, restart.problem ? "error" : "info");
+        }
+        else if (!restart && b.toldRestart) {
+            b.toldRestart = "";
+            notify(b.ctx, "The project's supervisor is up to date. Queued work continues.");
+        }
         for (const delivery of snapshot.deliveries)
             b.deliveries.set(delivery.id, delivery);
         b.render();
@@ -333,6 +381,12 @@ export default function piProjectsExtension(pi) {
         unbind(false);
         const b = bound = new Binding(projectId, ctx);
         b.rex = check;
+        for (const e of ctx.sessionManager.getEntries())
+            if (e.type === "custom" && (e.customType === REPORT || e.customType === RECEIPT)) {
+                const card = e.data;
+                if (card?.projectId === projectId && card.seq !== undefined)
+                    b.shown.add(card.seq);
+            }
         b.lostTo = () => IndexDb.use(projectsRoot, (db) => db.lostTo(projectId));
         b.leasePoll = setInterval(() => steppedDown(b), LEASE_POLL_MS);
         b.themePoll = setInterval(() => shareTheme(b), THEME_POLL_MS);
@@ -357,10 +411,11 @@ export default function piProjectsExtension(pi) {
                 b.tui = tui;
                 return { invalidate() { }, render: (width) => [truncateToWidth(theme.fg("dim", statusLine(b)), width)] };
             });
-        b.client?.request("open_rex_view", { scope: "overview", focus: false }, 30_000).catch((error) => {
-            if (!b.disposed)
-                notify(ctx, `The Overview pane did not open: ${error.message}`, "warning");
-        });
+        if (b.client)
+            send("open_rex_view", { scope: "overview", focus: false }, 30_000).catch((error) => {
+                if (!b.disposed)
+                    notify(ctx, `The Overview pane did not open: ${error.message}`, "warning");
+            });
         return true;
     }
     /** `keep` when this conversation is only being put away. Leaving the project in it drops what was meant for the project. */
@@ -388,6 +443,10 @@ export default function piProjectsExtension(pi) {
             parts.push(`${count("failed") + count("interrupted")} to retry`);
         if (s.jobs.length)
             parts.push(`${s.jobs.length} job${s.jobs.length === 1 ? "" : "s"}`);
+        if (s.restart)
+            parts.push(s.restart.problem ? "update cannot start, see /project status" : `update waits for ${s.restart.holding.join(", ") || "a moment"}`);
+        else if (b.legacy)
+            parts.push("update waits until no thread works");
         return parts.join(" · ");
     }
     // Events from the supervisor -----------------------------------------------------------------------------------------------------------
@@ -395,7 +454,7 @@ export default function piProjectsExtension(pi) {
         const b = bound;
         if (!b)
             return;
-        const card = { threadId: event.threadId, title, kind, decisionId, body, ...(trigger ? { projectId: b.projectId, trigger: event.seq } : {}) };
+        const card = { threadId: event.threadId, title, kind, decisionId, body, projectId: b.projectId, seq: event.seq, ...(trigger ? { trigger: event.seq } : {}) };
         // The card is display-only: custom entries stay out of the coordinator's LLM context.
         pi.appendEntry(REPORT, card);
         // Failures and answers typed in a thread's tab still need a turn, with the details in the hidden message (which stays in later context too).
@@ -505,58 +564,60 @@ export default function piProjectsExtension(pi) {
         if (steppedDown(b))
             return;
         const p = event.payload;
-        switch (event.type) {
-            case "worker_update":
-                if (p.notifyProjectChat) {
-                    const files = p.artifactIds.map((id) => { const a = b.snapshot?.artifacts.find((x) => x.id === id); return a ? `${id} ${a.title}` : id; });
-                    report("update", event, p.title, files.length ? `${p.text}\n\nFiles: ${files.join(", ")}` : p.text, false);
+        // Sent again, because the supervisor or this Pi ended before it was acknowledged.
+        if (!b.shown.has(event.seq))
+            switch (event.type) {
+                case "worker_update":
+                    if (p.notifyProjectChat) {
+                        const files = p.artifactIds.map((id) => { const a = b.snapshot?.artifacts.find((x) => x.id === id); return a ? `${id} ${a.title}` : id; });
+                        report("update", event, p.title, files.length ? `${p.text}\n\nFiles: ${files.join(", ")}` : p.text, false);
+                    }
+                    break;
+                case "decision_requested": {
+                    const options = p.options ? `\n${p.options.map((o) => `- ${o.label}${o.description ? `: ${o.description}` : ""}`).join("\n")}` : "";
+                    report("decision", event, p.title, `${p.question}${options}`, false, p.id);
+                    break;
                 }
-                break;
-            case "decision_requested": {
-                const options = p.options ? `\n${p.options.map((o) => `- ${o.label}${o.description ? `: ${o.description}` : ""}`).join("\n")}` : "";
-                report("decision", event, p.title, `${p.question}${options}`, false, p.id);
-                break;
-            }
-            case "decision_text_reply":
-                report("reply", event, p.title, `The user answered ${p.id} in the thread's tab with ${p.messageId}: "${p.text}"\nThe question was: ${p.question}\nInterpret it and call answer_decision with userMessageId ${p.messageId}, or ask the user if it is unclear.`, true, p.id);
-                break;
-            case "thread_state_changed":
-                if (p.state === "idle" && p.reportDelivered === true)
-                    upsertWake(b, { threadId: event.threadId, title: p.title, kind: "finished", summary: null, at: Number.isFinite(p.wakeAt) ? p.wakeAt : event.at });
-                else
-                    clearWake(b, event.threadId);
-                if (p.state === "failed")
-                    report("failed", event, p.title, p.error ?? "Unknown error", true);
-                if (p.state === "interrupted")
-                    report("interrupted", event, p.title, `${p.error ?? "The run stopped."} The user can resume it with /retry ${event.threadId}.`, false);
-                break;
-            case "thread_reopened":
-                clearWake(b, event.threadId);
-                if (p.by === "user") {
-                    report("update", event, p.title, `The user reopened ${event.threadId}.`, false);
-                    notice(`[${event.threadId} · ${p.title}] The user reopened ${event.threadId}.`);
-                }
-                break;
-            case "thread_resolved":
-                if (p.by === "worker") {
-                    report("resolved", event, p.title, p.summary ?? "Done.", false);
-                    upsertWake(b, { threadId: event.threadId, title: p.title, kind: "resolved", summary: p.summary ?? null, at: Number.isFinite(p.wakeAt) ? p.wakeAt : event.at });
-                }
-                else {
+                case "decision_text_reply":
+                    report("reply", event, p.title, `The user answered ${p.id} in the thread's tab with ${p.messageId}: "${p.text}"\nThe question was: ${p.question}\nInterpret it and call answer_decision with userMessageId ${p.messageId}, or ask the user if it is unclear.`, true, p.id);
+                    break;
+                case "thread_state_changed":
+                    if (p.state === "idle" && p.reportDelivered === true)
+                        upsertWake(b, { threadId: event.threadId, title: p.title, kind: "finished", summary: null, at: Number.isFinite(p.wakeAt) ? p.wakeAt : event.at });
+                    else
+                        clearWake(b, event.threadId);
+                    if (p.state === "failed")
+                        report("failed", event, p.title, p.error ?? "Unknown error", true);
+                    if (p.state === "interrupted")
+                        report("interrupted", event, p.title, `${p.error ?? "The run stopped."} The user can resume it with /retry ${event.threadId}.`, false);
+                    break;
+                case "thread_reopened":
                     clearWake(b, event.threadId);
                     if (p.by === "user") {
-                        report("resolved", event, p.title, `The user resolved ${event.threadId}.`, false);
-                        notice(`[${event.threadId} · ${p.title}] The user resolved ${event.threadId}.`);
+                        report("update", event, p.title, `The user reopened ${event.threadId}.`, false);
+                        notice(`[${event.threadId} · ${p.title}] The user reopened ${event.threadId}.`);
                     }
-                }
-                break;
-            case "worktree_finished":
-                report(p.resolved ? "resolved" : "update", event, p.title, p.summary, false);
-                break;
-            case "peer_message":
-                pi.appendEntry(RECEIPT, { kind: "peer", threadId: p.to, title: p.toTitle, text: `${p.from} → ${p.to} · ${p.summary}` });
-                break;
-        }
+                    break;
+                case "thread_resolved":
+                    if (p.by === "worker") {
+                        report("resolved", event, p.title, p.summary ?? "Done.", false);
+                        upsertWake(b, { threadId: event.threadId, title: p.title, kind: "resolved", summary: p.summary ?? null, at: Number.isFinite(p.wakeAt) ? p.wakeAt : event.at });
+                    }
+                    else {
+                        clearWake(b, event.threadId);
+                        if (p.by === "user") {
+                            report("resolved", event, p.title, `The user resolved ${event.threadId}.`, false);
+                            notice(`[${event.threadId} · ${p.title}] The user resolved ${event.threadId}.`);
+                        }
+                    }
+                    break;
+                case "worktree_finished":
+                    report(p.resolved ? "resolved" : "update", event, p.title, p.summary, false);
+                    break;
+                case "peer_message":
+                    pi.appendEntry(RECEIPT, { kind: "peer", projectId: b.projectId, seq: event.seq, threadId: p.to, title: p.toTitle, text: `${p.from} → ${p.to} · ${p.summary}` });
+                    break;
+            }
         if (event.type.startsWith("delivery_") || event.type === "message_reaction") {
             const known = b.deliveries.get(p.id);
             if (known && event.type !== "message_reaction")
@@ -682,9 +743,8 @@ export default function piProjectsExtension(pi) {
         if (steppedDown(b))
             return { action: "continue" };
         try {
-            if (!b.client)
-                throw new Error("offline");
-            const { messageId, previousCoordinatorId } = await b.client.request("record_chat_message", { author: "user", text: event.text, images: event.images }, 2000);
+            await ready(5000);
+            const { messageId, previousCoordinatorId } = await send("record_chat_message", { author: "user", text: event.text, images: event.images }, 2000);
             const previous = previousCoordinatorId ? ` · previous coordinator message ${previousCoordinatorId}` : "";
             return { action: "transform", text: `${event.text}\n[${messageId}${previous}]`, images: event.images };
         }
@@ -697,11 +757,11 @@ export default function piProjectsExtension(pi) {
         }
     });
     pi.on("message_end", async (event) => {
-        if (!bound?.client || event.message.role !== "assistant" || steppedDown(bound))
+        if (!bound || event.message.role !== "assistant" || steppedDown(bound))
             return;
         const text = event.message.content.filter((c) => c.type === "text").map((c) => c.text).join("\n").trim();
         if (text)
-            await bound.client.request("record_chat_message", { author: "coordinator", text }, 2000).catch(() => { });
+            await send("record_chat_message", { author: "coordinator", text }, 2000).catch(() => { });
     });
     pi.on("agent_settled", () => { const b = bound; b?.later(0, () => b.nudge()); });
     pi.on("context_with_system", (event) => ({ messages: projectUpdates(event.messages) }));
@@ -742,7 +802,7 @@ export default function piProjectsExtension(pi) {
             // These can stop to ask the user. Whatever the model called next must wait for the answer.
             ...(["answer_decision", "start_task", "finish_worktree"].includes(name) ? { executionMode: "sequential" } : {}), promptSnippet: description.split(". ")[0],
             async execute(_id, params, _signal, _update, ctx) {
-                const { client } = need();
+                await ready();
                 let result;
                 try {
                     const body = { ...(prepare ? await prepare(params, ctx, _signal) : params) };
@@ -750,7 +810,7 @@ export default function piProjectsExtension(pi) {
                     delete body.confirmed;
                     if (_signal?.aborted)
                         throw new Error("Cancelled before the request was sent. Nothing was done.");
-                    result = await client.request(op, body).catch(async (error) => {
+                    result = await send(op, body).catch(async (error) => {
                         if (error.code !== "NEEDS_CONFIRM")
                             throw error;
                         if (op === "start_task" && body.scratch === true) {
@@ -758,14 +818,14 @@ export default function piProjectsExtension(pi) {
                             const prompt = `Use this scratch folder for one thread?\n\n${cwd}\n\nThe worker can change files here. This won’t link the folder to the project or grant Pi project trust.`;
                             if (!ctx.hasUI || !await askFirst(ctx, prompt, "No", "Yes") || _signal?.aborted)
                                 throw new Error("Scratch folder not approved. No thread started. Do not retry without a new user request.");
-                            return client.request(op, { ...body, confirmed: identity });
+                            return send(op, { ...body, confirmed: identity });
                         }
                         const { title, question, words } = error.data;
                         if (!ctx.hasUI)
                             throw new Error("Only the user can confirm this, and there is no screen to ask on. The question is still open.");
                         if (!await askFirst(ctx, `${title}\n\n${question}\n\nYou wrote: "${words.length > 500 ? `${words.slice(0, 500)}…` : words}"`, "No, leave it open", "Yes"))
                             throw new Error("The user did not confirm this. Nothing was done, and the question is still open.");
-                        return client.request(op, { ...body, confirmed: true });
+                        return send(op, { ...body, confirmed: true });
                     });
                 }
                 catch (error) {
@@ -936,16 +996,15 @@ export default function piProjectsExtension(pi) {
         : `Progress updated: ${r.done}/${r.done + r.inProgress + r.pending} done${r.inProgress ? `, ${r.inProgress} in progress` : ""}${r.pending ? `, ${r.pending} pending` : ""}.`);
     // Commands ------------------------------------------------------------------------------------------------------------------------------------------
     async function reopen(ctx, op, body) {
-        const { client } = need();
         try {
-            return await client.request(op, body);
+            return await send(op, body);
         }
         catch (error) {
             if (error.code !== "TARGET_RESOLVED" || !ctx.hasUI)
                 throw error;
             if (!await ctx.ui.confirm(`Reopen ${String(body.threadId).toUpperCase()}?`, error.message))
                 return undefined;
-            return client.request(op, { ...body, reopen: true });
+            return send(op, { ...body, reopen: true });
         }
     }
     async function sendTo(ctx, threadId, text, images) {
@@ -971,7 +1030,7 @@ export default function piProjectsExtension(pi) {
             throw new Error("Name a thread first, for example T12.");
         return [match[1], match[2].trim()];
     };
-    const SUB = ["init", "open", "list", "overview", "add", "goal", "model", "workers", "status", "close", "archive", "help"];
+    const SUB = ["init", "open", "list", "overview", "add", "goal", "model", "workers", "status", "close", "stop", "restart", "archive", "help"];
     command("project", "Manage the Pi project in this conversation", async (args, ctx) => {
         const [, sub = "", rest = ""] = /^(\S*)\s*([\s\S]*)$/.exec(args);
         switch (sub) {
@@ -1004,7 +1063,7 @@ export default function piProjectsExtension(pi) {
                 return;
             }
             case "goal":
-                await need().client.request("set_project", { goal: rest });
+                await send("set_project", { goal: rest });
                 notify(ctx, "Goal saved.");
                 return;
             case "model": {
@@ -1037,11 +1096,13 @@ export default function piProjectsExtension(pi) {
                 return;
             }
             case "workers":
-                await need().client.request("set_project", { maxConcurrentWorkers: Number(rest) });
+                await send("set_project", { maxConcurrentWorkers: Number(rest) });
                 notify(ctx, `Up to ${Number(rest)} threads will run at once.`);
                 return;
             case "close": return close(ctx);
-            case "archive": return close(ctx, true);
+            case "stop": return stop(ctx);
+            case "restart": return restart(ctx);
+            case "archive": return stop(ctx, true);
             default: throw new Error(`Unknown command: /project ${sub}. Try /project help.`);
         }
     }, (prefix) => { const items = SUB.filter((s) => s.startsWith(prefix) && s !== prefix).map((s) => ({ value: `${s} `, label: s })); return items.length ? items : null; });
@@ -1274,28 +1335,160 @@ export default function piProjectsExtension(pi) {
         }
         await finishOpen(ctx, project, rex);
     }
-    /** Stops the project's workers and leaves it. Archiving also frees its folder for a new project. */
-    async function close(ctx, archive = false) {
-        const b = need();
-        await refresh(b);
-        const s = b.snapshot;
-        const active = s.threads.filter((t) => t.state === "running" || (t.state === "waiting_user" && t.runStartedAt));
-        const lines = [
-            ...active.map((t) => `Interrupts ${t.id} · ${t.title}`), ...s.jobs.map((j) => `Stops job ${j.id} · ${j.description} (${j.threadId})`),
-            archive ? "Its threads, memory and files are kept, and this folder can start a new project. /project open brings it back." : "Threads and files are kept. Reopen with /project open.",
-        ];
-        if (ctx.hasUI && !await ctx.ui.confirm(`${archive ? "Archive" : "Close"} ${s.project.name}?`, lines.join("\n")))
+    /** Leaves the project. Its threads, queued work and jobs go on, and wait for the user where they need an answer. */
+    async function close(ctx) {
+        const b = bound;
+        if (!b)
+            return void need();
+        if (steppedDown(b))
             return;
-        b.client.onClose = undefined;
-        const { IndexDb, readLock } = await load();
-        const pid = readLock(projectsRoot, b.projectId)?.pid;
-        await b.client.request("shutdown", { stopJobs: true });
+        // If the supervisor is restarting, the next one has to close the panes. Without that they stay, and keep it running.
+        let online = false, gone;
+        for (let tries = 0; tries < 3 && !online; tries++) {
+            try {
+                gone = (await ready(15_000, gone)).client;
+            }
+            catch {
+                if (b.disposed)
+                    return;
+                break;
+            }
+            // Another Pi may have the project by now, and these would be its panes.
+            if (bound !== b || steppedDown(b))
+                return;
+            online = await gone.request("close_viewers", {}, 5000).then(() => true, () => false);
+        }
+        // What this conversation has shown must not come again when the project is opened.
+        if (online && b.ackSeq)
+            await gone.request("ack_events", { seq: b.ackSeq }, 2000).catch(() => { });
+        await refresh(b, 2000);
+        if (bound !== b || steppedDown(b))
+            return;
+        const s = b.snapshot, count = (state) => s.threads.filter((t) => t.state === state).length;
+        const { IndexDb } = await load();
+        unbind(true);
+        IndexDb.use(projectsRoot, (db) => { if (db.get(b.projectId)?.active_coordinator_pid === process.pid)
+            db.unbind(b.projectId); });
+        const name = s?.project.name ?? "The project";
+        if (!online || !s) {
+            notify(ctx, `${name} is closed here. Its supervisor could not be reached, so its panes may still be open.`, "warning");
+            return;
+        }
+        const goes = [count("running") && plural(count("running"), "running thread"), count("queued") && plural(count("queued"), "queued thread"), s.jobs.length && plural(s.jobs.length, "background job")].filter((part) => typeof part === "string");
+        const waits = [...new Set(s.decisions.map((d) => d.threadId))];
+        notify(ctx, [`${name} is closed here.`, goes.length ? ` ${goes.join(", ")} ${goes.length === 1 && goes[0].startsWith("1 ") ? "goes" : "go"} on without it.` : " Nothing is running.",
+            waits.length ? ` ${waits.join(", ")} ${waits.length === 1 ? "waits" : "wait"} for your answer.` : "",
+            ` /project open shows what happened${goes.length ? ", and /project stop there ends the work" : ""}.`].join(""));
+    }
+    /** Runs an action the user agreed to. If the work it would interrupt has changed since, the user is asked again. */
+    async function agreeing(ctx, act) {
+        for (;;)
+            try {
+                return await act();
+            }
+            catch (error) {
+                if (error.code !== "NEEDS_CONFIRM")
+                    throw error;
+                if (!ctx.hasUI)
+                    throw error;
+                notify(ctx, "The project's work changed while you were asked, so nothing was interrupted. Please check the new list.", "warning");
+            }
+    }
+    /** Restarts the supervisor for an update without waiting for the turns that hold it up. */
+    async function restart(ctx) {
+        const { readLock } = await load();
+        let busy = [];
+        const done = await agreeing(ctx, async () => {
+            const b = need(), { client } = b, pid = readLock(projectsRoot, b.projectId)?.pid;
+            if (!await refresh(b))
+                throw new Error("The project supervisor did not answer. Try again in a moment.");
+            const s = b.snapshot, work = workOf(s.threads, s.jobs);
+            if (!s.restart && !b.legacy) {
+                notify(ctx, "No restart is pending: the project's supervisor runs the installed version.");
+                return false;
+            }
+            if (s.restart?.problem && !work.turns.length)
+                notify(ctx, "Checking the updated plugin again.");
+            busy = work.turns.map((turn) => turn.split("@")[0]);
+            if (busy.length) {
+                if (!ctx.hasUI)
+                    throw new Error(`This would interrupt ${busy.join(", ")}, and there is no screen to ask on.`);
+                const lines = busy.map((id) => `Interrupts ${id} · ${s.threads.find((t) => t.id === id)?.title ?? ""}`);
+                if (!await ctx.ui.confirm("Restart now?", [...lines, "Background jobs and queued work continue. Run an interrupted thread again with /retry. Choose No to let the turns finish first."].join("\n")))
+                    return false;
+            }
+            // The answer was about this supervisor, not about one that has replaced it meanwhile.
+            if (b.disposed || b.client !== client || client.closed)
+                throw new Error("The project supervisor has already restarted. Nothing was interrupted.");
+            if (!b.legacy) {
+                await client.request("restart_now", { agreed: work }, 60_000);
+                return true;
+            }
+            if (!await refresh(b) || b.client !== client || client.closed || readLock(projectsRoot, b.projectId)?.pid !== pid)
+                throw new Error("The project supervisor has already restarted. Nothing was interrupted.");
+            if (workOf(b.snapshot.threads, []).turns.some((turn) => !work.turns.includes(turn)))
+                throw Object.assign(new Error("The project's work changed"), { code: "NEEDS_CONFIRM" });
+            if (pid)
+                process.kill(pid, "SIGTERM");
+            return true;
+        });
+        if (done)
+            notify(ctx, `The project supervisor restarts now.${busy.length ? ` Run again with /retry: ${busy.join(", ")}.` : ""}`);
+    }
+    /** Ends the project's work and supervisor, and leaves it. Archiving also frees its folder for a new project. */
+    async function stop(ctx, archive = false) {
+        const b = await ready(), { IndexDb, readLock } = await load();
+        let name = "", pid;
+        const done = await agreeing(ctx, async () => {
+            if (!await refresh(b))
+                throw new Error("The project supervisor did not answer, so nothing was stopped. Try again in a moment.");
+            const s = b.snapshot, work = workOf(s.threads, s.jobs), some = work.turns.length + work.queued.length + work.jobs.length > 0;
+            name = s.project.name;
+            // It would start queued threads again later, and it cannot check what was agreed to.
+            if (b.legacy && some)
+                throw new Error("This project's supervisor is from before the update and cannot stop everything reliably, so nothing was stopped. It is replaced when no thread is working. Use /project restart to replace it now, and then this command again.");
+            const titled = (id) => `${id} · ${s.threads.find((t) => t.id === id)?.title ?? ""}`;
+            const lines = [
+                ...work.turns.map((turn) => `Interrupts ${titled(turn.split("@")[0])}`), ...work.queued.map((id) => `Takes ${titled(id)} out of the queue`),
+                ...s.jobs.map((j) => `Stops job ${j.id} · ${j.description} (${j.threadId})`),
+                archive ? "Its threads, memory and files are kept, and this folder can start a new project. /project open brings it back."
+                    : `${some ? "" : "Nothing is running. "}Threads, messages and files are kept. After /project open, /retry runs a thread again. To leave the work running, use /project close instead.`,
+            ];
+            if (!ctx.hasUI && some)
+                throw new Error("This would end running work, and there is no screen to ask on.");
+            if (ctx.hasUI && !await ctx.ui.confirm(`${archive ? "Archive" : "Stop"} ${name}?`, lines.join("\n")))
+                return false;
+            if (steppedDown(b))
+                return false;
+            const { client } = b;
+            if (!client || client.closed)
+                throw new Error("The project supervisor is restarting. Nothing was stopped. Try again in a moment.");
+            pid = readLock(projectsRoot, b.projectId)?.pid;
+            b.leaving = true;
+            try {
+                await client.request("shutdown", { stopJobs: true, agreed: work });
+            }
+            catch (error) {
+                b.leaving = false;
+                if (client.closed) {
+                    b.client = undefined;
+                    reconnect(b, 300);
+                }
+                const { code } = error;
+                if (code === "RESTARTING" || code === "DISCONNECTED")
+                    throw new Error("The project supervisor is restarting, so the project was not stopped. Try again in a moment.");
+                throw error;
+            }
+            return true;
+        });
+        if (!done)
+            return;
         // It still accepts connections for a moment. Opening the project again must not reach the one that is ending.
         for (let i = 0; pid && i < 200 && readLock(projectsRoot, b.projectId)?.pid === pid; i++)
             await new Promise((resolve) => setTimeout(resolve, 50));
         unbind(true);
         IndexDb.use(projectsRoot, (db) => (archive ? db.archive(b.projectId) : db.unbind(b.projectId)));
-        notify(ctx, archive ? `${s.project.name} is archived. Use /project init to start a new project, or /project open ${b.projectId} to bring it back.` : `${s.project.name} is closed.`);
+        notify(ctx, archive ? `${name} is archived. Use /project init to start a new project, or /project open ${b.projectId} to bring it back.` : `${name} is stopped and closed. /project open brings it back.`);
     }
     function showText(ctx, text) {
         if (ctx.mode === "tui")
@@ -1306,6 +1499,10 @@ export default function piProjectsExtension(pi) {
     function statusText(b) {
         const s = b.snapshot;
         const lines = [`${s.project.name} · ${s.project.workspaceRoot}`, `Default model: ${s.project.defaultModel ?? "Pi's default model"} (${s.project.defaultThinking})`];
+        if (s.restart)
+            lines.push(`Update: ${restartText(s)}${s.restart.holding.length ? " /project restart interrupts them." : ""}`);
+        else if (b.legacy)
+            lines.push("Update: the supervisor is from an earlier version and restarts as soon as no thread is working. /project restart interrupts them.");
         const progress = s.progress?.items ?? [];
         if (progress.length) {
             const marks = { done: "✓", in_progress: "✱", pending: "○" };
@@ -1324,7 +1521,7 @@ export default function piProjectsExtension(pi) {
         return lines.join("\n");
     }
     command("newtask", "Start a new worker thread", async (args, ctx) => {
-        const { client } = need();
+        await ready();
         let worktree = false, model, left = args;
         for (let flag; (flag = /^--(worktree|model[= ]+(\S+))(?:\s+|$)/.exec(left)); left = left.slice(flag[0].length)) {
             if (flag[1] === "worktree")
@@ -1338,8 +1535,8 @@ export default function piProjectsExtension(pi) {
             return;
         if (worktree)
             await checkWorktree(ctx);
-        const { messageId } = await client.request("record_chat_message", { author: "user", text: brief });
-        receipt(await client.request("start_task", { title: titleFrom(brief), brief, citedMessageIds: [messageId], worktree, model }));
+        const { messageId } = await send("record_chat_message", { author: "user", text: brief });
+        receipt(await send("start_task", { title: titleFrom(brief), brief, citedMessageIds: [messageId], worktree, model }));
     });
     /** The user's own command, so typing or picking the action is the approval. */
     async function finishWorktree(ctx, threadId, wanted = "") {
@@ -1363,8 +1560,8 @@ export default function piProjectsExtension(pi) {
             throw new Error(`Usage: /worktree ${t.id} merge|keep|discard`);
         if (action === "discard" && ctx.hasUI && !await ctx.ui.confirm(`Discard ${t.id}'s work?`, `This deletes branch ${w.branch} and its folder ${w.path}.`))
             return;
-        const { messageId } = await b.client.request("record_chat_message", { author: "user", text: `/worktree ${t.id} ${action}` });
-        await b.client.request("finish_worktree", { threadId: t.id, action, userMessageId: messageId, confirmed: true });
+        const { messageId } = await send("record_chat_message", { author: "user", text: `/worktree ${t.id} ${action}` });
+        await send("finish_worktree", { threadId: t.id, action, userMessageId: messageId, confirmed: true });
     }
     command("worktree", "Merge, keep or discard a thread's worktree", async (args, ctx) => {
         const [id, rest] = splitThread(args);
@@ -1378,26 +1575,26 @@ export default function piProjectsExtension(pi) {
     }, threadCompletions);
     command("stop-task", "Stop a thread's current run", async (args, ctx) => {
         const [id, rest] = splitThread(args);
-        const result = await need().client.request("stop_task", { threadId: id, jobs: /--jobs\b/.test(rest) });
+        const result = await send("stop_task", { threadId: id, jobs: /--jobs\b/.test(rest) });
         notify(ctx, `Stopping ${result.threadId} · ${result.title}.${result.runningJobs.length ? ` Its jobs keep running: ${result.runningJobs.join(", ")}. Use --jobs to stop them too.` : ""}`);
     }, threadCompletions);
     command("retry", "Run a thread again", async (args, ctx) => {
         const [id, rest] = splitThread(args);
         const model = /--model[= ]+(\S+)/.exec(rest)?.[1];
         checkModel(model, ctx);
-        const result = await need().client.request("retry_task", { threadId: id, model });
+        const result = await send("retry_task", { threadId: id, model });
         notify(ctx, `Retrying ${result.threadId} · ${result.title}${model ? ` with ${model}` : ""}.`);
     }, threadCompletions);
     command("resolve", "Mark a thread resolved", async (args, ctx) => {
         const [id] = splitThread(args);
-        const result = await need().client.request("resolve_task", { threadId: id, resolved: true, userInitiated: true });
+        const result = await send("resolve_task", { threadId: id, resolved: true, userInitiated: true });
         if (result.decisionId)
             return finishWorktree(ctx, result.threadId);
         notify(ctx, `${result.threadId} · ${result.title} is resolved.`);
     }, threadCompletions);
     command("reopen", "Reopen a resolved thread without starting a run", async (args, ctx) => {
         const [id] = splitThread(args);
-        const result = await need().client.request("resolve_task", { threadId: id, resolved: false, userInitiated: true });
+        const result = await send("resolve_task", { threadId: id, resolved: false, userInitiated: true });
         notify(ctx, `${result.threadId} · ${result.title} is ${result.state}.`);
     }, threadCompletions);
 }

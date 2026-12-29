@@ -30,9 +30,11 @@ Rex is required: `/project init` and `/project open` only run when Rex is instal
 A folder has one project, and threads run several pieces of work side by side in it.
 
 - `/project init` starts this folder's project, or opens it if there is one. New projects do not copy the coordinator's model: threads use Pi's default model until you choose a project default with `/project model`.
-- `/project open` opens this folder's project, or the nearest one above it. Add a name or ID to open another; Pi moves to that project's folder. The coordinator goes on in the project's last conversation, also after `/project close` or `/project archive`.
+- `/project open` opens this folder's project, or the nearest one above it. Add a name or ID to open another; Pi moves to that project's folder. The coordinator goes on in the project's last conversation, also after `/project close`, `/project stop` or `/project archive`.
 - `/project list` shows every project with its ID and folder.
-- `/project archive` sets the project aside, without deleting anything, so the folder can start a new one.
+- `/project close` leaves the project. Threads, queued work and background jobs go on, and a thread that needs you waits. `/project open` then shows what happened.
+- `/project stop` ends the work: it lists the threads and jobs it will end, asks, and then stops them and the project's supervisor. If other work started while you were asked, it asks again. To stop a closed project, open it first.
+- `/project archive` stops the project and sets it aside, without deleting anything, so the folder can start a new one.
 
 ### Going on where you left off
 
@@ -103,13 +105,25 @@ For a thread already working in the wrong folder, stop it first (`/stop-task T05
 
 Project data is in `~/.pi/agent/projects/<project-id>/`. The plugin's own log is `run/supervisor.log` in that folder.
 
+## Update the plugin
+
+Update the plugin's files at any time, also while threads run. You do not have to close or stop the project.
+
+1. The project's supervisor notices the changed code, also when the version number is the same. Turns that run may finish. New turns and messages wait in the queue, and background jobs keep running.
+2. When the last turn has ended, the new supervisor takes over and the queued work continues. This also happens while no Pi is open.
+3. Pi itself keeps the old code until you quit it and start it again. Then use `/project open`, which goes back to the project's conversation.
+
+If a turn is long, or waits for your permission, the restart waits too. Pi and the panes show which threads it waits for. `/project restart` interrupts them after asking you; run them again with `/retry`. Before it makes way, the running supervisor checks that the updated code loads. If it does not, the old one stays, tells you why, and keeps the queue until the files are fixed. If the code loads but then fails to start, no supervisor runs: the queue is kept, the reason is in `run/supervisor.log`, and Pi shows it and keeps trying while the project is open.
+
+A supervisor started before this feature existed cannot notice an update. After the update, quit Pi, start it again and use `/project open`: Pi then asks the old supervisor to restart as soon as no turn is running. Leave Pi open until it has.
+
 ## Check memory use
 
 ```bash
 ps -axo pid,rss,etime,command | grep "[p]i-project-"
 ```
 
-This lists the supervisor (one per open project) and the panes (one each), with memory in KB and how long they have run. A supervisor ends with `/project close`, or by itself 10 minutes after Pi and the panes are gone, unless a thread or job is still running. Quitting Pi closes its project panes without stopping the supervisor. Each Pi worker has its own `pi` process.
+This lists the supervisor (one per open project) and the panes (one each), with memory in KB and how long they have run. A supervisor ends with `/project stop`, or by itself 10 minutes after Pi and the panes are gone, unless a thread or job is running or queued. Closing the project or quitting Pi closes the panes without stopping the supervisor. Each Pi worker has its own `pi` process.
 
 ## Read the logs
 
@@ -122,7 +136,7 @@ To keep the data elsewhere, set `PI_PROJECTS_ROOT`. The folder has its own `.git
 ## Good to know
 
 - Workers run as you, without a sandbox. The approval rules guide honest agents; they do not contain a malicious one.
-- `/project close` stops workers and background jobs. Quitting Pi closes the project's Overview and thread panes, but the supervisor, threads and background jobs keep running; `/project open` brings the panes back.
+- `/project close` and quitting Pi close the project's Overview and thread panes, but the supervisor, threads and background jobs keep running; `/project open` brings the panes back. `/project stop` ends them.
 - If the Mac sleeps mid-run, the thread is marked interrupted. Use `/retry T01`.
 - Threads share the project folder and can change the same files, unless you ask for a worktree.
 - Threads that do not name a model use the project's default. `/project model` shows it and opens a picker, `/project model <provider/id>` sets it, and `/project model default` resets it to Pi's default for threads that inherit it, including on their next run and in restored sessions. `/project status` and the `?` help in the Overview show the project default. A thread started with `/newtask --model <provider/id>` (or changed with `set_thread_model` or `/retry T01 --model <provider/id>`) keeps its own model, and its tab header and start receipt show the model that will run. If a thread's model is no longer available, use `/retry T01 --model <provider/id>`.

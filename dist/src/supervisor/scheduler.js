@@ -8,7 +8,8 @@ export class Scheduler {
     constructor(core, runner) {
         this.core = core;
         this.runner = runner;
-        this.timer = setInterval(() => { this.runner.watchdog(); this.tick(); }, Math.min(5000, Math.max(50, core.timings.watchdogMs / 4)));
+        this.timer = setInterval(() => { if (!this.paused && !core.held())
+            this.runner.watchdog(); this.tick(); }, Math.min(5000, Math.max(50, core.timings.watchdogMs / 4)));
         this.timer.unref();
     }
     wake() {
@@ -36,6 +37,9 @@ export class Scheduler {
         const { store } = this.core;
         const cap = store.projectRow().max_concurrent_workers;
         const waiting = store.all(`SELECT thread_id AS id, MAX(wakes) AS wakes FROM deliveries WHERE status='queued' GROUP BY thread_id ORDER BY MIN(created_at), MIN(id)`);
+        // Messages stay queued too: one that arrives as a turn ends would start another.
+        if (!waiting.length || this.core.held())
+            return;
         for (const { id, wakes } of waiting) {
             if (this.runner.canAccept(id)) {
                 this.runner.flush(id);
