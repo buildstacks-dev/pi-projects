@@ -2,12 +2,12 @@ import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { findEditors } from "./editors.js";
 import { openFile } from "./open-file.js";
-import { decodePrintableKey, Editor, isKeyRelease, matchesKey, ScrollView, TuiAltScreen, truncateToWidth, visibleWidth, VStack, } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, decodePrintableKey, Editor, isKeyRelease, matchesKey, ScrollView, TuiAltScreen, truncateToWidth, visibleWidth, VStack, } from "@earendil-works/pi-tui";
 import { WireClient } from "../protocol/client.js";
 import { readLock } from "../protocol/launch.js";
 import { parsePalette } from "../protocol/palette.js";
 import { VERSION } from "../protocol/wire.js";
-import { accent, bold, clean, editorTheme, error as failure, muted, oneLine, paint, roomy, row, rule, scrollbar, setPalette, setTint, STATE, styled, warning, wrap } from "./style.js";
+import { accent, bold, clean, clip, editorTheme, error as failure, muted, oneLine, paint, roomy, row, rule, scrollbar, setPalette, setTint, STATE, styled, warning, wrap } from "./style.js";
 import { throttle } from "./render-throttle.js";
 /** How long a pane keeps Pi's last colors while no coordinator is connected, so a reload does not flash. */
 const PALETTE_GRACE_MS = 5000;
@@ -145,6 +145,22 @@ export class BaseApp {
             else
                 try {
                     const client = await WireClient.connect(lock.socketPath, 1000);
+                    // A palette can arrive together with the reply to hello. It is newer than the one in the reply, also when it is empty.
+                    let ready = false, newer;
+                    client.onEphemeral = (frame) => {
+                        if (frame.type === "project_closed")
+                            this.quit();
+                        else if (frame.type === "palette") {
+                            if (ready)
+                                this.usePalette(frame.palette);
+                            else
+                                newer = frame;
+                        }
+                        else {
+                            this.ephemeral(frame);
+                            this.render();
+                        }
+                    };
                     const hello = await client.hello({ role: "viewer", projectId: this.options.projectId, scope: this.scope, rexBlock: process.env.REX_BLOCK, version: VERSION });
                     if (this.stopped) {
                         client.close();
@@ -152,16 +168,9 @@ export class BaseApp {
                     }
                     this.client = client;
                     this.snapshot = hello.snapshot;
-                    this.usePalette(hello.palette);
+                    ready = true;
+                    this.usePalette((newer ?? hello).palette);
                     client.onEvent = (event) => { this.event(event); void this.refresh(); };
-                    client.onEphemeral = (frame) => { if (frame.type === "project_closed")
-                        this.quit();
-                    else if (frame.type === "palette")
-                        this.usePalette(frame.palette);
-                    else {
-                        this.ephemeral(frame);
-                        this.render();
-                    } };
                     client.onClose = () => { this.client = undefined; this.offline = "Reconnecting…"; this.usePalette(undefined); this.render(); if (!this.stopped)
                         setTimeout(() => void this.connect(), 300); };
                     await this.refresh();
@@ -251,28 +260,41 @@ export class BaseApp {
     closePrompt() { this.prompt = undefined; this.tui.setFocus(null); this.render(); }
     renderFooter(full) {
         const width = Math.max(8, full - 2), rows = this.options.terminal.rows || 40, short = !roomy(rows);
-        const lines = [];
+        const prompt = this.prompt, lines = [];
         if (!this.client)
-            lines.push(warning(this.offline));
+            lines.push(...clip(warning(this.offline), width, "", prompt && short ? 1 : 3));
         if (this.notice && this.notice.until > Date.now())
-            lines.push(...wrap((this.notice.error ? failure : accent)(this.notice.text), width, "", 3));
-        const prompt = this.prompt;
-        const question = prompt ? wrap(styled(clean(prompt.text), prompt.kind === "confirm" ? warning : bold), width, "", short ? 4 : 8) : [];
+            lines.push(...clip((this.notice.error ? failure : accent)(this.notice.text), width, "", prompt && short ? 1 : 3));
+        // Enter acts on what is typed or chosen, so that and the keys always show. The question gives up lines first, then the other choices.
+        const room = Math.max(2, rows - (short ? 3 : 9) - 2 - lines.length);
+        const question = prompt ? wrap(styled(clean(prompt.text), prompt.kind === "confirm" ? warning : bold), width) : [];
+        const ask = (most) => { const n = Math.max(1, Math.min(8, most)); return question.length <= n ? question : n === 1 ? clip(question.join(" "), width) : [...question.slice(0, n - 1), muted(`… ${question.length - n + 1} more lines`)]; };
         if (prompt?.kind === "confirm")
-            lines.push(...question, hintLine([["y", "yes"], ["any other key", "no"]], width));
+            lines.push(...ask(room), hintLine([["y", "yes"], ["any other key", "no"]], width));
         else if (prompt?.kind === "pick") {
-            lines.push(...question);
-            // Keep the chosen row in view when a short pane cannot show them all.
-            const room = Math.max(1, rows - 7 - lines.length), all = prompt.choices.length;
-            const first = all <= room ? 0 : Math.max(0, Math.min(prompt.index - Math.floor(room / 2), all - room));
-            prompt.choices.slice(first, first + room).forEach((c, n) => {
-                const i = first + n, on = i === prompt.index;
-                lines.push(...wrap(`${on ? accent("›") : " "} ${i < 9 ? bold(String(i + 1)) : " "} ${on ? accent(oneLine(c.label)) : oneLine(c.label)}${c.description ? muted(` · ${oneLine(c.description)}`) : ""}`, width, "", all > room || short ? 1 : 2));
-            });
-            lines.push(hintLine([["Enter", "choose"], ["Esc", "cancel"], ...(all > room ? [["↑ ↓", `${all} choices`]] : [])], width));
+            const { choices, index } = prompt;
+            const draw = (i, most) => {
+                const c = choices[i], on = i === index;
+                return clip(`${on ? accent("›") : " "} ${i < 9 ? bold(String(i + 1)) : " "} ${on ? accent(oneLine(c.label)) : oneLine(c.label)}${c.description ? muted(` · ${oneLine(c.description)}`) : ""}`, width, "", most);
+            };
+            let shown = choices.map((_, i) => draw(i, 2)), first = 0, head = ask(8);
+            const all = head.length + shown.flat().length <= room;
+            if (!all) {
+                head = ask(room - Math.max(draw(index, 3).length, Math.min(3, choices.length)));
+                const left = room - head.length, active = draw(index, Math.min(3, left)), others = Math.min(choices.length - 1, left - active.length);
+                first = Math.max(0, Math.min(index - Math.floor(others / 2), choices.length - 1 - others));
+                shown = Array.from({ length: others + 1 }, (_, n) => (first + n === index ? active : draw(first + n, 1)));
+            }
+            lines.push(...head, ...shown.flat(), hintLine([["Enter", "choose"], ["Esc", "cancel"], ...(shown.length < choices.length ? [["↑ ↓", `${choices.length} choices`]] : [])], width));
         }
         else if (prompt?.kind === "edit") {
-            lines.push(...question, ...this.editor.render(width), hintLine([["Enter", "send"], ["Esc", "save draft"], ["Shift+Enter", "new line"]], width));
+            let box = this.editor.render(width);
+            if (box.length > room - 1) {
+                const cursor = Math.max(0, box.findIndex((line) => line.includes(CURSOR_MARKER) || line.includes("\u001b[7m"))), left = Math.max(1, room - 1);
+                const from = Math.max(0, Math.min(cursor - Math.floor(left / 2), box.length - left));
+                box = box.slice(from, from + left);
+            }
+            lines.push(...ask(room - box.length), ...box, hintLine([["Enter", "send"], ["Esc", "save draft"], ["Shift+Enter", "new line"]], width));
         }
         else if (this.help)
             lines.push(hintLine([["Esc", "back"], ["↑ ↓", "scroll"]], width));
@@ -292,9 +314,11 @@ export class BaseApp {
         groups.forEach((group, i) => columns[i % 2].push(...block(group, half - 2)));
         return ["", ...Array.from({ length: Math.max(columns[0].length, columns[1].length) }, (_, i) => ` ${pad(columns[0][i] ?? "", half)}${columns[1][i] ?? ""}`)];
     }
+    /** A prompt in a short pane: everything else makes room for it. */
+    cramped() { return !!this.prompt && !roomy(this.options.terminal.rows || 40); }
     /** What the marks mean, for the help of both panes. */
     marks = () => ({ title: "Marks", keys: [
-            ...["waiting_user", "running", "queued", "idle", "stopped", "interrupted", "failed", "resolved"].map((s) => [STATE[s].color(STATE[s].mark), STATE[s].label]),
+            ...["waiting_user", "running", "queued", "idle", "stopping", "stopped", "interrupted", "failed", "resolved"].map((s) => [STATE[s].color(STATE[s].mark), STATE[s].label]),
             ["⎇", "has its own worktree"], ["⚙", "background jobs running"]
         ] });
     toggleHelp(open) {

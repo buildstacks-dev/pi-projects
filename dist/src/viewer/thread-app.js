@@ -21,8 +21,8 @@ export class ThreadApp extends BaseApp {
         this.clockMs = 1000;
         const pane = (build) => new ScrollView(new Lines(build), { follow: "end", primary: true, scrollbar: "auto", ...scrollbar });
         // One blank column on each side keeps the text off the edges and the divider.
-        this.main = pane((width) => { const w = Math.max(8, width - 2); return (this.job ? this.renderJob(w) : this.renderTimeline(w)).map((line) => ` ${line}`); });
-        this.live = pane((width) => this.shade(this.renderStream(Math.max(8, width - 2)), width));
+        this.main = pane((width) => { const w = Math.max(8, width - 2); return (this.job ? this.renderJob(w) : [...this.renderTimeline(w), ...this.renderSteps(w)]).map((line) => ` ${line}`); });
+        this.live = pane((width) => { const w = Math.max(8, width - 2); return this.shade([...this.renderStream(w), ...(this.split() ? [] : this.renderSteps(w))], width); });
         this.divider = new Lines(() => Array.from({ length: this.options.terminal.rows }, () => (this.dragging ? accent("┃") : rule("│"))));
         this.divider.handleMouse = (event) => {
             if (event.type === "press" && event.button === "left") {
@@ -90,7 +90,10 @@ export class ThreadApp extends BaseApp {
     shade(lines, width) {
         if (!this.split())
             return lines.map((line) => ` ${line}`);
-        const missing = Math.max(0, this.live.viewportHeight - lines.length), background = panelBg();
+        const height = this.live.viewportHeight, missing = Math.max(0, height - lines.length), background = panelBg();
+        // The height is that of the last frame. If this one changes it, draw once more to fill the column.
+        setImmediate(() => { if (this.live.viewportHeight !== height)
+            this.render(); });
         return [...lines, ...Array(missing).fill("")].map((line) => (background ? paint(` ${line}`, width, background) : ` ${line}`));
     }
     get thread() { return this.detail?.thread; }
@@ -136,6 +139,8 @@ export class ThreadApp extends BaseApp {
         if (!t)
             return [bold(this.threadId), rule("─".repeat(width))].map((line) => ` ${line}`);
         const state = STATE[t.state];
+        if (this.cramped())
+            return [row(`${muted(t.id)}  ${bold(oneLine(t.title))}`, state.color(`${state.mark} ${state.label}`), width), rule("─".repeat(width))].map((line) => ` ${line}`);
         const projectDefault = this.snapshot?.project.defaultModel;
         const name = t.model ?? projectDefault ?? "Pi's default model";
         const source = !t.model && projectDefault ? " (project default)" : "";
@@ -164,7 +169,7 @@ export class ThreadApp extends BaseApp {
     /** What needs attention first, then what is running, the steps and the files. A short pane shows the top of this list. */
     renderCards(full) {
         const d = this.detail, width = Math.max(8, full - 2);
-        if (!d || this.job)
+        if (!d || this.job || this.cramped())
             return [];
         const blocks = [];
         if (d.notice)
@@ -187,11 +192,15 @@ export class ThreadApp extends BaseApp {
             const done = list.items.filter((i) => i.status === "done").length;
             // Collapsed, the list centers on the current step.
             const at = Math.max(0, list.items.findIndex((i) => i.status !== "done"));
-            const start = this.expanded ? 0 : Math.max(0, Math.min(at - 1, list.items.length - CHECKLIST_SHOWN));
-            const shown = this.expanded ? list.items : list.items.slice(start, start + CHECKLIST_SHOWN);
-            blocks.push([row(muted(oneLine(list.heading)), muted(`${done} of ${list.items.length}`), width),
-                ...shown.map((i) => cut(`  ${check(i.status)} ${i.status === "done" ? muted(oneLine(i.text)) : oneLine(i.text)}`, width)),
-                ...(shown.length < list.items.length ? [`  ${bold("e")} ${muted(`show ${list.items.length - shown.length} more`)}`] : [])]);
+            const start = Math.max(0, Math.min(at - 1, list.items.length - CHECKLIST_SHOWN));
+            const shown = list.items.slice(start, start + CHECKLIST_SHOWN);
+            // Expanded, the steps are at the end of what scrolls; this line says so when the user is reading further up.
+            if (this.expanded)
+                blocks.push([row(muted(oneLine(list.heading)), muted(`${done} of ${list.items.length} · steps at the end ↓`), width)]);
+            else
+                blocks.push([row(muted(oneLine(list.heading)), muted(`${done} of ${list.items.length}`), width),
+                    ...shown.map((i) => cut(`  ${check(i.status)} ${i.status === "done" ? muted(oneLine(i.text)) : oneLine(i.text)}`, width)),
+                    ...(shown.length < list.items.length ? [`  ${bold("e")} ${muted(`show ${list.items.length - shown.length} more`)}`] : [])]);
         }
         if (d.artifacts.length)
             blocks.push([cut(`${muted("Files")}  ${d.artifacts.slice(0, 5).map((a) => `${oneLine(a.title)}${a.version > 1 ? muted(` v${a.version}`) : ""}`).join(muted(" · "))}`, width)]);
@@ -201,9 +210,20 @@ export class ThreadApp extends BaseApp {
         const lines = blocks.flatMap((block, i) => (i && roomy(rows) ? ["", ...block] : block));
         // The conversation keeps a few lines even in a short pane, but there a question or an error matters more.
         const urgent = !roomy(rows) && (d.decisions.length > 0 || !!d.thread.lastError);
-        const room = Math.max(1, rows - this.renderHeader(full).length - this.footer.render(full).length - 1 - (urgent ? 1 : 3));
+        const room = Math.max(0, rows - this.renderHeader(full).length - this.footer.render(full).length - 1 - (urgent ? 1 : 3));
+        if (!room)
+            return [];
         const kept = lines.length > room ? [...lines.slice(0, Math.max(0, room - 1)), muted(`… ${lines.length - Math.max(0, room - 1)} more lines`)] : lines;
         return [rule("─".repeat(width)), ...kept].map((line) => ` ${line}`);
+    }
+    /** Expanded, every step in full at the end of what scrolls, however many there are. */
+    renderSteps(width) {
+        const list = this.expanded ? this.thread?.checklist : undefined;
+        if (!list)
+            return [];
+        const done = list.items.filter((i) => i.status === "done").length;
+        return [row(muted(oneLine(list.heading)), muted(`${done} of ${list.items.length}`), width),
+            ...list.items.flatMap((i) => wrap(i.status === "done" ? muted(oneLine(i.text)) : oneLine(i.text), width - 4).map((line, n) => `${n ? "    " : `  ${check(i.status)} `}${line}`))];
     }
     hints() {
         if (this.job)
@@ -220,8 +240,8 @@ export class ThreadApp extends BaseApp {
         const t = this.thread;
         return [
             { title: "This thread", keys: [["r", "reply to it"], ["a", "answer its question"], ["s", "stop it"], ["D", "resolve it"], ["R", "reopen or run again"], ["o", "open a file it made"], ["J", "its background jobs"], ["l", "open its log"]] },
-            { title: "View", keys: [["v", "live detail or summary"], ["e", "expand or collapse"], ["< >", "width of live detail, or drag"], ["PgUp", "scroll, also PgDn and the wheel"], ["Esc", "back from a job"]] },
-            { title: "Project", keys: [["L", "open all logs"], ["E", "choose the log editor"], ["q", "close this pane"]] },
+            { title: "View", keys: [["v", "live detail or summary"], ["e", "expand or collapse"], ["< >", "width of live detail, also , . or drag"], ["PgUp", "scroll, also PgDn and the wheel"], ["x", "stop the open job"], ["Esc", "back from a job"]] },
+            { title: "Project", keys: [["L", "open all logs"], ["E", "choose the log editor"], ["q", "close this pane, also Ctrl+C"]] },
             this.marks(),
             { title: "Model", text: [...(t ? [`${t.model ?? this.snapshot?.project.defaultModel ?? "Pi's default model"} · ${t.thinkingLevel}`] : []), ...(t?.modelReason ? [oneLine(t.modelReason)] : []), "Change it by typing /model in the reply box"] },
         ];

@@ -145,6 +145,8 @@ export class OverviewApp extends BaseApp {
         const waiting = s ? s.decisions.length + s.threads.filter((t) => t.state === "waiting_user" && !s.decisions.some((d) => d.threadId === t.id)).length : 0;
         const counts = [waiting ? warning(`${waiting} need${waiting === 1 ? "s" : ""} you`) : "", active && (!waiting || full >= SLIM) ? muted(`${active} working`) : ""].filter(Boolean).join(muted(" · "));
         const tabs = VIEWS.map((v) => { const name = v[0].toUpperCase() + v.slice(1); return v === this.view ? accent(bold(underline(name))) : muted(name); }).join(full >= SLIM ? "   " : " ");
+        if (this.cramped())
+            return [row(bold(oneLine(s?.project.name ?? "")), counts, width), rule("─".repeat(width))].map((line) => ` ${line}`);
         const searching = this.filtering || !!this.filter;
         const lines = [row(bold(oneLine(s?.project.name ?? "")), counts, width), row(tabs, full >= SLIM && !searching ? dim("/ find") : "", width)];
         if (searching)
@@ -331,9 +333,9 @@ export class OverviewApp extends BaseApp {
     helpGroups() {
         const project = this.snapshot?.project;
         return [
-            { title: "Move", keys: [["↑ ↓", "select, also j and k"], ["Tab", "next view"], ["1 2 3", "Threads, Context, Memory"], ["/", "find"], ["Esc", "back, or clear the search"]] },
-            { title: "Selected thread", keys: [["Enter", "open its tab"], ["a", "answer its question"], ["r", "reply to it"], ["x", "stop it"], ["D", "resolve it"], ["R", "reopen or run again"], ["l", "open its log"]] },
-            { title: "Project", keys: [["+", "new thread, file or folder"], ["c", "all files"], ["p", "pin or unpin the selected file"], ["L", "open all logs"], ["E", "choose the log editor"], ["q", "close this pane"]] },
+            { title: "Move", keys: [["↑ ↓", "select, also j and k"], ["Tab", "next view, Shift+Tab goes back"], ["1 2 3", "Threads, Context, Memory"], ["/", "find"], ["Esc", "back, or clear the search"]] },
+            { title: "Selected thread", keys: [["Enter", "open its tab, also w"], ["a", "answer its question"], ["r", "reply to it"], ["x", "stop it"], ["D", "resolve it"], ["R", "reopen or run again"], ["l", "open its log"]] },
+            { title: "Project", keys: [["+", "new thread, file or folder, also ="], ["c", "all files"], ["Enter", "open the selected file, also o, e"], ["p", "pin or unpin the selected file"], ["L", "open all logs"], ["E", "choose the log editor"], ["q", "close this pane, also Ctrl+C"]] },
             this.marks(),
             ...(project ? [{ title: "New threads use", text: [`${project.defaultModel ?? "Pi's default model"} · ${project.defaultThinking}`, "Change it with /project model in chat"] }] : []),
         ];

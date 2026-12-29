@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { projectPaths } from "../config/paths.js";
 import { FG_ROLES, parsePalette, readPalette } from "../protocol/palette.js";
 import { OverviewApp } from "../viewer/overview-app.js";
 import { paint, setPalette, setTint, wrap } from "../viewer/style.js";
@@ -184,6 +187,49 @@ export default (pi) => pi.registerCommand("recolor", { handler: async (args) => 
             setPalette(undefined);
         }
     });
+    test("colors that arrive together with the hello reply are not missed", async () => {
+        const dir = mkdtempSync(path.join(tmpdir(), "pi-pal-"));
+        const paths = projectPaths(dir, "P-test1234"), socketPath = path.join(dir, "s.sock");
+        mkdirSync(path.dirname(paths.lock), { recursive: true });
+        writeFileSync(paths.lock, JSON.stringify({ socketPath, pid: process.pid }));
+        const snapshot = { project: { name: "Notes", workspaceRoot: "/work", allowedRoots: [], defaultThinking: "low" }, threads: [thread(1)], decisions: [], artifacts: [], memory: [], jobs: [], progress: { items: [], updatedAt: null } };
+        const line = (record) => `${JSON.stringify(record)}\n`;
+        // Per connection: the palette in the reply, and the one sent in the same write.
+        const script = [[null, palette(22)], [palette(11), palette(33)], [palette(44), null]];
+        let connections = 0, current;
+        const server = createServer((socket) => {
+            const [inReply, after] = script[connections++] ?? [null, null];
+            current = socket;
+            socket.on("error", () => { });
+            socket.on("data", (data) => {
+                for (const raw of data.toString().trim().split("\n")) {
+                    const { op, reqId } = JSON.parse(raw);
+                    const reply = line({ type: "response", reqId, ok: true, data: op === "hello" ? { snapshot, palette: inReply } : snapshot });
+                    socket.write(op === "hello" ? reply + line({ ephemeral: true, type: "palette", palette: after }) : reply);
+                }
+            });
+        });
+        await new Promise((resolve) => server.listen(socketPath, resolve));
+        const terminal = new FakeTerminal(60, 24);
+        const v = view(new OverviewApp({ projectId: "P-test1234", projectsRoot: dir, terminal, onExit: () => { } }), terminal);
+        try {
+            v.app.start();
+            await v.wait("the newer colors", () => v.raw().join("").includes(";2;22;"));
+            current.destroy();
+            await v.wait("the newer colors after reconnecting", () => v.raw().join("").includes(";2;33;"));
+            current.destroy();
+            await until("the third connection", () => connections === 3);
+            await v.wait("the withdrawal to win over the reply", () => !v.raw().join("").includes("38;2;"));
+            assert.match(v.screen(), /T01/);
+        }
+        finally {
+            v.app.quit();
+            current?.destroy();
+            server.close();
+            rmSync(dir, { recursive: true, force: true });
+            setPalette(undefined);
+        }
+    });
     test("a color or background ends with its line", () => {
         try {
             for (const p of [undefined, palette(7)]) {
@@ -269,6 +315,70 @@ export default (pi) => pi.registerCommand("recolor", { handler: async (args) => 
                         setPalette(undefined);
                     }
                 }
+    });
+    test("in a short pane the chosen answer, the draft and the keys always show", async () => {
+        const question = "Allow running this command?\nIt will change several files in the working directory. Review the affected files listed below before you allow it.\nAffected files: README, LICENSE and eleven others.";
+        const options = Array.from({ length: 12 }, (_, i) => ({ id: `o${i}`, label: `Choice ${i + 1} ${i % 3 ? "" : long}` }));
+        const detail = (asked) => ({ thread: { ...busy[0], modelReason: long, lastError: long }, decisions: [asked], artifacts: [], notice: long, timeline: [], jobs: [{ id: "J1", description: long, status: "running", startedAt: Date.now() }] });
+        const items = Array.from({ length: 9 }, () => ({ status: "pending", text: long, threadId: null }));
+        for (const [columns, rows] of [[40, 12], [80, 12], [40, 20], [80, 24]])
+            for (const tab of [true, false])
+                for (const permission of [true, false]) {
+                    const asked = permission ? { ...decision, kind: "permission", source: "rpc_ui", method: "confirm", question } : { ...decision, question, options };
+                    const v = offline(columns, rows, { threads: busy, decisions: [asked], progress: { items, updatedAt: 1 } }, tab ? "T01" : undefined, tab ? detail(asked) : undefined);
+                    const where = () => `${columns}x${rows} tab=${tab} permission=${permission}\n${v.screen()}`;
+                    try {
+                        v.inner.say(long, true);
+                        await v.shows(/a answer/);
+                        v.terminal.type("a");
+                        for (let i = 0; i < (permission ? 3 : 13); i++) {
+                            await sleep(90);
+                            const lines = v.screen().split("\n");
+                            assert.equal(lines.filter((l) => l.startsWith(" ›")).length, 1, where());
+                            assert.match(v.screen(), permission ? [/› 1 Yes/, /› 2 No/, /› 3 Answer/][i] : i < 12 ? new RegExp(`›\\s+\\d?\\s*Choice ${i + 1}\\b`) : /›\s+Answer in your own words/, where());
+                            assert.match(v.screen(), /Allow running this/, where());
+                            assert.match(lines.at(-1), /Enter choose {3}Esc cancel/, where());
+                            v.terminal.type("j");
+                        }
+                        v.terminal.type(ESC, "r", ..."word ".repeat(80), ..."THE END");
+                        await sleep(150);
+                        assert.match(v.screen(), /THE END/, where());
+                        assert.match(v.screen().split("\n").at(-1), /Enter send {3}Esc save draft/, where());
+                    }
+                    finally {
+                        v.app.quit();
+                    }
+                }
+    });
+    test("thread tab: every step can be reached when expanded, and the keys stay", async () => {
+        const items = Array.from({ length: 30 }, (_, i) => ({ status: i < 3 ? "done" : "pending", text: `Step number ${i + 1}. ${i === 20 ? long : ""}` }));
+        const t = thread(1, { state: "running", checklist: { heading: "Plan", items }, modelReason: long });
+        for (const [columns, rows, detailed] of [[80, 24, false], [40, 12, false], [80, 24, true], [140, 40, true]]) {
+            const v = offline(columns, rows, { threads: [t] }, "T01", { thread: t, decisions: [], jobs: [], artifacts: [], notice: null, timeline: [{ kind: "direct_thread", id: "D1", at: Date.now(), messages: [{ id: "M1", text: "First message", author: "user", reactions: [], images: 0 }] }] });
+            try {
+                v.inner.detailed = detailed;
+                await sleep(150);
+                v.terminal.type("e");
+                await v.shows(/Step number 30/);
+                assert.match(v.screen(), /3 of 30 · steps at the end ↓/);
+                const seen = new Set();
+                for (let i = 0; i < 60; i++) {
+                    for (const m of v.screen().matchAll(/Step number (\d+)/g))
+                        seen.add(m[1]);
+                    assert.match(v.screen().split("\n").at(-1), /r reply {3}s stop.*\? help/);
+                    v.terminal.type("\u001b[<64;5;7M", "\u001b[<64;5;7M");
+                    await sleep(70);
+                    if (seen.size === items.length && /Plan/.test(v.screen()))
+                        break;
+                }
+                assert.equal(seen.size, items.length, `${columns}x${rows} detailed=${detailed}: ${[...seen].join()}\n${v.screen()}`);
+                v.terminal.type("e");
+                await v.shows(/e show 26 more|… \d+ more lines/);
+            }
+            finally {
+                v.app.quit();
+            }
+        }
     });
     test("? shows help that scrolls, Escape returns to the same place, and ? is still typed as text", async () => {
         const threads = Array.from({ length: 20 }, (_, i) => thread(i + 1));
