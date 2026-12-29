@@ -103,7 +103,7 @@ describe("coordinator", { concurrency: 5 }, () => {
             await host.say("status?");
             const status = w.asks.filter((a) => a.thread === "coordinator").at(-1);
             assert.match(status.all, /latest report: LATEST REPORT: all checks passed\./);
-            assert.match(status.all, /Questions waiting for the user:\n1\. DEC001 \(T01 · Long task\): Ship the release\? \[options: Yes, ship \| No, wait\]/);
+            assert.match(status.all, /Question waiting for the user: 1\. DEC001 \(T01 · Long task\): Ship the release\? \[options: Yes, ship \| No, wait\]/);
             assert.ok(!status.all.includes("OLD REPORT"), "older report cards are not re-sent to the model");
             assert.ok(!status.all.includes("[T01 · Long task]"), "report cards are display-only custom entries");
             // An answer typed at a question in the thread tab still wakes the coordinator with what it needs.

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { getAgentDir, getMarkdownTheme, getPackageDir, SessionManager, } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Markdown, Text, truncateToWidth } from "@earendil-works/pi-tui";
@@ -7,12 +7,14 @@ import { ensureProjectDirs, expandHome, isInside, projectPaths, realOrSelf } fro
 import { checkRuntime, hostModulesDir, resolvePiBin } from "../src/config/preflight.js";
 import { titleFrom } from "../src/protocol/relay.js";
 import { VERSION } from "../src/protocol/wire.js";
+import { readMemoryIndex } from "../src/supervisor/memory.js";
 import { COORDINATOR_POLICY, HELP, receiptLines, stateSection } from "./policy.js";
-import { artifactIds, memorySchema, StringEnum, thinkingLevels, Type } from "./schemas.js";
+import { MEMORY, memorySection, projectUpdates, recordedSection, STATE } from "./project-context.js";
+import { artifactIds, memorySchema, RETIRE_MEMORY, retireMemorySchema, StringEnum, thinkingLevels, Type } from "./schemas.js";
 const RECEIPT = "pi-projects-receipt", REPORT = "pi-projects-report", TRIGGER = "pi-projects-report-trigger", NOTICE = "pi-projects-notice", STATUS = "pi-projects-status", WIDGET = "pi-projects", WAKE = "pi-projects-wake";
-const WAKE_BATCH_MS = 1500;
+const WAKE_BATCH_MS = 1500, BUSY_POLL_MS = 300;
 const EMOJI = { "+1": "👍", eyes: "👀", check: "✅", heart: "❤️" };
-const SECTIONS = ["pi-projects-policy", "project-instructions", "project-memory", "pi-projects-state"];
+const SECTIONS = ["pi-projects-policy", "project-instructions", MEMORY, STATE];
 export default function piProjectsExtension(pi) {
     // Workers load this package too, through the user's own settings.
     if (process.env.PI_PROJECT_ROLE === "worker")
@@ -48,6 +50,11 @@ export default function piProjectsExtension(pi) {
         deliveries = new Map();
         wakes = new Map();
         wakeScheduled = false;
+        wakesDue = false;
+        waiting = false;
+        /** Reports that need a turn, and notices for the next one. Both wait here, not in Pi's queue; see deliver(). */
+        triggers = [];
+        notices = [];
         ackSeq = 0;
         refreshing;
         refreshAgain = false;
@@ -254,6 +261,9 @@ export default function piProjectsExtension(pi) {
     function unbind(deactivate) {
         const b = bound;
         bound = undefined;
+        // Keep in the conversation what was still waiting for a turn. Unfinished wakes come back from the supervisor.
+        for (const message of b ? [...b.notices, ...b.triggers] : [])
+            pi.sendMessage(message, { triggerTurn: false });
         b?.dispose();
         if (deactivate)
             pi.setActiveTools(pi.getActiveTools().filter((name) => !TOOL_NAMES.includes(name)));
@@ -281,12 +291,40 @@ export default function piProjectsExtension(pi) {
         // The card is display-only: custom entries stay out of the coordinator's LLM context.
         pi.appendEntry(REPORT, { threadId: event.threadId, title, kind, decisionId, body });
         // Failures and answers typed in a thread's tab still need a turn, with the details in the hidden message (which stays in later context too).
-        if (trigger)
-            pi.sendMessage({ customType: TRIGGER, content, display: false, details: { threadId: event.threadId, title, kind, decisionId, body } }, { triggerTurn: true, deliverAs: "followUp" });
+        if (trigger && bound) {
+            bound.triggers.push({ customType: TRIGGER, content, display: false, details: { threadId: event.threadId, title, kind, decisionId, body } });
+            deliver(bound);
+        }
     }
-    /** A quiet coordinator notice that does not start a turn but is visible on the next one. */
+    /**
+     * A quiet coordinator notice that does not start a turn but is visible on the next one. It is added when that turn starts: a hidden
+     * message added while Pi is idle makes Pi rebuild its context, which can end prompt-cache warming.
+     */
     function notice(content) {
-        pi.sendMessage({ customType: NOTICE, content, display: false }, { triggerTurn: false });
+        bound?.notices.push({ customType: NOTICE, content, display: false });
+    }
+    /**
+     * Starts the turns the plugin asks for, one at a time and only while Pi is idle. A message queued into a running turn would skip
+     * before_agent_start, and the model would act on it with the state from before that turn.
+     */
+    function deliver(b) {
+        if (b.disposed || (!b.triggers.length && !b.wakesDue))
+            return;
+        if (!b.ctx.isIdle()) {
+            if (b.waiting)
+                return;
+            b.waiting = true;
+            b.later(BUSY_POLL_MS, () => { b.waiting = false; deliver(b); });
+            return;
+        }
+        const trigger = b.triggers.shift();
+        if (trigger)
+            pi.sendMessage(trigger, { triggerTurn: true, deliverAs: "followUp" });
+        else {
+            b.wakesDue = false;
+            flushWakes(b);
+        }
+        deliver(b);
     }
     /** One coordinator turn for a batch of finished or self-resolved threads, never one turn per thread. */
     function upsertWake(b, item) {
@@ -296,7 +334,7 @@ export default function piProjectsExtension(pi) {
         if (b.wakeScheduled || !b.wakes.size)
             return;
         b.wakeScheduled = true;
-        b.later(WAKE_BATCH_MS, () => { b.wakeScheduled = false; flushWakes(b); });
+        b.later(WAKE_BATCH_MS, () => { b.wakeScheduled = false; b.wakesDue = true; deliver(b); });
     }
     function clearWake(b, threadId) { b.wakes.delete(threadId); }
     function flushWakes(b) {
@@ -491,6 +529,8 @@ export default function piProjectsExtension(pi) {
         if (text)
             await bound.client.request("record_chat_message", { author: "coordinator", text }, 2000).catch(() => { });
     });
+    pi.on("agent_settled", () => { const b = bound; b?.later(0, () => deliver(b)); });
+    pi.on("context_with_system", (event) => ({ messages: projectUpdates(event.messages) }));
     pi.on("before_agent_start", async (event, ctx) => {
         const sections = event.systemPromptOptions.sections;
         const b = bound;
@@ -500,24 +540,24 @@ export default function piProjectsExtension(pi) {
             return;
         }
         await Promise.race([refresh(b, 1500), new Promise((resolve) => setTimeout(resolve, 1500))]);
-        const { readFileSync } = await import("node:fs");
+        for (const message of b.notices.splice(0))
+            pi.sendMessage(message, { triggerTurn: false });
         const paths = projectPaths(projectsRoot, b.projectId);
-        const file = (name, target, prefix = "") => {
-            let text = "";
-            try {
-                text = readFileSync(target, "utf8").trim();
-            }
-            catch { }
-            if (text)
-                sections[name] = prefix + text;
-            else
-                delete sections[name];
-        };
+        const set = (name, text) => { if (text?.trim())
+            sections[name] = text;
+        else
+            delete sections[name]; };
+        let instructions = "";
+        try {
+            instructions = readFileSync(paths.instructions, "utf8").trim();
+        }
+        catch { }
         sections["pi-projects-policy"] = COORDINATOR_POLICY;
-        file("project-instructions", paths.instructions);
-        file("project-memory", paths.memoryIndex, `Notes are in ${paths.memory}. Read one when its title is relevant.\n`);
-        if (b.snapshot)
-            sections["pi-projects-state"] = stateSection(b.snapshot, knownModels(ctx));
+        set("project-instructions", instructions);
+        // What cannot be read now is not gone: keep the value this conversation has, if it is this project's.
+        const index = readMemoryIndex(paths);
+        set(MEMORY, index === undefined ? recordedSection(ctx, MEMORY, b.projectId) : memorySection(paths.memory, index));
+        set(STATE, b.snapshot ? stateSection(b.snapshot, knownModels(ctx)) : recordedSection(ctx, STATE, b.projectId));
     });
     // Coordinator tools ------------------------------------------------------------------------------------------------------------------------------
     const TOOL_NAMES = [];
@@ -711,6 +751,7 @@ export default function piProjectsExtension(pi) {
         threadId: Type.String(), resolved: Type.Boolean(), summary: Type.Optional(Type.String({ maxLength: 400 })),
     }), (r) => (r.decisionId ? `${r.threadId} has work in its worktree, so the user is asked what to do with it (${r.decisionId}).` : `${r.threadId} is ${r.state}.`));
     tool("update_memory", "Remember", "update_memory", "Save a lasting decision or fact for this project. Reusing a slug replaces that note.", memorySchema, (r) => `Saved to ${r.path}.`);
+    tool("retire_memory", "Retire note", "retire_memory", RETIRE_MEMORY, retireMemorySchema, (r) => `Retired ${r.slug}. Its contents are in ${r.path}.`);
     tool("update_progress", "Progress", "update_progress", "Maintain the project's short top-level progress list shown at the top of Overview. Each call replaces the whole list; pass an empty items list to clear it.", Type.Object({
         items: Type.Array(Type.Object({
             status: StringEnum(["done", "in_progress", "pending"]),

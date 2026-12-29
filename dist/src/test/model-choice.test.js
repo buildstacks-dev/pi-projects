@@ -45,7 +45,7 @@ test("coordinator picks a model and effort with a reason, shows it, and the user
         await w.state("T01", "idle");
         await host.say("what model is T01 using?");
         const stateText = w.asks.filter((a) => a.thread === "coordinator").at(-1).all;
-        assert.match(stateText, /Available models: fake\/other, fake\/script/);
+        assert.match(stateText, /Available models: fake\/native, fake\/other, fake\/script/);
         assert.match(stateText, /T01 · Design the architecture · idle · .*fake\/other \(thread\) · high · model reason: Security and architecture work/);
         await host.say("use script low for T01");
         const after = (await w.thread("T01")).thread;

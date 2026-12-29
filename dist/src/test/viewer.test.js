@@ -73,6 +73,23 @@ describe("viewer", { concurrency: 4 }, () => {
             await w.close();
         }
     });
+    test("overview: a retired note leaves an open memory view", async () => {
+        const w = await world(() => done);
+        const v = open(w);
+        try {
+            await w.client.request("update_memory", { slug: "old", title: "Old decision", content: "x" });
+            await v.shows(/No threads yet/);
+            v.terminal.type(TAB, TAB);
+            await v.shows(/Notes \(1\)[\s\S]*Old decision/);
+            await w.client.request("retire_memory", { slug: "old" });
+            await v.shows(/Notes \(0\)/);
+            assert.doesNotMatch(v.screen(), /Old decision/);
+        }
+        finally {
+            v.app.quit();
+            await w.close();
+        }
+    });
     test("overview: resolve, reopen and retry the selected thread", async () => {
         const w = await world((ask) => ask.lastRole === "tool" ? done : call("post_update", { text: "Reported" }));
         const v = open(w);

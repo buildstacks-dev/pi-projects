@@ -11,7 +11,7 @@ import { createRepo, firstCommitProblem, inspectRepo, previewFirstCommit, type W
 import { checkedPath, stageArtifact } from "./artifacts.js";
 import { allowedRoots, type Core, DEFAULT_TIMINGS, threadRoots, type Timings } from "./core.js";
 import { JobManager } from "./jobs.js";
-import { listMemory, updateMemory } from "./memory.js";
+import { listMemory, readMemoryIndex, retireMemory, updateMemory } from "./memory.js";
 import { LEVELS, modelName, Router, text } from "./router.js";
 import { Scheduler } from "./scheduler.js";
 import { killGroup, Logger, pidStartedAt, sameProcess } from "./util.js";
@@ -30,9 +30,9 @@ interface Client {
 
 const COORDINATOR_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "record_chat_message", "start_task", "route_message", "reply_thread",
   "answer_decision", "decision_text", "stop_task", "retry_task", "set_thread_model", "resolve_task", "inspect_task", "list_tasks", "list_messages", "stop_job", "job_output",
-  "attach_context", "pin_artifact", "update_memory", "update_progress", "open_rex_view", "close_overview", "close_viewers", "ack_events", "ack_wakes", "set_project", "shutdown", "check_worktree", "init_repo", "finish_worktree", "write_logs"]);
+  "attach_context", "pin_artifact", "update_memory", "retire_memory", "update_progress", "open_rex_view", "close_overview", "close_viewers", "ack_events", "ack_wakes", "set_project", "shutdown", "check_worktree", "init_repo", "finish_worktree", "write_logs"]);
 const WORKER_OPS = new Set(["worker_checklist", "worker_post", "worker_decision", "worker_react", "worker_list_peers", "worker_peer_send",
-  "worker_publish_artifact", "worker_resolve", "worker_no_reply", "worker_close_decision", "worker_update_memory", "worker_start_job", "worker_list_jobs",
+  "worker_publish_artifact", "worker_resolve", "worker_no_reply", "worker_close_decision", "worker_update_memory", "worker_retire_memory", "worker_start_job", "worker_list_jobs",
   "worker_job_output", "worker_stop_job", "worker_dialog", "worker_unshowable", "worker_screen", "get_worker_context"]);
 const READ_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "inspect_task", "list_tasks", "list_messages", "job_output", "worker_list_peers",
   "worker_list_jobs", "worker_job_output", "worker_dialog", "worker_screen", "get_worker_context", "open_rex_view", "close_overview", "close_viewers", "ack_events", "shutdown", "check_worktree", "init_repo", "write_logs"]);
@@ -416,6 +416,7 @@ export class Daemon {
         return { id, pinned };
       }
       case "update_memory": return this.memory(b, "coordinator");
+      case "retire_memory": return this.memory(b, "coordinator", true);
       case "update_progress": return this.updateProgress(b);
       case "set_project": {
         if (b.goal !== undefined) store.run("UPDATE projects SET goal=?, updated_at=? WHERE id=?", String(b.goal).slice(0, 2000), Date.now(), store.projectId);
@@ -494,6 +495,7 @@ export class Daemon {
       }
       case "worker_resolve": act(); return this.resolve(store.threadRow(threadId)!, true, text(b.summary, "summary", 400), "worker", git.work);
       case "worker_update_memory": return this.memory(b, threadId);
+      case "worker_retire_memory": return this.memory(b, threadId, true);
       case "worker_start_job": return this.jobs.start(threadId, b);
       case "worker_list_jobs": return store.all("SELECT * FROM jobs WHERE thread_id=? ORDER BY started_at DESC LIMIT 50", threadId).map((j) => store.jobView(j));
       case "worker_job_output": this.jobs.job(b.jobId, threadId); return this.jobOutput(b);
@@ -507,7 +509,7 @@ export class Daemon {
         const attached = new Set(store.all("SELECT artifact_ids_json AS a FROM deliveries WHERE thread_id=?", threadId).flatMap((r) => JSON.parse(r.a)));
         return {
           instructions, instructionsPath: this.paths.instructions, memoryDir: this.paths.memory,
-          memoryIndex: existsSync(this.paths.memoryIndex) ? readFileSync(this.paths.memoryIndex, "utf8") : "",
+          memoryIndex: readMemoryIndex(this.paths) ?? null,
           files: store.latestArtifacts().filter((a) => a.pinned || attached.has(a.id)).map((a) => store.artifactView(a, this.paths.objects)).map((a) => ({ id: a.id, title: a.title, path: a.path })),
           worktree: this.worktrees.describe(threadId),
           pendingDecisions: store.pendingDecisions(threadId).map((d) => ({ id: d.id, question: d.question })), project: store.project(this.paths.dir),
@@ -521,9 +523,9 @@ export class Daemon {
     const job = this.jobs.job(b.jobId);
     return { ...this.store.jobView(job), output: this.jobs.tail(job.id, Math.min(Math.max(b.tailLines ?? 100, 1), 500)) };
   }
-  private memory(b: Row, source: string): Row {
-    const result = updateMemory(this.paths, b as any, source);
-    this.store.emit("memory_updated", source === "coordinator" ? null : source, { slug: result.slug });
+  private memory(b: Row, source: string, retire = false): Row {
+    const result = retire ? retireMemory(this.paths, b as any) : updateMemory(this.paths, b as any, source);
+    this.store.emit("memory_updated", source === "coordinator" ? null : source, { slug: result.slug, ...(retire ? { retired: true } : {}) });
     return result;
   }
   /** Replaces the coordinator's short top-level progress list. An empty list clears it. */

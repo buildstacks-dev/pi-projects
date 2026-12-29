@@ -55,6 +55,14 @@ Report and question cards are shown in chat only, so they do not stay in the coo
 
 When threads finish with a report and become idle, or resolve themselves, the coordinator is woken in one batched turn. It owns the loop: it checks finished threads, resolves complete ones, routes follow-up work, or tells you what is still blocking a thread. A thread that is waiting on another thread, such as a review round, stays open until that work is done.
 
+## Project memory
+
+The coordinator and threads save lasting decisions, constraints and hard-to-find facts as notes. The Memory view in Overview lists them. Models get the list of titles and read a note when it is relevant. Branches, versions, PRs and thread status do not belong in notes; agents are told to get those from Git and the project's state, and to check the affected notes when a thread is resolved.
+
+An outdated note is retired with `retire_memory`. It leaves the list and Overview, and its contents stay in `memory/retired/<slug>.<time>.md` in the project's data folder, even if the name is used again. To bring a note back, ask the coordinator to read that file and save it with `update_memory`.
+
+Changes to the note list and project state reach the model as short updates where they happened in the conversation. The start of each request stays the same until a new conversation, a compaction or a change of project, so the provider can reuse its prompt cache. Reuse is possible, not guaranteed: the provider decides, and other extensions, tool changes or a model switch can still change the prompt.
+
 ## Separate work with worktrees
 
 Threads share the project's files. To give one its own copy, ask for it ("do this in a worktree") or use `/newtask --worktree <brief>`. The thread works on its own branch, and at the end you choose to merge, keep or discard it. `/worktree T03` asks again at any time. Nothing is merged without your yes, and nothing is pushed.
@@ -78,7 +86,7 @@ For a thread already working in the wrong folder, stop it first (`/stop-task T05
 
 Project data is in `~/.pi/agent/projects/<project-id>/`. The plugin's own log is `run/supervisor.log` in that folder.
 
-## Check the memory
+## Check memory use
 
 ```bash
 ps -axo pid,rss,etime,command | grep "[p]i-project-"
