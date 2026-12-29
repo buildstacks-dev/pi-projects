@@ -29,8 +29,10 @@ export async function until<T>(what: string, check: () => T | Promise<T>, timeou
 export interface Ask {
   /** Everything the model was sent, as text. */
   all: string; system: string; last: string; lastRole: string; thread: string; tools: string[]; turn: number; messages: any[]; model: string; effort?: string;
+  /** The tool declarations as sent, and whether Pi sent this only to keep its prompt cache warm. */
+  toolset: unknown[]; warm: boolean;
 }
-export interface Say { text?: string; tools?: { name: string; args: unknown }[]; delayMs?: number; status?: number }
+export interface Say { text?: string; tools?: { name: string; args: unknown }[]; delayMs?: number; status?: number; /** Prompt size to report. */ promptTokens?: number }
 
 const flat = (content: any): string => typeof content === "string" ? content : Array.isArray(content) ? content.map((c) => c.text ?? (c.type === "image_url" ? "[image]" : "")).join("\n") : "";
 
@@ -50,6 +52,7 @@ export async function fakeModel(respond: (ask: Ask) => Say | Promise<Say>): Prom
       last: flat(final?.content), lastRole: final?.role, thread: /<task delivery="[^"]+" id="(T\d+)"/.exec(all)?.[1] ?? "coordinator",
       tools: (body.tools ?? []).map((t: any) => t.function.name), turn: messages.filter((m) => m.role === "assistant").length, messages,
       model: body.model, effort: body.reasoning_effort,
+      toolset: body.tools ?? [], warm: (body.max_completion_tokens ?? body.max_tokens) === 1,
     };
     asks.push(ask);
     const say = await respond(ask);
@@ -61,7 +64,7 @@ export async function fakeModel(respond: (ask: Ask) => Say | Promise<Say>): Prom
     chunk({ role: "assistant", content: say.text ?? "" });
     say.tools?.forEach((t, index) => chunk({ tool_calls: [{ index, id: `call_${++calls}`, type: "function", function: { name: t.name, arguments: JSON.stringify(t.args) } }] }));
     chunk({}, say.tools?.length ? "tool_calls" : "stop");
-    res.write(`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: "script", choices: [], usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } })}\n\n`);
+    res.write(`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: "script", choices: [], usage: { prompt_tokens: say.promptTokens ?? 100, completion_tokens: 10, total_tokens: (say.promptTokens ?? 100) + 10 } })}\n\n`);
     res.end("data: [DONE]\n\n");
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -82,7 +85,7 @@ export interface World {
   close(): Promise<void>;
 }
 
-export interface WorldOptions { timings?: Record<string, number>; supervisorEnv?: Record<string, string>; deep?: boolean; trusted?: boolean; setup?: (w: { workspace: string; agentDir: string; projectDir: string }) => void }
+export interface WorldOptions { timings?: Record<string, number>; supervisorEnv?: Record<string, string>; deep?: boolean; trusted?: boolean; /** Default model: script, other, or native, which takes system messages mid-conversation. */ model?: string; settings?: Record<string, unknown>; modelFields?: Record<string, unknown>; setup?: (w: { workspace: string; agentDir: string; projectDir: string }) => void }
 
 /** A real supervisor, real Pi workers and a scripted model, all inside one temporary folder. */
 export async function world(respond: (ask: Ask) => Say | Promise<Say>, options: WorldOptions = {}): Promise<World> {
@@ -93,15 +96,15 @@ export async function world(respond: (ask: Ask) => Say | Promise<Say>, options: 
   mkdirSync(workspace, { recursive: true });
   const model = await fakeModel(respond);
   writeFileSync(path.join(agentDir, "models.json"), JSON.stringify({ providers: { fake: {
-    baseUrl: model.url, api: "openai-completions", apiKey: "test-only", models: ["script", "other"].map((id) => ({ id, reasoning: true, input: ["text", "image"], cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } })),
+    baseUrl: model.url, api: "openai-completions", apiKey: "test-only", models: ["script", "other", "native"].map((id) => ({ id, ...(id === "native" ? { compat: { supportsMidConvoSystemMessages: true } } : {}), reasoning: true, input: ["text", "image"], cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }, ...options.modelFields })),
   } } }));
-  writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "fake", defaultModel: "script", quietStartup: true, retry: { enabled: false } }));
+  writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "fake", defaultModel: options.model ?? "script", quietStartup: true, retry: { enabled: false }, ...options.settings }));
   const projectId = "P-test0001";
   const paths = projectPaths(projectsRoot, projectId);
   ensureProjectDirs(paths);
   options.setup?.({ workspace, agentDir, projectDir: paths.dir });
   const seed = new Store(paths.db, projectId);
-  seed.createProject({ name: "Test", workspaceRoot: workspace, sessionFile: null, model: "fake/script", thinking: "low" });
+  seed.createProject({ name: "Test", workspaceRoot: workspace, sessionFile: null, model: `fake/${options.model ?? "script"}`, thinking: "low" });
   seed.close();
   const timings = { jobBatchMs: 100, jobPollMs: 100, stopGraceMs: 1500, stopKillMs: 1000, ...options.timings };
   const hostModules = path.resolve(fileURLToPath(new URL("../../../node_modules", import.meta.url)));
@@ -138,7 +141,10 @@ export async function world(respond: (ask: Ask) => Say | Promise<Say>, options: 
       const pid = self.supervisorPid();
       await until("supervisor exit", () => !readLock(projectsRoot, projectId), 8000).catch(() => { if (pid) try { process.kill(pid, "SIGKILL"); } catch {} });
       model.close();
-      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      // Processes the test started may still be writing their last files on a slow machine.
+      for (let tries = 1; ; tries++) {
+        try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); break; } catch (error) { if (tries === 10) throw error; await sleep(500); }
+      }
     },
   };
   try { await self.reconnect(); } catch (error) { model.close(); rmSync(dir, { recursive: true, force: true }); throw error; }
@@ -181,7 +187,8 @@ else {
 /** Installs the Rex stand-in in a test folder and returns its paths. The state file is only created once. */
 export function fakeRex(dir: string): { bin: string; state: string } {
   const bin = path.join(dir, "rex.cjs"), state = path.join(dir, "rex-state.json");
-  writeFileSync(bin, FAKE_REX); chmodSync(bin, 0o755);
+  // Linux refuses to write a program that is still running, and an earlier Pi in the same folder may have left one.
+  if (!existsSync(bin)) { writeFileSync(bin, FAKE_REX); chmodSync(bin, 0o755); }
   if (!existsSync(state)) writeFileSync(state, JSON.stringify({ n: 0, opened: [], shown: [], cur: "chat", panes: { chat: { window: "w0", owner: "client:mac", front: null } } }));
   return { bin, state };
 }

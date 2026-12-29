@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Changes to the project's state and note list no longer rewrite the start of the prompt on models that take no system messages mid-conversation. They are sent as short `<project-update>` blocks, marked as project data and not as user words or approval, at the point where Pi recorded them, for every model, in the coordinator and in threads. This is worked out from the session itself, so it holds after a resume, `/reload` or compaction. A note list or supervisor that cannot be read for a moment is no longer taken as a deletion.
+- Notes can be retired with `retire_memory`, by the coordinator and by threads. A retired note leaves the index and Overview, and its contents are kept in `memory/retired/`. The slug `index` is now refused, because it would overwrite the list on disks that ignore case. Agents are told to keep only lasting facts in memory and to check affected notes when a thread is resolved.
+- Finished-thread wakes, failures and answers typed in a thread's tab now wait until the coordinator's current turn has ended, so that it always acts on the current state. A wake is dropped if its thread is resolved in the meantime.
+- Resolving or reopening a thread while the coordinator is idle no longer stops Pi's idle cache warming.
+
 - The coordinator can now keep a short top-level progress list with `update_progress`, separate from per-thread checklists and optionally linked to threads. It appears as a progress block at the top of the Overview pane, persists in the project's data across reloads and restarts, shows nothing when there are no items, and caps and wraps its lines in narrow or short panes so the thread list stays in view. `/project status` also shows it, and the coordinator policy says when to create and update it.
 
 - Pi Projects now requires Rex. `/project init` and `/project open` verify that Rex is installed, running, and that Pi is inside a Rex pane before starting a supervisor or binding the project; without Rex they print install/start/open steps and leave projects and their data untouched. A saved project session started outside Rex declines to rebind with the same message. README, `/project help` and the architecture notes now state that Rex is required.
