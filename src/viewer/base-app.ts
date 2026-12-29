@@ -284,14 +284,15 @@ export abstract class BaseApp {
     this.draftSending(prompt.key, text);
     this.setPrompt();
     this.drafts.delete(prompt.key);
-    if (!text) { this.draftSent(prompt.key, true); return; }
+    if (!text) { this.draftSent(prompt.key, true, text, ""); return; }
     this.act(async () => {
-      try { await prompt.run(text); this.draftSent(prompt.key, true); } catch (error) {
+      try { await prompt.run(text); this.draftSent(prompt.key, true, text, this.draft(prompt.key)); } catch (error) {
         const later = this.draft(prompt.key);
         const restored = later.trim() ? `${text}\n\n${later}` : text;
+        // Let the viewer map its comment spans into the restored draft before it is set.
+        this.draftSent(prompt.key, false, text, later);
         this.setDraft(prompt.key, restored);
         if (this.prompt?.kind === "edit" && this.prompt.key === prompt.key) this.editor.setText(restored);
-        this.draftSent(prompt.key, false);
         throw error;
       }
     });
@@ -448,8 +449,8 @@ export abstract class BaseApp {
   protected setDraft(key: string, text: string): void { if (text) this.drafts.set(key, text); else this.drafts.delete(key); }
   /** A reply draft is about to be sent; the draft text is still available to the editor. */
   protected draftSending(_key: string, _text: string): void {}
-  /** The send finished. On failure the draft has already been restored. */
-  protected draftSent(_key: string, _ok: boolean): void {}
+  /** The send finished. On failure the draft is about to be restored from sent + later. */
+  protected draftSent(_key: string, _ok: boolean, _sent: string, _later: string): void {}
   protected showModal(component: Component, options?: OverlayOptions, hints?: Hint[], cancel?: () => void): void {
     this.closeModal();
     this.modal = { overlay: this.tui.showOverlay(component, options), component, hints, cancel };

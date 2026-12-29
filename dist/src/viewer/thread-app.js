@@ -19,7 +19,7 @@ export class ThreadApp extends BaseApp {
     commentSpans = [];
     spanText = "";
     spanSyncPending = false;
-    sending;
+    sending = [];
     constructor(options) {
         super(options);
         this.scope = this.threadId = options.threadId.toUpperCase();
@@ -356,10 +356,18 @@ export class ThreadApp extends BaseApp {
         super.setDraft(key, text);
         if (key !== this.replyKey())
             return;
-        if (text)
-            this.syncSpans();
-        else
+        if (!text) {
             this.deferSpanSync();
+            return;
+        }
+        if (this.spanSyncPending) {
+            // The draft was emptied, then new text arrived in the same burst: the old
+            // comments were deleted, not edited into this text.
+            this.spanSyncPending = false;
+            this.commentSpans = [];
+            this.spanText = "";
+        }
+        this.syncSpans();
     }
     /** An empty draft may be the editor clearing itself for submit, so let that snapshot happen first. */
     deferSpanSync() {
@@ -374,6 +382,14 @@ export class ThreadApp extends BaseApp {
         if (draft === this.spanText)
             return;
         const old = this.spanText;
+        // Text before the old draft keeps every comment after it, wherever a shared
+        // prefix would otherwise make the diff land inside a comment.
+        if (old && draft.length > old.length && draft.endsWith(old) && !draft.startsWith(old)) {
+            const shift = draft.length - old.length;
+            this.commentSpans = this.commentSpans.map((span) => ({ start: span.start + shift, end: span.end + shift }));
+            this.spanText = draft;
+            return;
+        }
         let prefix = 0;
         const shared = Math.min(old.length, draft.length);
         while (prefix < shared && old.charCodeAt(prefix) === draft.charCodeAt(prefix))
@@ -404,21 +420,37 @@ export class ThreadApp extends BaseApp {
         if (key !== this.replyKey())
             return;
         this.syncSpans(text);
-        this.sending = this.commentSpans;
+        this.sending.push({ spans: this.commentSpans, text });
         this.commentSpans = [];
         this.spanText = "";
     }
-    draftSent(key, ok) {
+    draftSent(key, ok, sentText, later) {
         if (key !== this.replyKey())
             return;
-        const sent = this.sending;
-        this.sending = undefined;
-        if (!sent || ok)
+        const at = this.sending.findIndex((send) => send.text === sentText);
+        if (at < 0)
             return;
-        // BaseApp restored the sent text, then any newer draft after a blank line.
-        const restored = this.draft(key);
-        this.syncSpans();
-        this.commentSpans = [...sent, ...this.commentSpans];
+        const [sent] = this.sending.splice(at, 1);
+        this.spanSyncPending = false;
+        if (ok) {
+            // Comments added while the send was in flight stay; a deleted draft does not.
+            if (!later.trim()) {
+                this.commentSpans = [];
+                this.spanText = "";
+                return;
+            }
+            this.spanText = later;
+            this.syncSpans();
+            return;
+        }
+        // BaseApp is about to restore the sent text, then any newer draft after a
+        // blank line. Map the newer spans by that insertion: a diff against the
+        // restored text would confuse the shared "> " prefix with an edit.
+        const hasLater = later.trim().length > 0;
+        const restored = hasLater ? `${sentText}\n\n${later}` : sentText;
+        const shift = hasLater ? sentText.length + 2 : 0;
+        const newer = hasLater ? this.commentSpans.map((span) => ({ start: span.start + shift, end: span.end + shift })) : [];
+        this.commentSpans = [...sent.spans, ...newer];
         this.spanText = restored;
     }
     commentOnSelection() {

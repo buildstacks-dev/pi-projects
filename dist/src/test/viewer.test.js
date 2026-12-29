@@ -987,6 +987,66 @@ describe("viewer", { concurrency: 4 }, () => {
             await w.close();
         }
     });
+    test("thread tab: a failed send keeps a sent comment and a newer comment apart", async () => {
+        const { w, v, rowOf, select } = await selectionThread();
+        const original = v.app.request.bind(v.app);
+        let unblock;
+        const gate = new Promise((resolve) => { unblock = resolve; });
+        v.app.request = async (op, body) => {
+            if (op !== "reply_thread")
+                return original(op, body);
+            await gate;
+            throw new Error("Reply failed for test");
+        };
+        try {
+            await v.shows(/Beta target/);
+            select(rowOf("Beta target"), 12);
+            await v.shows(/c comment/);
+            v.terminal.type("c", ..."Sent note", ENTER);
+            await v.shows(/r review 1 comment/);
+            v.terminal.type("r", ENTER);
+            // Add a newer comment while the send is in flight.
+            select(rowOf("Alpha wrapped"), 14);
+            await v.shows(/c comment/);
+            v.terminal.type("c", ..."Newer note", ENTER);
+            await v.shows(/r review 1 comment/);
+            unblock();
+            await v.shows(/Reply failed for test/);
+            await v.shows(/r review 2 comments/);
+            // Delete only the newer block; the sent comment keeps its own count.
+            v.terminal.type("r");
+            await v.shows(/Newer note/);
+            v.terminal.type("\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", ESC);
+            await v.shows(/r review 1 comment/);
+            v.terminal.type("r");
+            await v.shows(/Sent note/);
+            assert.doesNotMatch(v.screen(), /Newer note/);
+        }
+        finally {
+            unblock();
+            v.app.quit();
+            await w.close();
+        }
+    });
+    test("thread tab: clearing a fresh comment and retyping a quote in one burst leaves no count", async () => {
+        const { w, v, rowOf, select } = await selectionThread();
+        try {
+            await v.shows(/Beta target/);
+            select(rowOf("Beta target"), 12);
+            await v.shows(/c comment/);
+            v.terminal.type("c", ..."note", ENTER);
+            await v.shows(/r review 1 comment/);
+            v.terminal.type("r");
+            await v.shows(/note/);
+            v.terminal.type("\u0015", "\u0015", "\u0015", "\u0015", ..."> Beta target", ESC);
+            await v.shows(/r reply/);
+            assert.doesNotMatch(v.screen(), /review \d+ comments?/);
+        }
+        finally {
+            v.app.quit();
+            await w.close();
+        }
+    });
     test("thread tab: replacing or retyping the draft does not keep old comment spans", async () => {
         const { w, v, rowOf, select } = await selectionThread();
         try {

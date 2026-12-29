@@ -299,21 +299,22 @@ export class BaseApp {
         this.setPrompt();
         this.drafts.delete(prompt.key);
         if (!text) {
-            this.draftSent(prompt.key, true);
+            this.draftSent(prompt.key, true, text, "");
             return;
         }
         this.act(async () => {
             try {
                 await prompt.run(text);
-                this.draftSent(prompt.key, true);
+                this.draftSent(prompt.key, true, text, this.draft(prompt.key));
             }
             catch (error) {
                 const later = this.draft(prompt.key);
                 const restored = later.trim() ? `${text}\n\n${later}` : text;
+                // Let the viewer map its comment spans into the restored draft before it is set.
+                this.draftSent(prompt.key, false, text, later);
                 this.setDraft(prompt.key, restored);
                 if (this.prompt?.kind === "edit" && this.prompt.key === prompt.key)
                     this.editor.setText(restored);
-                this.draftSent(prompt.key, false);
                 throw error;
             }
         });
@@ -499,8 +500,8 @@ export class BaseApp {
         this.drafts.delete(key); }
     /** A reply draft is about to be sent; the draft text is still available to the editor. */
     draftSending(_key, _text) { }
-    /** The send finished. On failure the draft has already been restored. */
-    draftSent(_key, _ok) { }
+    /** The send finished. On failure the draft is about to be restored from sent + later. */
+    draftSent(_key, _ok, _sent, _later) { }
     showModal(component, options, hints, cancel) {
         this.closeModal();
         this.modal = { overlay: this.tui.showOverlay(component, options), component, hints, cancel };
