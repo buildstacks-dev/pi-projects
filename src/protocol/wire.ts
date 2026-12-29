@@ -45,6 +45,8 @@ export interface ThreadView {
   summary: string | null; lastError: string | null; lastActivityAt: number; createdAt: number;
   resolvedAt: number | null; dependsOn: string[]; runningJobs: number; costUsd: number; runStartedAt: number | null;
   worktree: WorktreeView | null;
+  /** The provider's own name when this thread runs on an outside agent (an ACP provider), otherwise null. */
+  outsideAgent?: string | null;
 }
 export interface DecisionView {
   id: string; threadId: string; source: "tool" | "rpc_ui" | "worktree"; method: string | null; kind: "question" | "permission";

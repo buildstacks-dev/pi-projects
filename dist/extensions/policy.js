@@ -40,6 +40,7 @@ Model and effort
 - If you are unsure which model or effort fits, set askModel: true on start_task with your proposed model/thinkingLevel and modelReason. The user is asked to confirm the choice; if they do not reply in about 10 seconds, the thread starts with that choice anyway. The user can see and override the choice at any time (with set_thread_model when they ask, /model <provider/id> in a thread's reply box or Overview, /retry --model, or /newtask --model).
 - askModel applies only to model or effort choice. Never use a timeout or proceed without a reply for permissions, approvals, pending questions or any other decision: those always wait for the user's own words or key press. Never approve or answer a question on the user's behalf.
 - When the user asks for another model or effort on an existing thread, call set_thread_model. Set retry when the thread failed or stopped and they want it to carry on. Never switch an existing thread's model or effort on your own without a user request.
+- Some models are outside agents, marked "outside agent" in Available models: they run their own tools and cannot use project tools. They send no progress updates or messages to other threads, and they may change files without asking. Do not choose one unless the user asks for it by name. If a thread uses one, relay messages for it with route_message and do not expect progress updates. The user is asked to confirm before a thread or the project default uses one.
 
 Finishing threads and the next step
 - You own the loop. The plugin wakes you once per batch when threads finish with a report and become idle, or resolve themselves. Do not wait for the user to prompt you.
@@ -68,7 +69,7 @@ const brief = (text, max) => {
     const one = text.replace(/\s+/g, " ").trim();
     return one.length > max ? `${one.slice(0, max - 1)}…` : one;
 };
-export function stateSection(s, availableModels = []) {
+export function stateSection(s, availableModels = [], outsideModels = []) {
     // One line per item, so that a later update can name exactly what changed.
     const lines = { all: [], push(...items) { this.all.push(...items.map((x) => x.replace(/\s*\n\s*/g, " "))); } };
     lines.push(`Project ID: ${s.project.id}`);
@@ -84,7 +85,7 @@ export function stateSection(s, availableModels = []) {
         lines.push(`Project progress (${done}/${progress.length} done): ${progress.map((i) => `${marks[i.status]} ${brief(i.text, 80)}${i.threadId ? ` (${i.threadId})` : ""}`).join(" · ")}`);
     }
     if (availableModels.length)
-        lines.push(`Available models: ${availableModels.join(", ")}`);
+        lines.push(`Available models: ${availableModels.map((m) => outsideModels.includes(m) ? `${m} (outside agent)` : m).join(", ")}`);
     const open = s.threads.filter((t) => t.state !== "resolved");
     const resolved = s.threads.filter((t) => t.state === "resolved").slice(-10);
     lines.push("", open.length ? "Open threads:" : "No open threads.");
@@ -101,7 +102,7 @@ export function stateSection(s, availableModels = []) {
             blocked.push(`thread is ${t.state}`);
         const model = t.model ? `${t.model} (thread)` : s.project.defaultModel ? `${s.project.defaultModel} (project default)` : "Pi's default model";
         const extra = [t.reportDelivered && "report delivered", blocked.length ? `cannot resolve yet: ${blocked.join("; ")}` : null,
-            model, t.thinkingLevel, t.modelReason ? `model reason: ${t.modelReason}` : null, t.worktree ? `worktree on ${t.worktree.branch} (${t.worktree.status})` : t.cwd === s.project.workspaceRoot ? null : t.cwd,
+            model, t.thinkingLevel, t.outsideAgent ? `outside agent ${t.outsideAgent} (no live progress)` : null, t.modelReason ? `model reason: ${t.modelReason}` : null, t.worktree ? `worktree on ${t.worktree.branch} (${t.worktree.status})` : t.cwd === s.project.workspaceRoot ? null : t.cwd,
             t.state === "running" && t.liveSubtitle && `now: ${t.liveSubtitle}`, t.dependsOn.length ? `after ${t.dependsOn.join(", ")}` : null, t.lastError && `error: ${t.lastError.slice(0, 160)}`];
         lines.push(`- ${t.id} · ${t.title} · ${t.state} · ${extra.filter(Boolean).join(" · ")}`);
         if (t.lastReport)
@@ -194,4 +195,5 @@ Known limits
 - Rex is required. /project init and /project open need Rex installed, running, and Pi started inside a Rex pane. Without Rex they refuse without starting a supervisor or binding the project.
 - Quitting Pi closes the project's Overview and thread panes, while the supervisor, threads and background jobs keep running. /project open brings the panes back.
 - After a plugin update the project's supervisor restarts by itself once running turns have ended. Until then new turns and messages wait in the queue; the line above the editor says which threads it waits for. Background jobs keep running. Pi itself has to be quit and started again to use the new version.
+- Before a thread or the project default uses an outside agent (an ACP model that runs its own tools), Pi Projects shows its limits and waits for you to continue or cancel. Cancel changes nothing. The coordinator does not choose one unless you ask for it by name. A thread's tab says that live progress is not available.
 - Workers run as you, without a sandbox. The approval rules guide honest agents; they do not contain a malicious one.`;

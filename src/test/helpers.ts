@@ -71,6 +71,29 @@ export async function fakeModel(respond: (ask: Ask) => Say | Promise<Say>): Prom
   return { url: `http://127.0.0.1:${(server.address() as any).port}/v1`, asks, close: () => { server.closeAllConnections(); server.close(); } };
 }
 
+/** Installs a stand-in outside agent (an ACP provider) in a test agent folder. It runs no real agent and spends no plan. */
+export function installOutsideProvider(agentDir: string, options: { provider?: string; name?: string; api?: string; delayMs?: number } = {}): void {
+  const provider = options.provider ?? "outside", name = options.name ?? "Outside", api = options.api ?? "outside-acp", delay = options.delayMs ?? 900;
+  mkdirSync(path.join(agentDir, "extensions"), { recursive: true });
+  writeFileSync(path.join(agentDir, "extensions", `${provider}.ts`), `
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+let turns = 0;
+export default (pi) => pi.registerProvider(${JSON.stringify(provider)}, { name: ${JSON.stringify(name)}, api: ${JSON.stringify(api)}, baseUrl: "acp://local", apiKey: "none",
+  models: [{ id: "agent", name: "Agent", input: ["text"], reasoning: false, contextWindow: 100000, maxTokens: 1000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+  streamSimple(model) {
+    const stream = createAssistantMessageEventStream();
+    const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+    const message = { role: "assistant", provider: model.provider, model: model.id, api: model.api, timestamp: Date.now(), stopReason: "stop", usage, content: [{ type: "text", text: "Outside turn " + ++turns }] };
+    stream.push({ type: "start", partial: message });
+    setTimeout(() => {
+      stream.push({ type: "done", reason: "stop", message });
+      stream.end();
+    }, ${delay});
+    return stream;
+  } });
+`);
+}
+
 export interface World {
   dir: string; agentDir: string; projectsRoot: string; workspace: string; projectId: string; client: WireClient; events: DurableEvent[];
   asks: Ask[]; launch: LaunchOptions;

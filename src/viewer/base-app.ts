@@ -250,7 +250,23 @@ export abstract class BaseApp {
   }
   protected async request(op: string, body: Record<string, unknown> = {}): Promise<any> {
     if (!this.client) throw new Error(this.offline);
-    return this.client.request(op, body);
+    try { return await this.client.request(op, body); }
+    catch (error) {
+      const e = error as { code?: string; data?: any; message: string };
+      if (e.code !== "NEEDS_CONFIRM" || !e.data?.outside || body.outsideConfirmed === true) throw error;
+      const go = await this.askOutside(e.data.outside);
+      if (!go) throw new Error("Cancelled. Nothing was changed.");
+      return this.client.request(op, { ...body, outsideConfirmed: true });
+    }
+  }
+  private askOutside(outside: { notice?: string }): Promise<boolean> {
+    const notice = String(outside.notice ?? "Continue with this outside agent?");
+    return new Promise((resolve) => {
+      this.pick(notice, [
+        { label: "Cancel", run: () => resolve(false) },
+        { label: "Continue", run: () => resolve(true) },
+      ], () => resolve(false));
+    });
   }
   /** Runs an action and shows its error in the footer. */
   protected act(run: () => unknown): void { void (async () => run())().catch((error: Error) => this.say(error.message, true)); }

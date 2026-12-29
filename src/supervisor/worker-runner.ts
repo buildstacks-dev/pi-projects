@@ -5,6 +5,7 @@ import { isInside, realOrSelf } from "../config/paths.js";
 import { formatSystem } from "../protocol/relay.js";
 import { type Core, validateScratch } from "./core.js";
 import { permissionChoice, type Router } from "./router.js";
+import { parseLearnedApis } from "./outside.js";
 import { ScreenLock } from "./screen-lock.js";
 import { RpcWorkerProcess } from "./rpc-process.js";
 import { workerEnv } from "./util.js";
@@ -178,12 +179,21 @@ export class WorkerRunner {
   private piDefaultModel(cwd: string, trusted: boolean): string | null {
     return this.piDefaultFromSettings(cwd, trusted) ?? this.store.state("pi_default_model") ?? null;
   }
+  /** Remembers a model's API for detection from any client, even before the coordinator shares its model list. */
+  private learnModel(model: any): void {
+    if (!model?.provider || !model?.id || typeof model.api !== "string") return;
+    const key = `${model.provider}/${model.id}`, known = parseLearnedApis(this.store.state("model_apis"));
+    if (known[key] === model.api) return;
+    known[key] = model.api;
+    this.store.setState("model_apis", JSON.stringify(known));
+  }
   private async configure(w: Worker): Promise<void> {
     // The thread's settings may change while Pi applies them, so read them again until nothing differs.
     for (;;) {
       const thread = this.store.threadRow(w.threadId)!;
       if (w.modelApi === undefined) {
         const state = await w.proc.send({ type: "get_state" });
+        this.learnModel(state.model);
         w.modelApi = state.model?.api ?? "";
         const actual: string | null = state.model ? `${state.model.provider}/${state.model.id}` : null;
         if (w.model === null) w.model = actual;
@@ -205,6 +215,7 @@ export class WorkerRunner {
           if (w.proc.exited) throw error;
           throw new Error(`Model ${model} is not available (${error.message}). Use /retry ${w.threadId} --model <provider/id>${thread.model ? "" : ", or /project model <provider/id> to change the project's default"}.`);
         });
+        this.learnModel(selected);
         w.model = model;
         w.modelApi = selected.api;
         w.thinking = null;

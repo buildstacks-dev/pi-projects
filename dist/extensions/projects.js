@@ -10,6 +10,7 @@ import { readPalette } from "../src/protocol/palette.js";
 import { titleFrom } from "../src/protocol/relay.js";
 import { restartText, VERSION, workOf } from "../src/protocol/wire.js";
 import { readMemoryIndex } from "../src/supervisor/memory.js";
+import { isOutsideApi } from "../src/supervisor/outside.js";
 import { whyNotResume } from "./conversation.js";
 import { COORDINATOR_POLICY, HELP, receiptLines, stateSection } from "./policy.js";
 import { MEMORY, memorySection, NOTICE, projectUpdates, recordedSection, REPORT, STATE, TRIGGER, WAKE } from "./project-context.js";
@@ -73,6 +74,8 @@ export default function piProjectsExtension(pi) {
         lostTo = () => undefined;
         /** The colors the supervisor has now. */
         sentPalette;
+        /** The model list the supervisor has now. */
+        sentCatalog;
         deliveries = new Map();
         wakes = new Map();
         wakeScheduled = false;
@@ -131,6 +134,29 @@ export default function piProjectsExtension(pi) {
     }
     /** A request that a restart cannot lose or do twice: the supervisor knows a repeated one by its ID. */
     async function send(op, body = {}, timeoutMs) {
+        let next = { ...body };
+        for (;;) {
+            try {
+                return await rawSend(op, next, timeoutMs);
+            }
+            catch (error) {
+                const e = error;
+                if (!(e.code === "NEEDS_CONFIRM" && e.data?.outside && next.outsideConfirmed !== true))
+                    throw error;
+                const outside = e.data.outside;
+                const notice = String(outside.notice ?? e.message);
+                const explanation = notice.replace(/\s*Continue\?\s*$/, "");
+                const ctx = bound?.ctx;
+                if (!ctx?.hasUI)
+                    throw new Error(`${explanation} There is no screen to ask on, so the action was refused.`);
+                const picked = await ctx.ui.select(notice, ["Cancel", "Continue"]);
+                if (picked !== "Continue")
+                    throw new Error("Cancelled. Nothing was changed.");
+                next = { ...next, outsideConfirmed: true };
+            }
+        }
+    }
+    async function rawSend(op, body, timeoutMs) {
         const b = await ready(), { client } = b, id = randomUUID();
         return client.request(op, body, timeoutMs, id).catch(async (error) => {
             if (error.code !== "RESTARTING" && error.code !== "DISCONNECTED")
@@ -140,6 +166,43 @@ export default function piProjectsExtension(pi) {
                 throw error;
             return next.client.request(op, body, timeoutMs, id);
         });
+    }
+    /** Every model Pi knows in this conversation, with its API and the provider's own name. */
+    function modelCatalog(ctx) {
+        const models = new Map();
+        let all = [];
+        try {
+            all = [...(ctx.scopedModels ?? []).map((s) => s.model), ...ctx.modelRegistry.getAll()];
+        }
+        catch {
+            return [];
+        }
+        for (const m of all) {
+            if (!m?.provider || !m?.id)
+                continue;
+            const model = `${m.provider}/${m.id}`;
+            if (models.has(model))
+                continue;
+            let provider = m.provider;
+            try {
+                provider = ctx.modelRegistry.getProviderDisplayName(m.provider) || m.provider;
+            }
+            catch { }
+            models.set(model, { model, api: String(m.api ?? ""), provider });
+        }
+        return [...models.values()];
+    }
+    async function syncCatalog(b, client = b.client) {
+        if (!client || client.closed || b.disposed)
+            return;
+        const models = modelCatalog(b.ctx), key = JSON.stringify(models);
+        if (key === b.sentCatalog)
+            return;
+        try {
+            await client.request("set_model_catalog", { models }, 5000);
+            b.sentCatalog = key;
+        }
+        catch { }
     }
     /**
      * Leaves the project once another Pi has taken it over. Otherwise both would show its reports and start turns for them.
@@ -200,6 +263,7 @@ export default function piProjectsExtension(pi) {
                     client.close();
                     return;
                 }
+                await syncCatalog(b, client);
                 b.client = client;
                 b.sentPalette = undefined;
                 shareTheme(b);
@@ -773,6 +837,7 @@ export default function piProjectsExtension(pi) {
                 delete sections[name];
             return;
         }
+        await syncCatalog(b);
         await Promise.race([refresh(b, 1500), new Promise((resolve) => setTimeout(resolve, 1500))]);
         for (const message of b.notices.splice(0))
             pi.sendMessage(message, { triggerTurn: false });
@@ -791,7 +856,7 @@ export default function piProjectsExtension(pi) {
         // What cannot be read now is not gone: keep the value this conversation has, if it is this project's.
         const index = readMemoryIndex(paths);
         set(MEMORY, index === undefined ? recordedSection(ctx, MEMORY, b.projectId) : memorySection(paths.memory, index));
-        set(STATE, b.snapshot ? stateSection(b.snapshot, knownModels(ctx)) : recordedSection(ctx, STATE, b.projectId));
+        set(STATE, b.snapshot ? stateSection(b.snapshot, knownModels(ctx), outsideModels(ctx)) : recordedSection(ctx, STATE, b.projectId));
     });
     // Coordinator tools ------------------------------------------------------------------------------------------------------------------------------
     const TOOL_NAMES = [];
@@ -806,8 +871,9 @@ export default function piProjectsExtension(pi) {
                 let result;
                 try {
                     const body = { ...(prepare ? await prepare(params, ctx, _signal) : params) };
-                    // Only the dialog below may set this, never the model.
+                    // Only the dialogs below may set these, never the model.
                     delete body.confirmed;
+                    delete body.outsideConfirmed;
                     if (_signal?.aborted)
                         throw new Error("Cancelled before the request was sent. Nothing was done.");
                     result = await send(op, body).catch(async (error) => {
@@ -837,9 +903,14 @@ export default function piProjectsExtension(pi) {
             },
         });
     };
+    function knownModelObjects(ctx) {
+        return ctx.scopedModels.length ? ctx.scopedModels.map((s) => s.model) : ctx.modelRegistry.getAvailable();
+    }
     function knownModels(ctx) {
-        const models = ctx.scopedModels.length ? ctx.scopedModels.map((s) => s.model) : ctx.modelRegistry.getAvailable();
-        return [...new Set(models.map((m) => `${m.provider}/${m.id}`))].sort();
+        return [...new Set(knownModelObjects(ctx).map((m) => `${m.provider}/${m.id}`))].sort();
+    }
+    function outsideModels(ctx) {
+        return knownModelObjects(ctx).filter((m) => isOutsideApi(m.api)).map((m) => `${m.provider}/${m.id}`);
     }
     function checkModel(model, ctx) {
         if (!model)
@@ -1083,7 +1154,7 @@ export default function piProjectsExtension(pi) {
                     if (!picked)
                         return;
                     const next = choices.get(picked);
-                    await b.client.request("set_project", { defaultModel: next });
+                    await send("set_project", { defaultModel: next });
                     notify(ctx, next ? `Threads that do not name a model now use ${next}.` : "Threads that do not name a model now use Pi's default model.");
                     return;
                 }
@@ -1091,7 +1162,7 @@ export default function piProjectsExtension(pi) {
                 const value = ["default", "none"].includes(wanted.toLowerCase()) ? null : wanted;
                 if (value)
                     checkModel(value, ctx);
-                const { defaultModel } = await b.client.request("set_project", { defaultModel: value });
+                const { defaultModel } = await send("set_project", { defaultModel: value });
                 notify(ctx, defaultModel ? `Threads that do not name a model now use ${defaultModel}.` : "Threads that do not name a model now use Pi's default model.");
                 return;
             }

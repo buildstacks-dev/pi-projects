@@ -159,6 +159,8 @@ export class ThreadApp extends BaseApp {
             lines.push(...wrap(muted(model), width), row(muted(place), dim(spent), width));
         if (t.modelReason)
             lines.push(...clip(muted(oneLine(t.modelReason)), width, "", short ? 1 : 2));
+        if (t.outsideAgent)
+            lines.push(...clip(muted(`${t.outsideAgent} can't use project tools · live progress is not available`), width, "", short ? 1 : 2));
         if (this.detailed && this.stats) {
             const { tokens, context } = this.stats;
             const parts = [context?.percent != null ? `context ${Math.round(context.percent)}%` : "", tokens ? `in ${tokens.input ?? 0} · out ${tokens.output ?? 0} · cache ${tokens.cacheRead ?? 0}` : ""].filter(Boolean);
@@ -298,8 +300,11 @@ export class ThreadApp extends BaseApp {
         }
     }
     renderStream(width) {
-        if (!this.stream.length)
+        if (!this.stream.length) {
+            if (this.thread?.outsideAgent)
+                return [muted(`Live progress is not available for ${this.thread.outsideAgent} threads.`)];
             return [muted(this.thread?.state === "running" ? "Waiting for the next output…" : "Live output appears here while the thread runs.")];
+        }
         const max = this.expanded ? Infinity : OUTPUT_SHOWN;
         return this.stream.flatMap((s) => {
             if (s.kind === "tool") {
