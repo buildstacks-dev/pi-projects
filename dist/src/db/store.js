@@ -86,8 +86,9 @@ export class Store {
         this.events.push({ type, seq: Number(result.lastInsertRowid), threadId, runId, at, payload });
     }
     seq() { return Number(this.get("SELECT COALESCE(MAX(seq),0) AS n FROM events").n); }
-    eventsAfter(seq, limit = 2000) {
-        return this.all("SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT ?", seq, limit).map((r) => ({
+    /** Everything of these types, however long ago: a project can work for days while it is closed in Pi. */
+    eventsAfter(seq, types) {
+        return this.all(`SELECT * FROM events WHERE seq > ? AND type IN (${types.map(() => "?").join(",")}) ORDER BY seq`, seq, ...types).map((r) => ({
             type: r.type, seq: r.seq, threadId: r.thread_id, runId: r.run_id, at: r.created_at, payload: JSON.parse(r.payload_json),
         }));
     }

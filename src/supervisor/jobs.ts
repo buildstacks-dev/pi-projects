@@ -19,6 +19,8 @@ export class JobManager {
   private finished = new Map<string, string[]>();
   private batchTimers = new Map<string, NodeJS.Timeout>();
   private poll: NodeJS.Timeout;
+  private disposed = false;
+  private detached = false;
 
   constructor(private readonly core: Core, private readonly router: Router) {
     this.poll = setInterval(() => this.check(), core.timings.jobPollMs);
@@ -83,6 +85,7 @@ export class JobManager {
   }
 
   private finish(id: string, code: number | null, status: "exited" | "stopped" | "lost"): void {
+    if (this.detached) return; // The next supervisor finds the job gone and reports it.
     this.stopping.delete(id);
     this.store.tx(() => {
       const job = this.store.get("SELECT * FROM jobs WHERE id=?", id);
@@ -100,6 +103,7 @@ export class JobManager {
     const list = this.finished.get(threadId) ?? [];
     list.push(jobId);
     this.finished.set(threadId, list);
+    if (this.disposed) { this.flush(threadId); return; }
     if (this.batchTimers.has(threadId)) return;
     this.batchTimers.set(threadId, setTimeout(() => this.flush(threadId), this.core.timings.jobBatchMs));
   }
@@ -140,7 +144,10 @@ export class JobManager {
     for (const job of this.running()) if (!sameProcess(job.pid, job.pid_started_at)) this.finish(job.id, null, "lost");
   }
   dispose(): void {
+    this.disposed = true;
     clearInterval(this.poll);
     for (const threadId of [...this.batchTimers.keys()]) this.flush(threadId);
   }
+  /** The database is about to close. Running jobs go on without this process. */
+  detach(): void { this.detached = true; }
 }

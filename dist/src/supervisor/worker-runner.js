@@ -70,6 +70,7 @@ export class WorkerRunner {
     }
     runId(threadId) { return this.workers.get(threadId)?.runId ?? null; }
     activeCount() { return [...this.workers.values()].filter((w) => w.active).length; }
+    activeThreads() { return [...this.workers.values()].filter((w) => w.active).map((w) => w.threadId).sort(); }
     /** Waiting for the user or for the screen, so it is not using a model and need not hold up other threads. */
     paused(w) {
         return this.screen.isWaiting(w.threadId) || this.store.pendingDecisions(w.threadId).some((d) => d.source === "rpc_ui");

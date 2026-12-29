@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { stateSection } from "../../extensions/policy.js";
-import { alive, type Ask, type Say, coordinator, register, until, world } from "./helpers.js";
+import { alive, type Ask, type Say, coordinator, register, until, updatePlugin, world } from "./helpers.js";
 
 const done: Say = { text: "ok" };
 const call = (name: string, args: unknown = {}): Say => ({ tools: [{ name, args }] });
@@ -9,7 +9,7 @@ const worker = (ask: Ask): Say => (ask.lastRole === "tool" ? done : call("post_u
 
 describe("project progress", { concurrency: 3 }, () => {
 test("the coordinator's progress list persists, validates links and stays compact in its state", async () => {
-  const w = await world(worker);
+  const w = await world(worker, { plugin: true });
   try {
     assert.deepEqual((await w.snapshot()).progress.items, []);
     const id = await w.start("Build progress");
@@ -43,7 +43,7 @@ test("the coordinator's progress list persists, validates links and stays compac
     await w.reconnect();
     assert.equal((await w.snapshot()).progress.items.length, 3);
     const old = w.supervisorPid();
-    await w.reconnect({ installed: "9.9.9" });
+    updatePlugin(w);
     await until("the old supervisor to exit", () => !alive(old));
     await w.reconnect();
     assert.notEqual(w.supervisorPid(), old);

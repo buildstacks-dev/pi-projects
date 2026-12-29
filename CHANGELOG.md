@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `/project close` now only leaves the project: running threads finish, queued threads start and background jobs continue. The next `/project open` shows each report, question and failure from that time once, however long it was. The new `/project stop` ends threads, jobs and the supervisor, after listing what it ends and asking. Threads it takes out of the queue keep their messages and do not start by themselves later. `/project archive` still stops everything.
+- Plugin updates take effect without interrupting threads. The supervisor notices changed code even when the version is the same, lets running turns finish, keeps new turns and messages in the queue, and hands over to the new version, also when no Pi is open. Pi and the panes show what a pending restart waits for, and `/project restart` interrupts those turns if you choose to. An update that cannot start is reported and leaves the running supervisor and the queue in place.
+- Two supervisors can no longer run for one project when several start at the same moment after a crash.
+- A supervisor with only resting workers now ends by itself after 10 minutes. Before, a resting worker kept it running.
+- Requests and messages sent while the supervisor restarts are sent again once it is back, instead of failing.
+
 - `/project open` now resumes the coordinator's last conversation, with its transcript on screen and in context, instead of attaching the project to a new, empty one. This also holds after `/project close` and `/project archive`. `/new` in an open project starts an empty conversation that keeps the project, and later opens resume that one; `/fork`, and `/resume` to an earlier conversation of the project, take it along too. A conversation you leave this way stays saved, and you are told how to return to it.
 - If the last conversation is missing, damaged, from another folder or still open in another Pi, the project opens in the current conversation or a new one and says why. Two Pi processes no longer get the same conversation, a cancelled or failed switch leaves the project as it was, and a Pi whose project was taken over leaves it, so reports and wakes no longer come in both.
 

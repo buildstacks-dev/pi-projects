@@ -1,0 +1,315 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { projectPaths } from "../config/paths.js";
+import { readLock } from "../protocol/launch.js";
+import { alive, type Ask, coordinator, type Host, register, type Say, sleep, until, updatePlugin, type World, type WorldOptions, world } from "./helpers.js";
+
+const done: Say = { text: "ok" };
+const call = (name: string, args: unknown = {}): Say => ({ tools: [{ name, args }] });
+/** A turn that lasts until the test creates the file "go" in the project folder. */
+const WAIT = "while [ ! -f go ]; do sleep 0.05; done; echo went";
+const respond = (ask: Ask): Say => {
+  if (ask.thread === "coordinator") return done;
+  if (ask.lastRole === "tool") return ask.last.includes("went") ? call("post_update", { text: `Long turn done in ${ask.thread}` }) : done;
+  if (ask.last.includes("Long")) return call("bash", { command: WAIT });
+  if (ask.last.includes("Serve")) return call("start_job", { command: "sleep 60", description: "Server" });
+  if (ask.last.includes("Question")) return call("request_decision", { question: "Which color?" });
+  return call("post_update", { text: `Report from ${ask.thread}` });
+};
+const go = (w: World) => writeFileSync(path.join(w.workspace, "go"), "");
+const log = (w: World) => readFileSync(projectPaths(w.projectsRoot, w.projectId).log, "utf8");
+const starts = (w: World) => log(w).match(/supervisor \S+ started/g)?.length ?? 0;
+const gone = (pid: number) => until("the old supervisor to exit", () => !alive(pid));
+/** The supervisor that took over. */
+const next = (w: World, old: number) => until("the next supervisor", () => { const pid = w.supervisorPid(); return pid !== old && alive(pid) ? pid : 0; });
+const pending = (w: World) => until("the pending restart", async () => (await w.snapshot()).restart);
+const working = (w: World, count = 1) => until("the long turn", () => w.asks.filter((a) => a.last.includes("Long")).length >= count);
+const state = (w: World, id: string) => w.store((s) => s.threadRow(id)!.state as string);
+/** Watches the ledger without connecting, for when nobody is connected. */
+const rests = (w: World, id: string, wanted: string) => until(`${id} to be ${wanted}`, () => state(w, id) === wanted);
+const interrupted = (w: World) => w.store((s) => s.get("SELECT COUNT(*) AS n FROM runs WHERE status IN ('interrupted','aborted')")!.n);
+async function withWorld(options: WorldOptions, run: (w: World) => Promise<void>) {
+  const w = await world(respond, { plugin: true, ...options });
+  try { await run(w); } finally { go(w); await w.close(); }
+}
+
+describe("updates", { concurrency: 4 }, () => {
+test("changed code with the same version restarts the supervisor and keeps jobs; a touched file or an old Pi does not", () => withWorld({}, async (w) => {
+  const id = await w.start("Serve");
+  await w.state(id, "idle");
+  const old = w.supervisorPid(), job = w.store((s) => s.get("SELECT pid FROM jobs")!.pid) as number;
+  const file = path.join(w.plugin!, "dist/src/protocol/palette.js"), before = readFileSync(file);
+  utimesSync(file, new Date(), new Date());
+  for (const said of [{ version: "0.0.1", installed: "0.0.1" }, { installed: "9.9.9" }]) await w.reconnect(said);
+  await sleep(1200);
+  assert.equal(w.supervisorPid(), old);
+  assert.equal((await w.snapshot()).restart, null);
+
+  updatePlugin(w);
+  const pid = await next(w, old);
+  await gone(old);
+  assert.ok(alive(job), "the job keeps running");
+  // The old Pi comes back again and again, and the new supervisor stays.
+  for (let i = 0; i < 3; i++) { await w.reconnect({ version: "0.0.1", installed: "0.0.1" }); await sleep(400); }
+  assert.equal(w.supervisorPid(), pid);
+  assert.equal(starts(w), 2);
+  assert.equal((await w.snapshot()).jobs.length, 1);
+  await w.client.request("stop_job", { jobId: "J001" });
+  await until("the job to stop", () => !alive(job));
+
+  // An update that is taken back before the restart needs none.
+  const long = await w.start("Long");
+  await working(w);
+  const now = readFileSync(file);
+  writeFileSync(file, Buffer.concat([before, Buffer.from("\n// other")]));
+  await pending(w);
+  writeFileSync(file, now);
+  await until("the restart to be dropped", async () => !(await w.snapshot()).restart);
+  go(w);
+  await w.state(long, "idle");
+  await sleep(600);
+  assert.equal(w.supervisorPid(), pid);
+}));
+
+test("a running turn finishes, and queued messages and threads run after the restart", () => withWorld({}, async (w) => {
+  await w.client.request("set_project", { maxConcurrentWorkers: 4 });
+  const long = await w.start("Long");
+  await working(w);
+  const old = w.supervisorPid();
+  updatePlugin(w);
+  const second = await w.start("Second");
+  await w.client.request("reply_thread", { threadId: long, text: "One more thing" });
+  assert.deepEqual((await pending(w)).holding, [long]);
+  await sleep(1000);
+  assert.equal(w.supervisorPid(), old, "it waits for the turn");
+  assert.deepEqual([state(w, long), state(w, second)], ["running", "queued"]);
+  assert.ok(!w.asks.some((a) => a.thread === second || a.all.includes("One more thing")), "nothing new starts");
+  go(w);
+  await next(w, old);
+  await gone(old);
+  await w.reconnect();
+  await w.state(second, "idle");
+  await until("the held message", () => w.asks.some((a) => a.thread === long && a.last.includes("One more thing")));
+  await w.state(long, "idle");
+  assert.equal(interrupted(w), 0);
+  assert.equal(w.asks.filter((a) => a.lastRole === "user" && a.last.includes("One more thing")).length, 1);
+  assert.equal(starts(w), 2);
+}));
+
+test("queued work brings up the new supervisor when no Pi is connected, and an idle project just ends", () => withWorld({}, async (w) => {
+  const long = await w.start("Long");
+  await working(w);
+  const second = await w.start("Second", { dependsOn: [] });
+  const old = w.supervisorPid();
+  updatePlugin(w);
+  await pending(w);
+  await w.client.request("reply_thread", { threadId: long, text: "Then this" });
+  w.client.close();
+  go(w);
+  const pid = await next(w, old);
+  await rests(w, second, "idle");
+  await rests(w, long, "idle");
+  assert.equal(interrupted(w), 0);
+  await sleep(1000);
+  assert.deepEqual([w.supervisorPid(), starts(w)], [pid, 2], "it restarts once");
+  // Nothing is left to do, so the next update needs no successor.
+  updatePlugin(w);
+  await gone(pid);
+  await sleep(1000);
+  assert.equal(readLock(w.projectsRoot, w.projectId), undefined);
+  assert.equal(starts(w), 2);
+}));
+
+test("a turn that waits for permission holds the restart until the user answers or interrupts it", () => withWorld({
+  setup: ({ agentDir }) => { mkdirSync(path.join(agentDir, "extensions")); writeFileSync(path.join(agentDir, "extensions", "gate.js"), `export default (pi) => pi.on("tool_call", async (e, ctx) => {
+    if (e.toolName === "bash" && !(await ctx.ui.confirm("Run it?", e.input.command))) return { block: true, reason: "no" };
+  });`); },
+}, async (w) => {
+  register(w);
+  let agree = false;
+  const host = await coordinator(w, { answer: (r) => (/Restart now/.test(r.title) ? agree : undefined) });
+  try {
+    await host.send("/project open Test");
+    await host.send("/newtask Long");
+    await until("the permission question", () => state(w, "T01") === "waiting_user");
+    const old = w.supervisorPid();
+    updatePlugin(w);
+    await until("the notice", () => host.notices.some((n) => /restarts when these turns have ended: T01 \(needs the user\)[\s\S]*\/project restart/.test(n)));
+    await host.send("/newtask Short");
+    await host.send("/project status");
+    assert.match(host.notices.at(-1)!, /Update: .*T01/);
+    await sleep(800);
+    await host.send("/project restart");
+    assert.match(host.dialogs.at(-1).message, /Interrupts T01 · Long/);
+    assert.deepEqual([w.supervisorPid(), state(w, "T01"), state(w, "T02")], [old, "waiting_user", "queued"], "a no changes nothing");
+    agree = true;
+    await host.send("/project restart");
+    await next(w, old);
+    await rests(w, "T02", "idle");
+    assert.equal(state(w, "T01"), "interrupted");
+    await until("the report from after the restart", async () => (await host.entries("pi-projects-report")).some((e) => e.data.threadId === "T02"));
+    assert.equal((await host.entries("pi-projects-report")).filter((e) => e.data.kind === "interrupted").length, 1);
+  } finally { await host.close(); }
+}));
+
+test("an update that does not start is reported, keeps queued work, and is replaced by one that does", () => withWorld({}, async (w) => {
+  const old = w.supervisorPid();
+  const file = path.join(w.plugin!, "dist/src/supervisor/router.js"), good = readFileSync(file, "utf8");
+  writeFileSync(file, `${good}\nthis is not JavaScript`);
+  await pending(w);
+  const id = await w.start("Kept");
+  const { problem } = await until("the problem", async () => { const { restart } = await w.snapshot(); return restart?.problem ? restart : undefined; });
+  assert.match(problem!, /The updated plugin does not start: SyntaxError/);
+  assert.deepEqual([w.supervisorPid(), state(w, id)], [old, "queued"]);
+
+  // This one loads, but cannot run.
+  writeFileSync(file, `${good}\n// fixed`);
+  const daemon = path.join(w.plugin!, "dist/src/supervisor/daemon.js"), runs = readFileSync(daemon, "utf8");
+  writeFileSync(daemon, runs.replace("async start() {", "async start() { throw new Error('no luck today');"));
+  assert.notEqual(readFileSync(daemon, "utf8"), runs);
+  await until("the clear message", () => /The updated supervisor did not start \(no luck today\)\. Queued work is kept/.test(log(w)), 30_000);
+  assert.equal(state(w, id), "queued");
+  writeFileSync(daemon, runs);
+  await w.reconnect();
+  await w.state(id, "idle");
+}));
+
+test("many supervisors started at once leave one, also after a crash", () => withWorld({}, async (w) => {
+  const crashed = w.supervisorPid();
+  process.kill(crashed, "SIGKILL");
+  await gone(crashed);
+  assert.equal(readLock(w.projectsRoot, w.projectId)?.pid, crashed, "a stale lock is left");
+  const script = path.join(w.plugin!, "dist/bin/pi-project-supervisor.js");
+  const children = Array.from({ length: 8 }, () => spawn(process.execPath, [script, "--project", w.projectId, "--projects-root", w.projectsRoot, "--agent-dir", w.agentDir],
+    { stdio: "ignore", env: { ...process.env, ...w.launch.env, PI_BIN: w.launch.piBin, PI_HOST_NODE_MODULES: w.launch.hostModules } }));
+  await until("all but one to give up", () => children.filter((c) => c.exitCode === null).length === 1);
+  await sleep(500);
+  const left = children.filter((c) => c.exitCode === null);
+  assert.equal(left.length, 1);
+  assert.equal(w.supervisorPid(), left[0]!.pid);
+  await w.reconnect();
+  assert.equal((await w.snapshot()).project.name, "Test");
+}));
+
+/** The last version without update detection. CI has no history, so this runs only where the commit is present. */
+const LEGACY = "48b75a09e50c094a62cf3f0467fc029b33e4551a";
+const root = fileURLToPath(new URL("../../../", import.meta.url));
+const hasLegacy = (() => { try { execFileSync("git", ["cat-file", "-e", `${LEGACY}^{commit}`], { cwd: root, stdio: "ignore" }); return true; } catch { return false; } })();
+test("a supervisor from before this feature is replaced between turns, and its project opens", { skip: !hasLegacy && "needs the repository's history" }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "pi-projects-legacy-"));
+  let host: Host | undefined, w: World | undefined;
+  try {
+    execFileSync("tar", ["-x", "-C", dir], { input: execFileSync("git", ["archive", LEGACY, "dist"], { cwd: root, maxBuffer: 1 << 28 }) });
+    w = await world(respond, { plugin: path.join(dir, "dist") });
+    register(w);
+    await w.start("Long");
+    await working(w);
+    const old = w.supervisorPid();
+    w.client.close();
+    rmSync(path.join(w.plugin!, "dist"), { recursive: true });
+    cpSync(path.join(root, "dist"), path.join(w.plugin!, "dist"), { recursive: true });
+    host = await coordinator(w);
+    await host.send("/project open Test");
+    await sleep(1000);
+    assert.deepEqual([w.supervisorPid(), state(w, "T01")], [old, "running"], "it is not interrupted");
+    go(w);
+    await next(w, old);
+    await host.send("/newtask Short");
+    await rests(w, "T02", "idle");
+    assert.equal(interrupted(w), 0);
+    await until("both reports", async () => (await host!.entries("pi-projects-report")).length === 2);
+    const pid = w.supervisorPid();
+    await sleep(1000);
+    assert.equal(w.supervisorPid(), pid);
+  } finally { if (w) go(w); await host?.close(); await w?.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+});
+
+describe("close and stop", { concurrency: 4 }, () => {
+const withHost = async (run: (w: World, start: () => Promise<Host>) => Promise<void>) => {
+  const w = await world(respond), hosts: Host[] = [];
+  register(w);
+  try { await run(w, async () => { const h = await coordinator(w); hosts.push(h); return h; }); } finally { go(w); for (const h of hosts) await h.close(); await w.close(); }
+};
+test("closing leaves the work running, and opening shows each result once", () => withHost(async (w, start) => {
+  const host = await start();
+  await host.send("/project open Test");
+  await host.say("Remember the blue door");
+  await w.client.request("set_project", { maxConcurrentWorkers: 1 });
+  await host.send("/newtask Short");
+  await until("the first report", async () => (await host.entries("pi-projects-report")).length === 1);
+  await host.send("/newtask Serve");
+  await rests(w, "T02", "idle");
+  await host.send("/newtask Long");
+  await working(w);
+  await host.send("/newtask Another");
+  await host.send("/newtask Question");
+  const pid = w.supervisorPid(), dialogs = host.dialogs.length;
+  await host.send("/project close");
+  assert.equal(host.dialogs.length, dialogs, "closing interrupts nothing, so it does not ask");
+  assert.match(host.notices.at(-1)!, /Test is closed here\. 1 running thread, 2 queued threads, 1 background job go on/);
+  w.client.close();
+  await host.say("something else");
+  go(w);
+  await rests(w, "T04", "idle");
+  await rests(w, "T05", "waiting_user");
+  await sleep(500);
+  assert.equal(w.supervisorPid(), pid);
+  assert.deepEqual([interrupted(w), state(w, "T05")], [0, "waiting_user"], "the question waits");
+  assert.equal((await host.entries("pi-projects-report")).filter((e) => ["T03", "T04", "T05"].includes(e.data.threadId)).length, 0);
+  const cards = async (h: Host) => (await h.entries("pi-projects-report")).map((e) => `${e.data.threadId} ${e.data.kind}`).sort();
+  const all = ["T01 update", "T02 update", "T03 update", "T04 update", "T05 decision"];
+  await host.send("/project open Test");
+  await until("what happened meanwhile", async () => (await cards(host)).length >= all.length);
+  for (let i = 0; i < 2; i++) { await host.send("/project close"); await host.send("/project open Test"); }
+  await sleep(500);
+  assert.deepEqual(await cards(host), all);
+}));
+
+test("stop names what it ends and asks; nothing starts again by itself", () => withHost(async (w, start) => {
+  const host = await start();
+  await host.send("/project open Test");
+  await w.client.request("set_project", { maxConcurrentWorkers: 1 });
+  await host.send("/newtask Serve");
+  await rests(w, "T01", "idle");
+  await host.send("/newtask Long");
+  await working(w);
+  await host.send("/newtask Another");
+  await host.send("/project close");
+  await host.send("/project open Test");
+  const pid = w.supervisorPid(), job = w.store((s) => s.get("SELECT pid FROM jobs")!.pid) as number;
+  await host.send("/project stop");
+  assert.match(host.dialogs.at(-1).message, /Interrupts T02 · Long\nTakes T03 · Another out of the queue\nStops job J001 · Server \(T01\)/);
+  await gone(pid);
+  assert.ok(!alive(job));
+  assert.deepEqual([state(w, "T02"), state(w, "T03")], ["interrupted", "stopped"]);
+  await host.send("/project open Test");
+  await sleep(600);
+  assert.equal(state(w, "T03"), "stopped");
+  assert.equal((await host.entries("pi-projects-report")).filter((e) => e.data.kind === "interrupted").length, 1);
+  await host.send("/retry T03");
+  await rests(w, "T03", "idle");
+  assert.ok(w.asks.some((a) => a.thread === "T03" && a.last.includes("Another")), "the thread still has its task");
+}));
+
+test("a closed project's supervisor ends by itself when nothing is left to do", async () => {
+  const w = await world(respond, { timings: { idleExitMs: 400 } });
+  try {
+    const id = await w.start("Long");
+    await working(w);
+    const pid = w.supervisorPid();
+    w.client.close();
+    await sleep(1200);
+    assert.ok(alive(pid), "a running turn keeps it");
+    go(w);
+    await rests(w, id, "idle");
+    await gone(pid);
+    assert.ok(!existsSync(projectPaths(w.projectsRoot, w.projectId).lock));
+  } finally { go(w); await w.close(); }
+});
+});

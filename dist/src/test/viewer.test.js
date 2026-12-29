@@ -7,7 +7,7 @@ import { readLock } from "../protocol/launch.js";
 import { OverviewApp } from "../viewer/overview-app.js";
 import { throttle } from "../viewer/render-throttle.js";
 import { ThreadApp } from "../viewer/thread-app.js";
-import { sleep, until, world } from "./helpers.js";
+import { sleep, until, updatePlugin, world } from "./helpers.js";
 const done = { text: "ok" };
 const call = (name, args = {}) => ({ tools: [{ name, args }] });
 const ENTER = "\r", ESC = "\u001b", DOWN = "\u001b[B", TAB = "\t";
@@ -70,6 +70,26 @@ describe("viewer", { concurrency: 4 }, () => {
         finally {
             v.app.quit();
             again?.app.quit();
+            await w.close();
+        }
+    });
+    test("both panes say that a restart is pending and which turn it waits for", async () => {
+        const w = await world((ask) => (ask.lastRole === "tool" ? done : call("bash", { command: "while [ ! -f go ]; do sleep 0.05; done" })), { plugin: true });
+        const id = await w.start("Long"), panes = [open(w), open(w, id)];
+        try {
+            await Promise.all(panes.map((v) => v.shows(/Long/)));
+            await until("the turn", () => w.asks.length === 1);
+            updatePlugin(w);
+            for (const v of panes)
+                await v.shows(/Pi Projects was updated\.[\s\S]*restarts\s+when these[\s\S]*T01/);
+            writeFileSync(path.join(w.workspace, "go"), "");
+            await until("the restart", () => panes.every((v) => !/was updated|Reconnecting/.test(v.screen())));
+            await panes[0].shows(/Idle {2}1/);
+        }
+        finally {
+            for (const v of panes)
+                v.app.quit();
+            writeFileSync(path.join(w.workspace, "go"), "");
             await w.close();
         }
     });

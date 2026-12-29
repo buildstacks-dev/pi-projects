@@ -500,7 +500,7 @@ test("a data folder inside a repository stays out of Git", async () => {
   await w.close();
 });
 
-test("closing waits until the supervisor has gone, so the project can be opened again at once", async () => {
+test("stopping waits until the supervisor has gone, so the project can be opened again at once", async () => {
   const w = await world(() => done);
   register(w);
   const host = await coordinator(w);
@@ -508,7 +508,7 @@ test("closing waits until the supervisor has gone, so the project can be opened 
     for (let i = 0; i < 2; i++) {
       await host.send("/project open Test");
       assert.match(host.notices.at(-1)!, /Project Test is open/);
-      await host.send("/project close");
+      await host.send("/project stop");
       assert.equal(readLock(w.projectsRoot, w.projectId), undefined);
     }
   } finally { await host.close(); await w.close(); }

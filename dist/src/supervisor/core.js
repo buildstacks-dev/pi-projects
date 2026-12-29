@@ -4,7 +4,7 @@ import path from "node:path";
 import { realOrSelf } from "../config/paths.js";
 import { WireError } from "../protocol/wire.js";
 export const DEFAULT_TIMINGS = {
-    watchdogMs: 5 * 60_000, idleExitMs: 10 * 60_000, stopGraceMs: 5000, jobPollMs: 1000, jobBatchMs: 2000, stopKillMs: 3000,
+    watchdogMs: 5 * 60_000, idleExitMs: 10 * 60_000, stopGraceMs: 5000, jobPollMs: 1000, jobBatchMs: 2000, stopKillMs: 3000, updateSettleMs: 3000,
 };
 /** Only a private directory directly under a temp root, never the root itself. Bind approval to the directory, not just its name. */
 export function scratchIdentity(cwd) {

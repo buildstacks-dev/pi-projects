@@ -1,6 +1,7 @@
 import { closeSync, chmodSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
 import { createServer, connect } from "node:net";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { ensureProjectDirs, projectPaths } from "../config/paths.js";
 import { pidAlive } from "../db/index-db.js";
 import { Store } from "../db/store.js";
@@ -15,18 +16,21 @@ import { JobManager } from "./jobs.js";
 import { listMemory, readMemoryIndex, retireMemory, updateMemory } from "./memory.js";
 import { LEVELS, modelName, Router, text } from "./router.js";
 import { Scheduler } from "./scheduler.js";
+import { UpdateWatch } from "./update-watch.js";
 import { killGroup, Logger, pidStartedAt, sameProcess } from "./util.js";
 import { WorkerRunner } from "./worker-runner.js";
 import { LogWriter } from "./log-writer.js";
 import { parseAction, WorktreeManager } from "./worktree-manager.js";
 const COORDINATOR_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "record_chat_message", "start_task", "route_message", "reply_thread",
     "answer_decision", "decision_text", "stop_task", "retry_task", "set_thread_model", "resolve_task", "inspect_task", "list_tasks", "list_messages", "stop_job", "job_output",
-    "attach_context", "pin_artifact", "update_memory", "retire_memory", "update_progress", "open_rex_view", "close_overview", "close_viewers", "ack_events", "ack_wakes", "set_palette", "set_project", "shutdown", "check_worktree", "init_repo", "finish_worktree", "write_logs"]);
+    "attach_context", "pin_artifact", "update_memory", "retire_memory", "update_progress", "open_rex_view", "close_overview", "close_viewers", "ack_events", "ack_wakes", "set_palette", "set_project", "shutdown", "restart_now", "check_worktree", "init_repo", "finish_worktree", "write_logs"]);
 const WORKER_OPS = new Set(["worker_checklist", "worker_post", "worker_decision", "worker_react", "worker_list_peers", "worker_peer_send",
     "worker_publish_artifact", "worker_resolve", "worker_no_reply", "worker_close_decision", "worker_update_memory", "worker_retire_memory", "worker_start_job", "worker_list_jobs",
     "worker_job_output", "worker_stop_job", "worker_dialog", "worker_unshowable", "worker_screen", "get_worker_context"]);
 const READ_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "inspect_task", "list_tasks", "list_messages", "job_output", "worker_list_peers",
-    "worker_list_jobs", "worker_job_output", "worker_dialog", "worker_screen", "get_worker_context", "open_rex_view", "close_overview", "close_viewers", "ack_events", "set_palette", "shutdown", "check_worktree", "init_repo", "write_logs"]);
+    "worker_list_jobs", "worker_job_output", "worker_dialog", "worker_screen", "get_worker_context", "open_rex_view", "close_overview", "close_viewers", "ack_events", "set_palette", "shutdown", "restart_now", "check_worktree", "init_repo", "write_logs"]);
+/** What a coordinator that was away has to hear about. The rest is in the snapshot. */
+const MISSED = ["worker_update", "decision_requested", "decision_text_reply", "thread_state_changed", "thread_reopened", "thread_resolved", "worktree_finished", "peer_message"];
 export class Daemon {
     options;
     paths;
@@ -43,15 +47,24 @@ export class Daemon {
     server;
     clients = new Set();
     idleSince = Date.now();
-    restartWhenIdle = false;
+    updates;
+    /** Held by the operating system for as long as this process lives, so it cannot be left behind or taken twice. */
+    guard;
+    /** Requests being carried out, apart from the workers', which may wait for the user. */
+    requests = 0;
+    /** The user ends the project's work. */
+    ending = false;
+    replacing = false;
     idleTimer;
     closing;
+    /** `successor`: this supervisor made way for an update, and there is work or someone waiting for the next one. */
     onClosed;
     constructor(options) {
         this.options = options;
         this.paths = projectPaths(options.projectsRoot, options.projectId);
         this.log = new Logger(this.paths.log);
         this.timings = { ...DEFAULT_TIMINGS, ...options.timings };
+        this.updates = new UpdateWatch(options.build, this.timings.updateSettleMs);
     }
     // Startup ------------------------------------------------------------------------------------------------------------------------
     async start() {
@@ -67,6 +80,7 @@ export class Daemon {
                 ephemeral: (threadId, frame) => this.ephemeral(threadId, frame),
                 hasDetailedViewer: (threadId) => [...this.clients].some((c) => c.detailed.has(threadId)),
                 wake: () => this.scheduler?.wake(),
+                held: () => this.held(),
                 prepareFolder: async (threadId) => { await this.worktrees.ready(threadId); return this.worktrees.workerEnv(threadId); },
             };
             this.router = new Router(core);
@@ -93,10 +107,21 @@ export class Daemon {
         }
         this.worktrees.resume();
         this.scheduler.wake();
-        this.idleTimer = setInterval(() => this.checkIdle(), Math.min(5000, Math.max(50, this.timings.idleExitMs / 4)));
+        this.idleTimer = setInterval(() => this.checkIdle(), Math.max(50, Math.min(2000, this.timings.idleExitMs / 4, this.timings.updateSettleMs / 2)));
         this.log.write(`supervisor ${VERSION} started, pid ${process.pid}`);
     }
     lock() {
+        // The file below says who serves the project, and earlier versions know only that. But two processes can both find it stale,
+        // and the second one would remove the lock the first has just made. This one cannot be stale.
+        const guard = new DatabaseSync(path.join(this.paths.run, "supervisor.guard"));
+        try {
+            guard.exec("BEGIN EXCLUSIVE");
+        }
+        catch {
+            guard.close();
+            throw new Error("Supervisor already running");
+        }
+        this.guard = guard;
         const record = JSON.stringify({ pid: process.pid, pidStartedAt: pidStartedAt(process.pid), startedAt: Date.now(), version: VERSION, protocol: PROTOCOL, socketPath: this.paths.socket });
         for (let attempt = 0; attempt < 2; attempt++) {
             try {
@@ -130,6 +155,8 @@ export class Daemon {
                 rmSync(this.paths.lock, { force: true });
         }
         catch { }
+        this.guard?.close();
+        this.guard = undefined;
     }
     async clearStaleSocket() {
         const file = this.paths.socket;
@@ -215,7 +242,12 @@ export class Daemon {
         const { v, op, reqId, ...body } = request;
         const reply = (record) => { if (!client.socket.destroyed)
             client.socket.write(JSON.stringify({ v: PROTOCOL, type: "response", reqId, ...record }) + "\n"); };
+        const counted = client.role !== "worker" && op !== "shutdown" && op !== "restart_now";
+        if (counted)
+            this.requests++;
         try {
+            if (this.closing)
+                throw new WireError("RESTARTING", "The project supervisor is closing or restarting. Nothing was done. Try again in a moment.");
             if (typeof reqId !== "string" || typeof op !== "string")
                 throw new WireError("BAD_REQUEST", "op and reqId are required");
             if (v !== PROTOCOL)
@@ -235,6 +267,10 @@ export class Daemon {
             if (wire.code === "INTERNAL_ERROR")
                 this.log.write(`${op}: ${error.stack}`);
             reply({ ok: false, error: { code: wire.code, message: wire.message, data: wire.data } });
+        }
+        finally {
+            if (counted)
+                this.requests--;
         }
     }
     hello(client, body) {
@@ -258,16 +294,12 @@ export class Daemon {
         if (body.role === "coordinator") {
             this.rex.setCoordinator(body.rexBin || this.options.rexBin, body.rexBlock || undefined);
             this.store.tx(() => this.store.setState("coordinator_trusted", body.projectTrusted ? "1" : "0"));
-            // Not `version`: a client started before an update keeps its old one, and restarting for it would never end.
-            if (body.installed && body.installed !== VERSION) {
-                this.restartWhenIdle = true;
-                setImmediate(() => this.checkIdle());
-            }
         }
         else
             this.rex.attached(client.scope, client.rexBlock);
         const after = body.role === "coordinator" ? Number(body.afterSeq ?? this.store.state("coordinator_seq") ?? 0) : body.afterSeq;
-        return { version: VERSION, protocol: PROTOCOL, snapshot: this.snapshot(), ...(body.role === "viewer" ? { palette: this.palette() } : {}), missed: after === undefined ? [] : this.store.eventsAfter(Number(after)) };
+        // `build` also says that this supervisor notices updates itself. What a client reports about versions never restarts it.
+        return { version: VERSION, protocol: PROTOCOL, build: this.options.build ?? VERSION, snapshot: this.snapshot(), ...(body.role === "viewer" ? { palette: this.palette() } : {}), missed: after === undefined ? [] : this.store.eventsAfter(Number(after), MISSED) };
     }
     broadcast(events) {
         const frames = events.map((event) => JSON.stringify({ v: PROTOCOL, ...event }) + "\n").join("");
@@ -307,6 +339,7 @@ export class Daemon {
             jobs: this.jobs.running().map((j) => store.jobView(j)), deliveries: store.deliveryViews(), memory: listMemory(this.paths),
             pendingWakes: store.pendingWakes(), progress: store.progress(),
             rexAvailable: this.rex.available, coordinatorAttached: [...this.clients].some((c) => c.role === "coordinator"),
+            restart: this.updates.pending ? { holding: this.runner.activeThreads(), problem: this.updates.problem } : null,
         };
     }
     detail(threadId, limit = 200) {
@@ -532,10 +565,26 @@ export class Daemon {
                 const running = this.jobs.running();
                 if (running.length && !b.stopJobs)
                     throw new WireError("JOBS_RUNNING", `${running.length} background job(s) are still running`, running.map((j) => ({ id: j.id, description: j.description, threadId: j.thread_id })));
+                this.ending = true;
+                this.scheduler.dispose();
                 return Promise.all(running.map((j) => this.jobs.stop(j.id))).then(() => {
                     // Viewers have nothing left to show once the user closes the project, so their panes close too.
                     this.closeViewers();
-                    setTimeout(() => void this.close("closed by the user"), 50);
+                    setTimeout(() => void this.close("stopped by the user"), 50);
+                    return {};
+                });
+            }
+            case "restart_now": {
+                if (role !== "coordinator")
+                    throw new WireError("BAD_REQUEST", "Use /project restart in Pi");
+                this.held();
+                if (!this.updates.pending)
+                    throw new WireError("BAD_REQUEST", "No restart is pending");
+                if (!this.updates.complete)
+                    throw new WireError("BAD_REQUEST", "The plugin's files are still changing. Try again in a few seconds.");
+                return this.replace(true).then((done) => {
+                    if (!done)
+                        throw new WireError("BAD_REQUEST", this.updates.problem ?? "The supervisor is already restarting, or the plugin's files changed again. Try again in a few seconds.");
                     return {};
                 });
             }
@@ -742,17 +791,62 @@ export class Daemon {
             });
     }
     // Shutdown ------------------------------------------------------------------------------------------------------------------------------
+    /** Someone is connected, or there is work that has to go on without anyone. A worker that rests between turns is neither. */
+    wanted() {
+        return [...this.clients].some((c) => c.role !== "worker") || this.jobs.running().length > 0
+            || !!this.store.get("SELECT 1 AS x FROM threads t WHERE state='queued' AND EXISTS (SELECT 1 FROM deliveries d WHERE d.thread_id=t.id AND d.status='queued')");
+    }
+    held() {
+        if (this.updates.look()) {
+            this.log.write(this.updates.pending ? "the plugin's code changed on disk; restarting when no turn is running" : "the plugin's code is back to what is running; no restart needed");
+            this.announceUpdate();
+            if (!this.updates.pending)
+                this.scheduler.wake();
+        }
+        return this.updates.pending;
+    }
+    /** Makes clients fetch the snapshot again. */
+    announceUpdate() { this.store.tx(() => this.store.emit("supervisor_update", null, { pending: this.updates.pending, problem: this.updates.problem })); }
+    /** Makes way for the updated code. `now` interrupts turns, which only the user may ask for. Returns whether it is happening. */
+    async replace(now) {
+        if (this.replacing || this.closing || this.ending)
+            return false;
+        this.replacing = true;
+        try {
+            const before = this.updates.problem;
+            const works = await this.updates.works(this.options.script, now);
+            if (this.updates.problem !== before) {
+                if (this.updates.problem)
+                    this.log.write(this.updates.problem);
+                this.announceUpdate();
+            }
+            // A Pi can have ended the project meanwhile, or an extension can have started a turn by itself.
+            if (!works || this.closing || this.ending || (!now && (this.runner.activeCount() > 0 || this.worktrees.busy)))
+                return false;
+            this.scheduler.dispose();
+            const successor = this.wanted();
+            // The reply to the user's request goes out first.
+            if (now)
+                setTimeout(() => void this.close("restarting for an update, as the user asked", successor), 50);
+            else
+                void this.close("restarting for an update", successor);
+            return true;
+        }
+        finally {
+            this.replacing = false;
+        }
+    }
     checkIdle() {
-        if (this.closing || this.runner.activeCount() > 0 || this.worktrees.busy) {
+        if (this.closing)
+            return;
+        const held = this.held(); // Also while a turn runs, so that the user sees soon what the restart waits for.
+        if (this.runner.activeCount() > 0 || this.worktrees.busy) {
             this.idleSince = Date.now();
             return;
         }
-        if (this.restartWhenIdle) {
-            void this.close("restarting for a new version");
-            return;
-        }
-        const queued = this.store.get("SELECT 1 AS x FROM threads t WHERE state='queued' AND EXISTS (SELECT 1 FROM deliveries d WHERE d.thread_id=t.id AND d.status='queued')");
-        if (this.clients.size || queued || this.jobs.running().length) {
+        if (held && this.updates.complete)
+            void this.replace(false);
+        if (this.wanted()) {
             this.idleSince = Date.now();
             return;
         }
@@ -760,23 +854,35 @@ export class Daemon {
             void this.close("idle");
     }
     /** Ends workers and leaves background jobs running for the next supervisor to adopt. */
-    close(reason) {
+    close(reason, successor = false) {
         return this.closing ??= (async () => {
             this.log.write(`supervisor stopping: ${reason}`);
             clearInterval(this.idleTimer);
             this.scheduler.dispose();
+            // From here on a new client waits for the next supervisor instead of reaching this one.
+            const listening = new Promise((resolve) => { if (this.server)
+                this.server.close(() => resolve());
+            else
+                resolve(); });
+            for (const deadline = Date.now() + 1000; this.requests && Date.now() < deadline;)
+                await new Promise((resolve) => setTimeout(resolve, 10));
             this.jobs.dispose();
             await this.runner.shutdown();
             await this.worktrees.settled();
+            // Otherwise they would start by themselves when the project is opened again. Their messages stay, for /retry.
+            if (this.ending)
+                this.store.tx(() => { for (const t of this.store.all("SELECT id FROM threads WHERE state='queued'"))
+                    this.store.setThreadState(t.id, "stopped"); });
             this.rex.dispose();
             for (const client of this.clients)
                 client.socket.end();
-            await new Promise((resolve) => { this.server?.close(() => resolve()); setTimeout(() => { for (const c of this.clients)
-                c.socket.destroy(); resolve(); }, 300); });
+            await Promise.race([listening, new Promise((resolve) => setTimeout(() => { for (const c of this.clients)
+                    c.socket.destroy(); resolve(); }, 300))]);
             rmSync(this.paths.socket, { force: true });
+            this.jobs.detach();
             this.store.close();
             this.unlock();
-            this.onClosed?.();
+            this.onClosed?.(successor);
         })();
     }
 }

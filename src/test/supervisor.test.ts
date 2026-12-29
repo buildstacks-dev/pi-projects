@@ -6,8 +6,7 @@ import { describe, test } from "node:test";
 import { checkRuntime, hostModulesDir } from "../config/preflight.js";
 import { RexAdapter, rexCandidates, safeLabel } from "../rex/adapter.js";
 import { connectSupervisor } from "../protocol/launch.js";
-import { VERSION } from "../protocol/wire.js";
-import { alive, type Say, sleep, until, world } from "./helpers.js";
+import { type Say, until, world } from "./helpers.js";
 
 const done: Say = { text: "ok" };
 const call = (name: string, args: unknown = {}): Say => ({ tools: [{ name, args }] });
@@ -117,37 +116,6 @@ test("peer messages arrive and stop at the loop limit; dependencies wait and can
     await w.state("T02", "idle"); await w.state("T01", "idle");
     await w.client.request("resolve_task", { threadId: "T02", resolved: true });
     await w.state("T03", "idle");
-  } finally { await w.close(); }
-});
-
-test("a new plugin version restarts an idle supervisor and keeps its jobs", async () => {
-  const w = await world((ask) => (ask.turn === 0 ? call("start_job", { command: "sleep 30", description: "Server" }) : ask.turn === 1 ? call("post_update", { text: "started" }) : done));
-  try {
-    const id = await w.start("Serve");
-    await w.state(id, "idle");
-    const old = w.supervisorPid();
-    const jobPid = w.store((s) => s.get("SELECT pid FROM jobs")!.pid) as number;
-    await w.reconnect({ installed: "9.9.9" });
-    await until("the old supervisor to exit", () => !alive(old));
-    assert.ok(alive(jobPid), "the job keeps running");
-    await w.reconnect();
-    assert.notEqual(w.supervisorPid(), old);
-    assert.equal((await w.snapshot()).jobs.length, 1);
-    await w.client.request("stop_job", { jobId: (await w.snapshot()).jobs[0]!.id });
-    await until("the job to stop", () => !alive(jobPid));
-  } finally { await w.close(); }
-});
-
-test("a Pi that was started before an update does not make the supervisor restart", async () => {
-  const w = await world(() => done);
-  try {
-    const pid = w.supervisorPid();
-    for (let i = 0; i < 2; i++) {
-      await w.reconnect({ version: "0.0.1", ...(i ? { installed: VERSION } : {}) });
-      await sleep(700);
-      assert.equal(w.supervisorPid(), pid);
-      await w.snapshot();
-    }
   } finally { await w.close(); }
 });
 

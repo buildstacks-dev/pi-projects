@@ -1,9 +1,9 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { ensureProjectDirs, projectPaths } from "../config/paths.js";
 import { resolvePiBin } from "../config/preflight.js";
 import { IndexDb } from "../db/index-db.js";
@@ -74,6 +74,8 @@ export async function fakeModel(respond: (ask: Ask) => Say | Promise<Say>): Prom
 export interface World {
   dir: string; agentDir: string; projectsRoot: string; workspace: string; projectId: string; client: WireClient; events: DurableEvent[];
   asks: Ask[]; launch: LaunchOptions;
+  /** The copy of the plugin this world runs, if it asked for one. */
+  plugin?: string;
   ask(text: string): Promise<string>;
   start(title: string, extra?: Record<string, unknown>): Promise<string>;
   snapshot(): Promise<Snapshot>;
@@ -85,7 +87,7 @@ export interface World {
   close(): Promise<void>;
 }
 
-export interface WorldOptions { timings?: Record<string, number>; supervisorEnv?: Record<string, string>; deep?: boolean; trusted?: boolean; /** Default model: script, other, or native, which takes system messages mid-conversation. */ model?: string; settings?: Record<string, unknown>; modelFields?: Record<string, unknown>; setup?: (w: { workspace: string; agentDir: string; projectDir: string }) => void }
+export interface WorldOptions { /** Run a copy of the plugin, which the test may change; or the dist folder of another version. */ plugin?: boolean | string; timings?: Record<string, number>; supervisorEnv?: Record<string, string>; deep?: boolean; trusted?: boolean; /** Default model: script, other, or native, which takes system messages mid-conversation. */ model?: string; settings?: Record<string, unknown>; modelFields?: Record<string, unknown>; setup?: (w: { workspace: string; agentDir: string; projectDir: string }) => void }
 
 /** A real supervisor, real Pi workers and a scripted model, all inside one temporary folder. */
 export async function world(respond: (ask: Ask) => Say | Promise<Say>, options: WorldOptions = {}): Promise<World> {
@@ -106,16 +108,27 @@ export async function world(respond: (ask: Ask) => Say | Promise<Say>, options: 
   const seed = new Store(paths.db, projectId);
   seed.createProject({ name: "Test", workspaceRoot: workspace, sessionFile: null, model: `fake/${options.model ?? "script"}`, thinking: "low" });
   seed.close();
-  const timings = { jobBatchMs: 100, jobPollMs: 100, stopGraceMs: 1500, stopKillMs: 1000, ...options.timings };
+  const root = fileURLToPath(new URL("../../../", import.meta.url));
+  const plugin = options.plugin ? path.join(dir, "plugin") : undefined;
+  let connect = connectSupervisor;
+  if (plugin) {
+    mkdirSync(plugin);
+    cpSync(typeof options.plugin === "string" ? options.plugin : path.join(root, "dist"), path.join(plugin, "dist"), { recursive: true, filter: (f) => !f.includes(`${path.sep}src${path.sep}test`) });
+    cpSync(path.join(root, "package.json"), path.join(plugin, "package.json"));
+    symlinkSync(path.join(root, "node_modules"), path.join(plugin, "node_modules"));
+    // It starts the supervisor that lies beside it.
+    connect = (await import(pathToFileURL(path.join(plugin, "dist/src/protocol/launch.js")).href)).connectSupervisor;
+  }
+  const timings = { updateSettleMs: 300, jobBatchMs: 100, jobPollMs: 100, stopGraceMs: 1500, stopKillMs: 1000, ...options.timings };
   const hostModules = path.resolve(fileURLToPath(new URL("../../../node_modules", import.meta.url)));
   const launch = { projectsRoot, projectId, agentDir, piBin: PI_BIN, hostModules, env: { PI_OFFLINE: "1", PI_PROJECTS_TIMINGS: JSON.stringify(timings), ...options.supervisorEnv } };
   const events: DurableEvent[] = [];
 
   const self: World = {
-    dir, agentDir, projectsRoot, workspace, projectId, events, asks: model.asks, launch, client: undefined as any,
+    dir, agentDir, projectsRoot, workspace, projectId, events, asks: model.asks, launch, plugin, client: undefined as any,
     async reconnect(extra = {}) {
       self.client?.close();
-      const client = await connectSupervisor(launch);
+      const client = await connect(launch);
       client.onEvent = (event) => events.push(event);
       await client.hello({ role: "coordinator", projectId, projectTrusted: options.trusted ?? false, ...extra });
       return self.client = client;
@@ -136,11 +149,16 @@ export async function world(respond: (ask: Ask) => Say | Promise<Say>, options: 
     supervisorPid: () => readLock(projectsRoot, projectId)?.pid ?? 0,
     store(fn) { const store = new Store(paths.db, projectId); try { return fn(store); } finally { store.close(); } },
     async close() {
-      try { await self.client.request("shutdown", { stopJobs: true }); } catch {}
+      try { if (self.client.closed && self.supervisorPid()) await self.reconnect(); await self.client.request("shutdown", { stopJobs: true }); } catch {}
       self.client.close();
       const pid = self.supervisorPid();
       await until("supervisor exit", () => !readLock(projectsRoot, projectId), 8000).catch(() => { if (pid) try { process.kill(pid, "SIGKILL"); } catch {} });
       model.close();
+      // Projects the test made itself. Closing a project leaves its supervisor running.
+      const locks = readdirSync(dir, { recursive: true, encoding: "utf8" }).filter((f) => path.basename(f) === "supervisor.lock");
+      const others = locks.flatMap((f) => { try { return [JSON.parse(readFileSync(path.join(dir, f), "utf8")).pid as number]; } catch { return []; } });
+      for (const other of others) try { process.kill(other, "SIGTERM"); } catch {}
+      await until("the other supervisors to exit", () => !others.some(alive), 8000).catch(() => {});
       // Processes the test started may still be writing their last files on a slow machine.
       for (let tries = 1; ; tries++) {
         try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); break; } catch (error) { if (tries === 10) throw error; await sleep(500); }
@@ -211,13 +229,13 @@ export interface Host {
 }
 /** The coordinator: real Pi with the built extension, driven over RPC. `answer` replies to dialogs. */
 export async function coordinator(w: World, options: { answer?: (request: any) => unknown; ignore?: (request: any) => boolean; session?: string; extensions?: string[]; env?: Record<string, string>; cwd?: string; rex?: boolean } = {}): Promise<Host> {
-  const env: NodeJS.ProcessEnv = { ...process.env, HOME: homeOf(w), PI_CODING_AGENT_DIR: w.agentDir, PI_OFFLINE: "1", PI_PROJECTS_TIMINGS: JSON.stringify({ jobBatchMs: 100, jobPollMs: 100, stopGraceMs: 1500, stopKillMs: 1000 }) };
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: homeOf(w), PI_CODING_AGENT_DIR: w.agentDir, PI_OFFLINE: "1", PI_PROJECTS_TIMINGS: JSON.stringify({ updateSettleMs: 300, jobBatchMs: 100, jobPollMs: 100, stopGraceMs: 1500, stopKillMs: 1000 }) };
   for (const name of ["REX_BIN", "REX_BLOCK", "PI_PROJECT_ROLE", "PI_PROJECTS_ROOT"]) delete env[name];
   // CI has no Rex. Unless a test asks for none or supplies its own, use a stand-in that passes verification.
   if (options.rex !== false) { const { bin } = fakeRex(w.dir); env.REX_BIN = bin; env.REX_BLOCK = "chat"; }
   Object.assign(env, options.env);
   const events: any[] = [], notices: string[] = [], dialogs: any[] = [];
-  const extension = fileURLToPath(new URL("../../extensions/projects.js", import.meta.url));
+  const extension = w.plugin ? path.join(w.plugin, "dist/extensions/projects.js") : fileURLToPath(new URL("../../extensions/projects.js", import.meta.url));
   let settled = 0;
   const pi: RpcWorkerProcess = new RpcWorkerProcess(PI_BIN!, ["--mode", "rpc", ...[extension, ...(options.extensions ?? [])].flatMap((e) => ["-e", e]), ...(options.session ? ["--session", options.session] : [])], { cwd: options.cwd ?? w.workspace, env }, (event) => {
     events.push(event);
@@ -245,6 +263,8 @@ export async function coordinator(w: World, options: { answer?: (request: any) =
   };
   return host;
 }
+/** Changes the world's copy of the plugin the way an update without a new version number does. */
+export function updatePlugin(w: World, code = "\n// updated"): void { appendFileSync(path.join(w.plugin!, "dist/src/protocol/palette.js"), code); }
 /** A private home for a test supervisor. The user's own home is never read or written. */
 export const homeOf = (w: { agentDir: string }) => path.join(path.dirname(w.agentDir), "home");
 /** Registers the test project, so `/project open Test` finds it. */

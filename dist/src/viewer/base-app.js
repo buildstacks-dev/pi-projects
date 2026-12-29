@@ -6,7 +6,7 @@ import { CURSOR_MARKER, decodePrintableKey, Editor, isKeyRelease, matchesKey, Sc
 import { WireClient } from "../protocol/client.js";
 import { readLock } from "../protocol/launch.js";
 import { parsePalette } from "../protocol/palette.js";
-import { VERSION } from "../protocol/wire.js";
+import { restartText, VERSION } from "../protocol/wire.js";
 import { accent, bold, clean, clip, editorTheme, error as failure, muted, oneLine, paint, roomy, row, rule, scrollbar, setPalette, setTint, STATE, styled, warning, wrap } from "./style.js";
 import { throttle } from "./render-throttle.js";
 /** How long a pane keeps Pi's last colors while no coordinator is connected, so a reload does not flash. */
@@ -263,6 +263,9 @@ export class BaseApp {
         const prompt = this.prompt, lines = [];
         if (!this.client)
             lines.push(...clip(warning(this.offline), width, "", prompt && short ? 1 : 3));
+        const restart = this.client && this.snapshot?.restart;
+        if (restart)
+            lines.push(...clip((restart.problem ? failure : muted)(`${restartText(this.snapshot)}${restart.holding.length ? " /project restart in Pi interrupts them." : ""}`), width, "", prompt || short ? 1 : 3));
         if (this.notice && this.notice.until > Date.now())
             lines.push(...clip((this.notice.error ? failure : accent)(this.notice.text), width, "", prompt && short ? 1 : 3));
         // Enter acts on what is typed or chosen, so that and the keys always show. The question gives up lines first, then the other choices.

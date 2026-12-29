@@ -8,9 +8,11 @@ import type { Logger } from "./util.js";
 
 export interface Timings {
   watchdogMs: number; idleExitMs: number; stopGraceMs: number; jobPollMs: number; jobBatchMs: number; stopKillMs: number;
+  /** How long the plugin's files must stay unchanged before an update counts as complete. */
+  updateSettleMs: number;
 }
 export const DEFAULT_TIMINGS: Timings = {
-  watchdogMs: 5 * 60_000, idleExitMs: 10 * 60_000, stopGraceMs: 5000, jobPollMs: 1000, jobBatchMs: 2000, stopKillMs: 3000,
+  watchdogMs: 5 * 60_000, idleExitMs: 10 * 60_000, stopGraceMs: 5000, jobPollMs: 1000, jobBatchMs: 2000, stopKillMs: 3000, updateSettleMs: 3000,
 };
 
 /** What every supervisor part needs. Created once in daemon.ts. */
@@ -27,6 +29,8 @@ export interface Core {
   hasDetailedViewer(threadId: string): boolean;
   /** Makes sure the thread's own folder exists, if it has one. Returns variables its worker needs there. Set by the daemon. */
   prepareFolder(threadId: string): Promise<Record<string, string>>;
+  /** True while a restart for an update is pending. Turns that run may finish, but none may start. */
+  held(): boolean;
   /** Asks the scheduler to look for runnable work soon. */
   wake(): void;
 }
