@@ -38,6 +38,8 @@ A folder has one project, and threads run several pieces of work side by side in
 
 The Overview lists what needs you first, then threads to retry, working, queued and idle ones, recent files and resolved threads. The bottom line shows the main keys for what is selected; `?` shows all of them, what the marks mean and the project's default model. `Esc` goes back.
 
+In a thread's tab, select text with the mouse to copy it, then press `c` to comment on it. Your comment and the quoted lines are added to that thread's reply draft and opened in the reply box, so you can edit before pressing `Enter` to send.
+
 The panes use the colors of the theme Pi is showing, and follow it while they are open: a change in `/settings`, a light/dark switch, or an edit to your active custom theme. If Pi's colors are not available, the panes use your terminal's own.
 
 ## Project progress at a glance

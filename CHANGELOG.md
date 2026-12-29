@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- In a thread's tab, selecting text with the mouse still copies it and now offers `c` to add a comment. Submitting in the comment overlay appends the quoted lines (`> `) and your comment to that thread's reply draft and opens the reply box without sending automatically; `Esc` cancels without changing the draft or selection.
 - The Overview and thread tabs use the colors of the theme Pi is showing and follow changes while they are open, including the `system` theme, `light/dark` pairs and edits to the active custom theme. The colors go from the coordinator to the panes only; they are not project events and never reach a model. Without them the panes use the terminal's own colors, as before.
 - New layout for both panes. The selected item has a full-width background and a bar, "Needs you" is the one filled label, headings are quiet, and progress and age line up in columns. Recent files moved below the active threads. Questions and errors wrap instead of being cut to one line, and short panes keep the model, the question and the keys in view.
 - The bottom of each pane is one line with the main keys. `?` shows all keys, what the marks mean, and the project's default model, which is no longer in the Overview header. All shortcuts work as before.

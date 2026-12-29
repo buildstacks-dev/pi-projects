@@ -52,9 +52,13 @@ export class BaseApp {
     helpScroll = new ScrollView(new Lines((width) => this.renderHelp(width)), { primary: true, scrollbar: "auto", ...scrollbar });
     helpRoot;
     paletteTimer;
+    copiedSelection;
+    modal;
     constructor(options) {
         this.options = options;
-        this.tui = new TuiAltScreen(options.terminal);
+        this.tui = new TuiAltScreen(options.terminal, undefined, undefined, {
+            copySelection: async (text) => this.onCopySelection(text),
+        });
         this.renders = throttle(() => { if (!this.stopped)
             this.tui.requestRender(); });
         this.editor = new Editor(this.tui, editorTheme);
@@ -84,6 +88,7 @@ export class BaseApp {
         this.stopped = true;
         clearInterval(this.clock);
         clearTimeout(this.paletteTimer);
+        this.closeModal();
         this.renders.dispose();
         this.client?.close();
         this.options.terminal.setProgramStatus({ state: "clear" });
@@ -107,6 +112,7 @@ export class BaseApp {
     repaint() {
         this.restyled();
         this.editor.invalidate();
+        this.modal?.component.invalidate();
         this.render();
     }
     /** Follows the terminal's own background, for panes that have no palette. */
@@ -258,6 +264,39 @@ export class BaseApp {
         });
     }
     closePrompt() { this.prompt = undefined; this.tui.setFocus(null); this.render(); }
+    onCopySelection(text) {
+        this.options.terminal.write(`\u001b]52;c;${Buffer.from(text).toString("base64")}\u0007`);
+        this.copiedSelection = text;
+        this.render();
+        return true;
+    }
+    /** Active selection text while the viewport selection is still live; cleared once the selection goes away. */
+    selectedText() {
+        if (!this.tui.hasActiveSelection()) {
+            this.copiedSelection = undefined;
+            return undefined;
+        }
+        return this.copiedSelection?.trim() ? this.copiedSelection : undefined;
+    }
+    clearSelection() { this.copiedSelection = undefined; this.tui.resetTextSelection(); }
+    draft(key) { return this.drafts.get(key) ?? ""; }
+    setDraft(key, text) { if (text)
+        this.drafts.set(key, text);
+    else
+        this.drafts.delete(key); }
+    showModal(component, options, cancel) {
+        this.closeModal();
+        this.modal = { overlay: this.tui.showOverlay(component, options), component, cancel };
+        this.render();
+    }
+    closeModal() {
+        const active = this.modal;
+        if (!active)
+            return;
+        this.modal = undefined;
+        active.overlay.hide();
+        this.render();
+    }
     renderFooter(full) {
         const width = Math.max(8, full - 2), rows = this.options.terminal.rows || 40, short = !roomy(rows);
         const prompt = this.prompt, lines = [];
@@ -340,6 +379,16 @@ export class BaseApp {
         }
         const prompt = this.prompt;
         const escape = matchesKey(data, "escape");
+        if (this.modal) {
+            if (!escape) {
+                this.render();
+                return undefined;
+            }
+            const cancel = this.modal.cancel;
+            this.closeModal();
+            cancel?.();
+            return { consume: true };
+        }
         if (prompt?.kind === "edit") {
             if (!escape) {
                 this.render();

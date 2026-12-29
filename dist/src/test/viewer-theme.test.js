@@ -449,6 +449,65 @@ export default (pi) => pi.registerCommand("recolor", { handler: async (args) => 
             v.app.quit();
         }
     });
+    test("thread tab: comment overlay stays within bounds and keeps cursor and keys visible across narrow and short panes", async () => {
+        const at = Date.now();
+        const t = thread(1, { state: "idle" });
+        const detail = {
+            thread: t, decisions: [], artifacts: [], notice: null, jobs: [],
+            timeline: [{ kind: "update", id: "U1", at, text: "First selectable row in the thread\nSecond selectable row in the thread\nThird selectable row" }],
+        };
+        for (const [columns, rows] of SIZES) {
+            setPalette(palette(8));
+            const v = offline(columns, rows, { threads: [t] }, "T01", detail);
+            try {
+                await sleep(150);
+                const y = v.screen().split("\n").findIndex((l) => l.includes("selectable")) + 1;
+                assert.ok(y > 0, `${columns}x${rows}\n${v.screen()}`);
+                const endY = Math.max(y, Math.min(rows - 3, y + 1));
+                v.terminal.type(`\u001b[<0;2;${y}M`, `\u001b[<32;${Math.min(columns - 2, 20)};${endY}M`, `\u001b[<0;${Math.min(columns - 2, 20)};${endY}m`);
+                await v.shows(/c comment/);
+                v.terminal.type("c", ..."word ".repeat(30), ..."CURSOR_END");
+                await sleep(150);
+                const where = `${columns}x${rows}\n${v.screen()}`;
+                assert.equal(v.raw().length, rows, where);
+                for (const line of v.raw())
+                    assert.ok(visibleWidth(line) <= columns, where);
+                assert.match(v.screen(), /CURSOR_END/, where);
+                assert.match(v.screen(), /Enter (?:add to draft|add) {3}Esc (?:cancel|no)/, where);
+                v.terminal.type(ESC);
+                await sleep(80);
+                assert.equal(v.raw().length, rows, where);
+            }
+            finally {
+                v.app.quit();
+                setPalette(undefined);
+            }
+        }
+        // Divider drag resizing and wheel scrolling still work alongside selection and commenting.
+        const split = offline(130, 30, { threads: [t] }, "T01", {
+            ...detail, timeline: Array.from({ length: 14 }, (_, i) => ({ kind: "update", id: `U${i}`, at, text: `Timeline row ${i + 1}` })),
+        });
+        try {
+            split.inner.detailed = true;
+            split.inner.stream = [{ kind: "text", id: "s1", text: "Live stream line" }];
+            split.inner.render();
+            await sleep(180);
+            assert.doesNotMatch(split.screen(), /Timeline row 1\b/);
+            const y = split.screen().split("\n").findIndex((l) => l.includes("Timeline row")) + 1;
+            split.terminal.type(`\u001b[<0;2;${y}M`, `\u001b[<32;16;${y}M`, `\u001b[<0;16;${y}m`, "c", ..."Looks good", ENTER, ESC);
+            await sleep(120);
+            const dividerAt = () => split.screen().split("\n").find((l) => l.includes("Live stream"))?.lastIndexOf("│");
+            const before = dividerAt();
+            assert.ok(before && before > 60);
+            split.terminal.type(`\u001b[<0;${before + 1};8M`, "\u001b[<32;61;8M", "\u001b[<0;61;8m");
+            await until("divider drag after commenting", () => dividerAt() === 60);
+            split.terminal.type(...Array(24).fill("\u001b[<64;10;10M"));
+            await until("wheel scroll after commenting", () => /Timeline row 1\b/.test(split.screen()));
+        }
+        finally {
+            split.app.quit();
+        }
+    });
     test("without a palette the terminal's own colors mark the selection", async () => {
         const v = offline(60, 24, { threads: [thread(1)] });
         try {

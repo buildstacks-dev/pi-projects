@@ -8,7 +8,7 @@ import { readLock } from "../protocol/launch.js";
 import type { BaseApp } from "../viewer/base-app.js";
 import { OverviewApp } from "../viewer/overview-app.js";
 import { throttle } from "../viewer/render-throttle.js";
-import { ThreadApp } from "../viewer/thread-app.js";
+import { formatSelectionComment, ThreadApp } from "../viewer/thread-app.js";
 import { type Say, sleep, until, type World, world } from "./helpers.js";
 
 const done: Say = { text: "ok" };
@@ -16,11 +16,11 @@ const call = (name: string, args: unknown = {}): Say => ({ tools: [{ name, args 
 const ENTER = "\r", ESC = "\u001b", DOWN = "\u001b[B", TAB = "\t";
 
 class FakeTerminal implements Terminal {
-  status: any; private onInput?: (data: string) => void; private onResize?: () => void;
+  status: any; writes: string[] = []; private onInput?: (data: string) => void; private onResize?: () => void;
   kittyProtocolActive = false;
   constructor(public columns = 60, public rows = 40) {}
   start(onInput: (data: string) => void, onResize: () => void): void { this.onInput = onInput; this.onResize = onResize; }
-  stop(): void {} async drainInput(): Promise<void> {} write(): void {} moveBy(): void {} hideCursor(): void {} showCursor(): void {}
+  stop(): void {} async drainInput(): Promise<void> {} write(data: string): void { this.writes.push(data); } moveBy(): void {} hideCursor(): void {} showCursor(): void {}
   clearLine(): void {} clearFromCursor(): void {} clearScreen(): void {} setTitle(): void {} setProgress(): void {}
   setProgramStatus(status: any): void { this.status = status; }
   type(...keys: string[]): void { for (const key of keys) this.onInput!(key); }
@@ -397,6 +397,104 @@ test("a yes/no dialog can be answered with a key or left to the coordinator", as
     await until("the event for the coordinator", () => w.events.some((e) => e.type === "decision_text_reply" && e.payload.text === "sure why not"));
     assert.equal((await w.snapshot()).decisions.length, 1, "words are never read as approval by the program itself");
     v.terminal.type("a", "1");
+    await w.state(id, "idle");
+  } finally { v.app.quit(); await w.close(); }
+});
+
+test("thread tab: select text with the mouse, press c to comment, and build or cancel a quoted reply draft", async () => {
+  assert.equal(formatSelectionComment("\u001b[31mfirst  \u001b[0m\n  second   ", "  Look here  "), "> first\n>   second\n\nLook here");
+  assert.equal(formatSelectionComment("line 1\n\nline 3", "Note", "Earlier draft  \n"), "Earlier draft\n\n> line 1\n> \n> line 3\n\nNote");
+  assert.equal(formatSelectionComment("quoted", "   "), undefined);
+  assert.equal(formatSelectionComment("  \n  ", "comment"), undefined);
+
+  const w = await world((ask) => {
+    if (ask.last.includes("<direct-message")) return call("post_update", { text: "Got reply" });
+    return ask.lastRole === "tool" ? done : call("post_update", { text: "Alpha heading\n\nFirst **styled** line\nSecond plain line" });
+  });
+  const id = await w.start("Quote test");
+  await w.state(id, "idle");
+  const v = open(w, id, 70);
+  const rowOf = (needle: string) => v.screen().split("\n").findIndex((l) => l.includes(needle)) + 1;
+  const copied = () => v.terminal.writes.flatMap((chunk) => [...chunk.matchAll(/\u001b]52;c;([A-Za-z0-9+/=]+)\u0007/g)].map((m) => Buffer.from(m[1]!, "base64").toString("utf8")));
+  try {
+    await v.shows(/Alpha heading[\s\S]*First styled line[\s\S]*Second plain line/);
+    assert.doesNotMatch(v.screen().split("\n").at(-1)!, /\bc comment\b/);
+
+    // Pressing c with no selection does not open an overlay or modify drafts.
+    v.terminal.type("c");
+    await v.shows(/Select text first/);
+    assert.doesNotMatch(v.screen(), /Comment on selection|Reply directly to/);
+
+    // Help documents the comment key.
+    v.terminal.type("?");
+    await v.shows(/comment on selected text/);
+    v.terminal.type(ESC);
+    await v.shows(/Alpha heading/);
+
+    // SGR drag selection still copies via OSC 52 and offers c comment without opening a prompt by itself.
+    const alphaRow = rowOf("Alpha heading");
+    assert.ok(alphaRow > 0);
+    v.terminal.type(`\u001b[<0;2;${alphaRow}M`, `\u001b[<32;14;${alphaRow}M`, `\u001b[<0;14;${alphaRow}m`);
+    await v.shows(/c comment {3}r reply/);
+    assert.equal(copied().at(-1), "Alpha heading");
+    assert.doesNotMatch(v.screen(), /Comment on selection/);
+
+    // Typing q or ? inside the comment overlay enters text instead of quitting or opening Help; Escape cancels cleanly.
+    v.terminal.type("c");
+    await v.shows(/Comment on selection[\s\S]*▎ Alpha heading/);
+    v.terminal.type(..."quick question?", ESC);
+    await until("the comment overlay to close", () => !/Comment on selection/.test(v.screen()));
+    assert.equal(v.exited(), undefined);
+    assert.equal(v.app.tui.hasActiveSelection(), true, "Escape preserves the active selection");
+    assert.doesNotMatch(v.screen(), /Reply directly to|quick question/);
+
+    // Empty submit closes the overlay without modifying the draft.
+    v.terminal.type("c");
+    await v.shows(/Comment on selection/);
+    v.terminal.type(..."   ", ENTER);
+    await until("empty comment to close without opening reply", () => !/Comment on selection/.test(v.screen()));
+    assert.doesNotMatch(v.screen(), /Reply directly to/);
+
+    // Submitting fills the reply editor with the quote + comment and never sends by itself.
+    v.terminal.type("c");
+    await v.shows(/Comment on selection/);
+    v.terminal.type(..."Check this heading", ENTER);
+    await v.shows(/Reply directly to T01 · Quote test[\s\S]*> Alpha heading[\s\S]*Check this heading[\s\S]*Enter send {3}Esc save draft/);
+    const asksBefore = w.asks.filter((a) => a.thread === id).length;
+    await sleep(150);
+    assert.equal(w.asks.filter((a) => a.thread === id).length, asksBefore, "submitting a comment never sends automatically");
+    v.terminal.type(ESC);
+    await until("reply draft saved and editor closed", () => !/Enter send/.test(v.screen()));
+
+    // Clearing a selection (by click or resetTextSelection) prevents quoting stale text.
+    v.terminal.type(`\u001b[<0;2;${alphaRow}M`, `\u001b[<0;2;${alphaRow}m`);
+    await until("selection cleared by click", () => !v.app.tui.hasActiveSelection() && !/\bc comment\b/.test(v.screen()));
+    v.terminal.type("c");
+    await v.shows(/Select text first/);
+
+    v.terminal.type(`\u001b[<0;2;${alphaRow}M`, `\u001b[<32;6;${alphaRow}M`, `\u001b[<0;6;${alphaRow}m`);
+    await v.shows(/c comment/);
+    v.app.tui.resetTextSelection();
+    v.terminal.type("c");
+    await v.shows(/Select text first/);
+    assert.doesNotMatch(v.screen(), /Comment on selection/);
+
+    // Multi-line selection with styled Markdown appends to the existing reply draft, preserving its text.
+    const line1 = rowOf("First styled line"), line2 = rowOf("Second plain line");
+    assert.ok(line1 > 0 && line2 > line1);
+    v.terminal.type(`\u001b[<0;2;${line1}M`, `\u001b[<32;40;${line2}M`, `\u001b[<0;40;${line2}m`);
+    await v.shows(/c comment/);
+    v.terminal.type("c");
+    await v.shows(/Comment on selection[\s\S]*First styled line/);
+    v.terminal.type(..."Update both lines", ENTER);
+    await v.shows(/Reply directly to T01[\s\S]*Update both lines/);
+    // Cursor is at the end of the reply editor, so typing appends before sending with Enter.
+    v.terminal.type(..." please", ENTER);
+    await until("the combined quoted reply to reach the worker", () => w.asks.some((a) => a.thread === id && a.last.includes("Update both lines please")));
+    const messages = await w.client.request("list_messages", { threadId: id });
+    assert.equal(messages.at(-1)?.text, "> Alpha heading\n\nCheck this heading\n\n> First styled line\n>  Second plain line\n\nUpdate both lines please");
+    const sent = w.asks.find((a) => a.thread === id && a.last.includes("Update both lines please"))!.last;
+    assert.ok(!sent.includes("\u001b["), "ANSI sequences are stripped from quoted text");
     await w.state(id, "idle");
   } finally { v.app.quit(); await w.close(); }
 });
