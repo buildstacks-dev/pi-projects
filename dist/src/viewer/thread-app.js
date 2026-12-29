@@ -14,6 +14,7 @@ export class ThreadApp extends BaseApp {
     job;
     /** Markdown is parsed once per item and width, so live updates stay cheap in long threads. */
     cache = new Map();
+    timelineSignatures = [];
     lastWidth = 0;
     constructor(options) {
         super(options);
@@ -69,6 +70,7 @@ export class ThreadApp extends BaseApp {
     resize(liveWidth) {
         const total = this.options.terminal.columns;
         this.share = Math.max(LIVE_MIN, Math.min(total - MAIN_MIN - 1, liveWidth)) / total;
+        this.clearSelection();
     }
     arrange(total) {
         const live = this.split() ? this.liveWidth(total) : this.detailed && !this.job ? total : 0;
@@ -99,8 +101,12 @@ export class ThreadApp extends BaseApp {
     get thread() { return this.detail?.thread; }
     async load(client) {
         this.detail = await client.request("get_thread", { threadId: this.threadId });
+        const nextSignatures = this.detail.timeline.map((item) => [`${item.kind}:${item.id}`, JSON.stringify(item)]);
+        if (this.timelineSignatures.some(([key, sig], i) => nextSignatures[i]?.[0] !== key || nextSignatures[i]?.[1] !== sig))
+            this.clearSelection();
+        this.timelineSignatures = nextSignatures;
         // The timeline holds only the newest items, so forget the text of those that dropped out.
-        const shown = new Set(this.detail.timeline.map((item) => `${item.kind}:${item.id}`));
+        const shown = new Set(nextSignatures.map(([key]) => key));
         for (const key of this.cache.keys())
             if (!shown.has(key))
                 this.cache.delete(key);
@@ -130,8 +136,10 @@ export class ThreadApp extends BaseApp {
             known.text += item.text;
         else
             Object.assign(known, item);
-        if (this.stream.length > STREAM_KEPT)
+        if (this.stream.length > STREAM_KEPT) {
             this.stream.splice(0, this.stream.length - STREAM_KEPT);
+            this.clearSelection();
+        }
     }
     // Header, cards and footer --------------------------------------------------------------------------------------------------------------
     renderHeader(full) {
@@ -317,12 +325,19 @@ export class ThreadApp extends BaseApp {
         return [row(`${muted(j.id)}  ${bold(oneLine(j.description))}`, muted(`${j.status}${j.exitCode === null ? "" : ` · exit ${j.exitCode}`}`), width), ...wrap(styled(`$ ${clean(j.command)}`, muted), width), "", ...wrap(clean(j.output) || muted("(no output yet)"), width)];
     }
     // Keys ------------------------------------------------------------------------------------------------------------------------------------------
-    back() { this.job = undefined; }
+    back() { if (this.job) {
+        this.job = undefined;
+        this.clearSelection();
+    } }
     event(event) {
         if (this.job && event.type.startsWith("job_"))
             this.showJob(this.job.id);
     }
-    showJob(id) { this.act(async () => { this.job = await this.request("job_output", { jobId: id, tailLines: 500 }); this.render(); }); }
+    showJob(id) {
+        const switching = this.job?.id !== id;
+        this.act(async () => { this.job = await this.request("job_output", { jobId: id, tailLines: 500 }); if (switching)
+            this.clearSelection(); this.render(); });
+    }
     stopJob(job) {
         this.confirm(`Stop ${job.id} · ${job.description}?`, async () => { await this.request("stop_job", { jobId: job.id }); this.say(`Stopping ${job.id}`); });
     }
@@ -387,7 +402,7 @@ export class ThreadApp extends BaseApp {
                 return [top, ...preview.map(frame), ...shownBox.map(frame), frame(hintLine(keys, inner)), bottom];
             },
         };
-        this.showModal(bubble, { anchor: "bottom-center", width: 64, maxHeight: "100%", offsetY: -2, margin: { left: 1, right: 1 } });
+        this.showModal(bubble, { anchor: "bottom-center", width: 64, maxHeight: "100%", offsetY: -2, margin: { left: 1, right: 1 } }, [["Enter", "add to draft"], ["Esc", "cancel"], ["Shift+Enter", "new line"]]);
     }
     key(key) {
         const t = this.thread, d = this.detail;
@@ -407,6 +422,7 @@ export class ThreadApp extends BaseApp {
                 return this.reply(t.id, t.title);
             case "v":
                 this.detailed = !this.detailed;
+                this.clearSelection();
                 this.act(async () => {
                     if (!this.client)
                         return;
@@ -429,6 +445,7 @@ export class ThreadApp extends BaseApp {
                 return this.saveShare();
             case "e":
                 this.expanded = !this.expanded;
+                this.clearSelection();
                 return;
             case "a": {
                 if (!d.decisions.length)

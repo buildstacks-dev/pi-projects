@@ -54,17 +54,32 @@ export class BaseApp {
     paletteTimer;
     copiedSelection;
     modal;
+    modalMouse = false;
+    lastColumns;
+    lastRows;
     constructor(options) {
         this.options = options;
-        this.tui = new TuiAltScreen(options.terminal, undefined, undefined, {
+        this.lastColumns = options.terminal.columns;
+        this.lastRows = options.terminal.rows;
+        const terminal = new Proxy(options.terminal, {
+            get: (target, prop) => {
+                if (prop === "start")
+                    return (onInput, onResize) => target.start((data) => this.onRawInput(data, onInput), () => { this.onTerminalResize(); onResize(); });
+                const value = Reflect.get(target, prop, target);
+                return typeof value === "function" ? value.bind(target) : value;
+            },
+        });
+        this.tui = new TuiAltScreen(terminal, undefined, undefined, {
             copySelection: async (text) => this.onCopySelection(text),
         });
+        const resetSelection = this.tui.resetTextSelection.bind(this.tui);
+        this.tui.resetTextSelection = () => { this.copiedSelection = undefined; resetSelection(); this.render(); };
         this.renders = throttle(() => { if (!this.stopped)
             this.tui.requestRender(); });
         this.editor = new Editor(this.tui, editorTheme);
         this.editor.onSubmit = (text) => this.submit(text);
-        this.editor.onChange = (text) => { if (this.prompt?.kind === "edit")
-            this.drafts.set(this.prompt.key, text); };
+        this.editor.onChange = () => { if (this.prompt?.kind === "edit")
+            this.setDraft(this.prompt.key, this.editor.getExpandedText()); };
         this.footer = { render: (width) => this.renderFooter(width).map((line) => paint(line)), invalidate: () => this.editor.invalidate() };
         this.helpRoot = new VStack([
             { component: new Lines((width) => [` ${row(bold("Help"), muted(this.scope === "overview" ? "Overview" : this.scope), width - 2)}`]), shrink: 0 },
@@ -249,44 +264,94 @@ export class BaseApp {
         if (prompt?.kind !== "edit")
             return;
         const text = value.trim();
-        this.closePrompt();
+        this.prompt = undefined;
+        this.tui.setFocus(null);
+        this.drafts.delete(prompt.key);
+        this.render();
         if (!text)
             return;
         this.act(async () => {
             try {
                 await prompt.run(text);
-                this.drafts.delete(prompt.key);
             }
             catch (error) {
-                this.drafts.set(prompt.key, text);
+                const later = this.drafts.get(prompt.key);
+                this.drafts.set(prompt.key, later?.trim() ? `${text}\n\n${later}` : text);
                 throw error;
             }
         });
     }
-    closePrompt() { this.prompt = undefined; this.tui.setFocus(null); this.render(); }
+    closePrompt() {
+        if (this.prompt?.kind === "edit")
+            this.setDraft(this.prompt.key, this.editor.getExpandedText());
+        this.prompt = undefined;
+        this.tui.setFocus(null);
+        this.render();
+    }
+    onRawInput(data, forward) {
+        const single = /^\u001b\[<(\d+);(\d+);(\d+)([Mm])$/;
+        if (!single.test(data) && /\u001b\[<\d+;\d+;\d+[Mm]/.test(data) && data.replace(/\u001b\[<\d+;\d+;\d+[Mm]/g, "") === "") {
+            for (const part of data.match(/\u001b\[<\d+;\d+;\d+[Mm]/g))
+                this.onRawInput(part, forward);
+            return;
+        }
+        const packets = [...data.matchAll(/\u001b\[<(\d+);(\d+);(\d+)([Mm])/g)].map((m) => {
+            const code = Number(m[1]), wheel = (code & 64) !== 0, motion = (code & 32) !== 0, release = m[4] === "m";
+            return { x: Number(m[2]) - 1, y: Number(m[3]) - 1, button: code & 3, wheel, type: wheel ? "wheel" : release ? "release" : motion ? "drag" : "press" };
+        });
+        if (!packets.length && data.length === 6 && data.startsWith("\u001b[M")) {
+            const code = data.charCodeAt(3) - 32, wheel = (code & 64) !== 0, motion = (code & 32) !== 0, low = code & 3;
+            packets.push({ x: data.charCodeAt(4) - 33, y: data.charCodeAt(5) - 33, button: low, wheel, type: wheel ? "wheel" : !motion && low === 3 ? "release" : motion ? "drag" : "press" });
+        }
+        if (packets.length === 1 && this.modal && !packets[0].wheel) {
+            const p = packets[0], b = this.modal.overlay.getBounds();
+            const inside = !!b && p.x >= b.col && p.x < b.col + b.width && p.y >= b.row && p.y < b.row + b.height;
+            if (p.type === "press" && inside) {
+                this.modalMouse = true;
+                return;
+            }
+            if (this.modalMouse) {
+                if (p.type === "release")
+                    this.modalMouse = false;
+                return;
+            }
+        }
+        for (const p of packets)
+            if (p.type === "press" && p.button === 0) {
+                this.copiedSelection = undefined;
+                this.render();
+            }
+        forward(data);
+    }
+    onTerminalResize() {
+        const { columns, rows } = this.options.terminal;
+        if (columns === this.lastColumns && rows === this.lastRows)
+            return;
+        this.lastColumns = columns;
+        this.lastRows = rows;
+        this.clearSelection();
+    }
     onCopySelection(text) {
         this.options.terminal.write(`\u001b]52;c;${Buffer.from(text).toString("base64")}\u0007`);
-        this.copiedSelection = text;
+        this.copiedSelection = this.help ? undefined : text;
         this.render();
         return true;
     }
-    /** Active selection text while the viewport selection is still live; cleared once the selection goes away. */
+    /** Active selection text while the viewport selection matches the last completed selection. */
     selectedText() {
-        if (!this.tui.hasActiveSelection()) {
-            this.copiedSelection = undefined;
+        if (!this.tui.hasActiveSelection())
             return undefined;
-        }
         return this.copiedSelection?.trim() ? this.copiedSelection : undefined;
     }
-    clearSelection() { this.copiedSelection = undefined; this.tui.resetTextSelection(); }
+    clearSelection() { this.tui.resetTextSelection(); }
     draft(key) { return this.drafts.get(key) ?? ""; }
     setDraft(key, text) { if (text)
         this.drafts.set(key, text);
     else
         this.drafts.delete(key); }
-    showModal(component, options, cancel) {
+    showModal(component, options, hints, cancel) {
         this.closeModal();
-        this.modal = { overlay: this.tui.showOverlay(component, options), component, cancel };
+        this.modal = { overlay: this.tui.showOverlay(component, options), component, hints, cancel };
         this.render();
     }
     closeModal() {
@@ -294,6 +359,7 @@ export class BaseApp {
         if (!active)
             return;
         this.modal = undefined;
+        this.modalMouse = false;
         active.overlay.hide();
         this.render();
     }
@@ -335,6 +401,8 @@ export class BaseApp {
             }
             lines.push(...ask(room - box.length), ...box, hintLine([["Enter", "send"], ["Esc", "save draft"], ["Shift+Enter", "new line"]], width));
         }
+        else if (this.modal)
+            lines.push(hintLine(this.modal.hints ?? [["Esc", "cancel"]], width));
         else if (this.help)
             lines.push(hintLine([["Esc", "back"], ["↑ ↓", "scroll"]], width));
         else
@@ -366,6 +434,11 @@ export class BaseApp {
             this.helpScroll.scrollToStart();
         // The other view keeps its scroll position while it is not laid out.
         this.tui.setLayoutRoot(open ? this.helpRoot : this.root);
+        if (!open) {
+            this.tui.renderNow();
+            if (this.selectedText())
+                this.tui.renderNow();
+        }
         this.render();
     }
     // Keys --------------------------------------------------------------------------------------------------------------------------------------
