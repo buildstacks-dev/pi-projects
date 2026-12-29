@@ -2,22 +2,35 @@ name: Test
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event.action != 'labeled' || github.event.label.name == 'test-all-os' }}
 jobs:
   test:
+    if: github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'test-all-os'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'test-all-os')) && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
         pi: ["1.11.0", "1.12.0"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22.19.0"
       - run: npm install -g --ignore-scripts @earendil-works/pi-coding-agent@${{ matrix.pi }}

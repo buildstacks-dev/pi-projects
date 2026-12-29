@@ -100,7 +100,7 @@ Good tests here check what the user would notice, and fail without the change. F
 
 ### CI
 
-GitHub runs the build and tests on Ubuntu and macOS, each with Pi 1.11 and 1.12, on Node 22.19. macOS jobs can wait in the queue for a long time.
+GitHub runs the build and tests on Node 22.19, with Pi 1.11 and 1.12. A pull request runs only the two Ubuntu jobs. macOS runs on a push to `main`, when the pull request has the label `test-all-os`, or when someone starts the workflow by hand; macOS jobs can wait in the queue for a long time. A new push to a pull request cancels its earlier run, and changes that only touch Markdown, `docs/**` or `LICENSE` start no run. A merge waits for both Ubuntu jobs on the latest commit; macOS is checked on `main` afterwards.
 
 To run on CI's Node version:
 
