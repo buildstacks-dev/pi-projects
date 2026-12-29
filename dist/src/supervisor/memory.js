@@ -1,23 +1,67 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { WireError } from "../protocol/wire.js";
 function write(file, content) {
     writeFileSync(`${file}.tmp`, content, { mode: 0o600 });
     renameSync(`${file}.tmp`, file);
 }
-export function listMemory(paths) {
+const TITLE = /^- (.*) \(([a-z0-9-]+)\.md\)$/gm;
+/** Titles from the saved index, for notes that cannot be read at the moment. */
+function indexedTitles(paths) {
+    try {
+        return new Map([...readFileSync(paths.memoryIndex, "utf8").matchAll(TITLE)].map((m) => [m[2], m[1]]));
+    }
+    catch {
+        return new Map();
+    }
+}
+/** Every note. An unreadable note is still listed; an unreadable folder throws. */
+function notes(paths) {
     let names = [];
     try {
         names = readdirSync(paths.memory);
     }
-    catch { }
+    catch (error) {
+        if (error.code !== "ENOENT")
+            throw error;
+    }
+    let indexed;
     return names.filter((n) => n.endsWith(".md") && n !== "INDEX.md").sort().map((name) => {
-        const file = path.join(paths.memory, name);
-        const title = /^#\s+(.+)$/m.exec(readFileSync(file, "utf8").slice(0, 500))?.[1] ?? name.slice(0, -3);
-        return { slug: name.slice(0, -3), title, path: file, updatedAt: statSync(file).mtimeMs };
+        const file = path.join(paths.memory, name), slug = name.slice(0, -3);
+        let title, updatedAt = 0;
+        try {
+            title = /^#\s+(.+)$/m.exec(readFileSync(file, "utf8").slice(0, 500))?.[1];
+        }
+        catch {
+            title = (indexed ??= indexedTitles(paths)).get(slug);
+        }
+        try {
+            updatedAt = statSync(file).mtimeMs;
+        }
+        catch { }
+        return { slug, title: title ?? slug, path: file, updatedAt };
     });
 }
-const indexText = (paths) => listMemory(paths).map((m) => `- ${m.title} (${m.slug}.md)`).join("\n") + "\n";
+/** For display: when the folder cannot be read, the saved index says what is in it. */
+export function listMemory(paths) {
+    try {
+        return notes(paths);
+    }
+    catch {
+        return [...indexedTitles(paths)].map(([slug, title]) => ({ slug, title, path: path.join(paths.memory, `${slug}.md`), updatedAt: 0 }));
+    }
+}
+const indexText = (paths) => notes(paths).map((m) => `- ${m.title} (${m.slug}.md)`).join("\n") + "\n";
+/** Saves the index after a change to a note. If that fails, the change is undone, so the notes and their index never disagree. */
+function reindex(paths, undo) {
+    try {
+        write(paths.memoryIndex, indexText(paths));
+    }
+    catch (error) {
+        undo();
+        throw error;
+    }
+}
 /** The index, "" when there are no notes, or undefined when it cannot be read, which is not the same. */
 export function readMemoryIndex(paths) {
     try {
@@ -52,8 +96,9 @@ export function updateMemory(paths, input, source) {
         throw new WireError("BAD_REQUEST", "title and content are required");
     mkdirSync(paths.memory, { recursive: true, mode: 0o700 });
     const file = path.join(paths.memory, `${slug}.md`);
+    const previous = existsSync(file) ? readFileSync(file, "utf8") : undefined;
     write(file, `# ${title}\n\n${content.trim()}\n\n_Source: ${source}, ${new Date().toISOString().slice(0, 10)}_\n`);
-    write(paths.memoryIndex, indexText(paths));
+    reindex(paths, () => (previous === undefined ? rmSync(file, { force: true }) : write(file, previous)));
     return { slug, path: file };
 }
 /** Takes a note out of the index and moves it to memory/retired/. Each retirement gets its own file, so reusing a slug loses nothing. */
@@ -69,6 +114,6 @@ export function retireMemory(paths, input) {
     for (let n = 2; existsSync(target); n++)
         target = `${base}-${n}.md`;
     renameSync(file, target);
-    write(paths.memoryIndex, indexText(paths));
+    reindex(paths, () => renameSync(target, file));
     return { slug, path: target };
 }

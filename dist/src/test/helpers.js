@@ -132,7 +132,18 @@ export async function world(respond, options = {}) {
                 }
                 catch { } });
             model.close();
-            rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+            // Processes the test started may still be writing their last files on a slow machine.
+            for (let tries = 1;; tries++) {
+                try {
+                    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+                    break;
+                }
+                catch (error) {
+                    if (tries === 10)
+                        throw error;
+                    await sleep(500);
+                }
+            }
         },
     };
     try {
@@ -181,8 +192,11 @@ else {
 /** Installs the Rex stand-in in a test folder and returns its paths. The state file is only created once. */
 export function fakeRex(dir) {
     const bin = path.join(dir, "rex.cjs"), state = path.join(dir, "rex-state.json");
-    writeFileSync(bin, FAKE_REX);
-    chmodSync(bin, 0o755);
+    // Linux refuses to write a program that is still running, and an earlier Pi in the same folder may have left one.
+    if (!existsSync(bin)) {
+        writeFileSync(bin, FAKE_REX);
+        chmodSync(bin, 0o755);
+    }
     if (!existsSync(state))
         writeFileSync(state, JSON.stringify({ n: 0, opened: [], shown: [], cur: "chat", panes: { chat: { window: "w0", owner: "client:mac", front: null } } }));
     return { bin, state };

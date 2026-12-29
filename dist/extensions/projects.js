@@ -12,7 +12,7 @@ import { COORDINATOR_POLICY, HELP, receiptLines, stateSection } from "./policy.j
 import { MEMORY, memorySection, projectUpdates, recordedSection, STATE } from "./project-context.js";
 import { artifactIds, memorySchema, RETIRE_MEMORY, retireMemorySchema, StringEnum, thinkingLevels, Type } from "./schemas.js";
 const RECEIPT = "pi-projects-receipt", REPORT = "pi-projects-report", TRIGGER = "pi-projects-report-trigger", NOTICE = "pi-projects-notice", STATUS = "pi-projects-status", WIDGET = "pi-projects", WAKE = "pi-projects-wake";
-const WAKE_BATCH_MS = 1500, BUSY_POLL_MS = 300;
+const WAKE_BATCH_MS = 1500, BUSY_POLL_MS = 300, REFRESH_TRIES = 5;
 const EMOJI = { "+1": "👍", eyes: "👀", check: "✅", heart: "❤️" };
 const SECTIONS = ["pi-projects-policy", "project-instructions", MEMORY, STATE];
 export default function piProjectsExtension(pi) {
@@ -51,7 +51,9 @@ export default function piProjectsExtension(pi) {
         wakes = new Map();
         wakeScheduled = false;
         wakesDue = false;
-        waiting = false;
+        delivering = false;
+        /** Ends the current pause() early. */
+        nudge = () => { };
         /** Reports that need a turn, and notices for the next one. Both wait here, not in Pi's queue; see deliver(). */
         triggers = [];
         notices = [];
@@ -67,6 +69,7 @@ export default function piProjectsExtension(pi) {
                 fn(); }, ms);
             this.timers.add(timer);
         }
+        pause(ms) { return new Promise((resolve) => { this.nudge = resolve; this.later(ms, resolve); }); }
         render() { this.tui?.requestRender(); }
         dispose() {
             this.disposed = true;
@@ -193,6 +196,7 @@ export default function piProjectsExtension(pi) {
             b.deliveries.set(delivery.id, delivery);
         b.render();
     }
+    /** Fetches the current state. False means that b.snapshot is still an older one. */
     async function refresh(b, timeoutMs = 5000) {
         if (b.refreshing) {
             b.refreshAgain = true;
@@ -202,10 +206,11 @@ export default function piProjectsExtension(pi) {
             do {
                 b.refreshAgain = false;
                 if (!b.client || b.client.closed)
-                    return;
+                    return false;
                 apply(b, await b.client.request("get_snapshot", {}, timeoutMs));
             } while (b.refreshAgain && !b.disposed);
-        })().catch(() => { }).finally(() => { b.refreshing = undefined; });
+            return true;
+        })().catch(() => false).finally(() => { b.refreshing = undefined; });
         return b.refreshing;
     }
     /** Pi Projects requires Rex; refuse before the supervisor starts or the project is bound. */
@@ -258,11 +263,12 @@ export default function piProjectsExtension(pi) {
         });
         return true;
     }
-    function unbind(deactivate) {
+    /** `keep` when this conversation is only being put away. Leaving the project in it drops what was meant for the project. */
+    function unbind(deactivate, keep = false) {
         const b = bound;
         bound = undefined;
         // Keep in the conversation what was still waiting for a turn. Unfinished wakes come back from the supervisor.
-        for (const message of b ? [...b.notices, ...b.triggers] : [])
+        for (const message of b && keep ? [...b.notices, ...b.triggers] : [])
             pi.sendMessage(message, { triggerTurn: false });
         b?.dispose();
         if (deactivate)
@@ -293,7 +299,7 @@ export default function piProjectsExtension(pi) {
         // Failures and answers typed in a thread's tab still need a turn, with the details in the hidden message (which stays in later context too).
         if (trigger && bound) {
             bound.triggers.push({ customType: TRIGGER, content, display: false, details: { threadId: event.threadId, title, kind, decisionId, body } });
-            deliver(bound);
+            void deliver(bound);
         }
     }
     /**
@@ -307,24 +313,37 @@ export default function piProjectsExtension(pi) {
      * Starts the turns the plugin asks for, one at a time and only while Pi is idle. A message queued into a running turn would skip
      * before_agent_start, and the model would act on it with the state from before that turn.
      */
-    function deliver(b) {
-        if (b.disposed || (!b.triggers.length && !b.wakesDue))
+    async function deliver(b) {
+        if (b.delivering)
             return;
-        if (!b.ctx.isIdle()) {
-            if (b.waiting)
-                return;
-            b.waiting = true;
-            b.later(BUSY_POLL_MS, () => { b.waiting = false; deliver(b); });
-            return;
+        b.delivering = true;
+        let failed = 0;
+        while (!b.disposed && (b.triggers.length || b.wakesDue)) {
+            if (!b.ctx.isIdle()) {
+                await b.pause(BUSY_POLL_MS);
+                continue;
+            }
+            // While the supervisor is away, triggers go out with the last known state and wakes wait for it to come back.
+            if (b.client && !b.client.closed) {
+                if (await refresh(b))
+                    failed = 0;
+                else if (++failed < REFRESH_TRIES) {
+                    await b.pause(1000);
+                    continue;
+                }
+                if (b.disposed || !b.ctx.isIdle())
+                    continue;
+            }
+            const trigger = b.triggers.shift();
+            if (trigger)
+                pi.sendMessage(trigger, { triggerTurn: true, deliverAs: "followUp" });
+            else {
+                b.wakesDue = false;
+                flushWakes(b, failed > 0);
+            }
+            failed = 0;
         }
-        const trigger = b.triggers.shift();
-        if (trigger)
-            pi.sendMessage(trigger, { triggerTurn: true, deliverAs: "followUp" });
-        else {
-            b.wakesDue = false;
-            flushWakes(b);
-        }
-        deliver(b);
+        b.delivering = false;
     }
     /** One coordinator turn for a batch of finished or self-resolved threads, never one turn per thread. */
     function upsertWake(b, item) {
@@ -334,10 +353,10 @@ export default function piProjectsExtension(pi) {
         if (b.wakeScheduled || !b.wakes.size)
             return;
         b.wakeScheduled = true;
-        b.later(WAKE_BATCH_MS, () => { b.wakeScheduled = false; b.wakesDue = true; deliver(b); });
+        b.later(WAKE_BATCH_MS, () => { b.wakeScheduled = false; b.wakesDue = true; void deliver(b); });
     }
     function clearWake(b, threadId) { b.wakes.delete(threadId); }
-    function flushWakes(b) {
+    function flushWakes(b, stale) {
         if (b.disposed || !b.wakes.size)
             return;
         // Offline for a moment: keep the items and let the reconnect snapshot decide what is still current.
@@ -354,7 +373,7 @@ export default function piProjectsExtension(pi) {
         // Hidden from the user, who already has the report cards; it wakes the coordinator once for the whole batch.
         pi.sendMessage({
             customType: WAKE, display: false, details: { items },
-            content: `${lines.join("\n")}\n\n${advice}`,
+            content: `${lines.join("\n")}\n\n${advice}${stale ? " pi-projects-state could not be updated just now, so check these threads with inspect_task first." : ""}`,
         }, { triggerTurn: true, deliverAs: "followUp" });
         const client = b.client;
         void client?.request("ack_wakes", { wakes: items.map((item) => ({ threadId: item.threadId, at: item.at })) }).then(() => { if (!b.disposed)
@@ -487,7 +506,7 @@ export default function piProjectsExtension(pi) {
         // A reload or a session switch keeps the project's panes; only quitting Pi closes them. The supervisor stays up.
         if (event.reason === "quit" && owner === process.pid)
             await b.client?.request("close_viewers", {}, 1000).catch(() => { });
-        unbind(false);
+        unbind(false, true);
         IndexDb.use(projectsRoot, (db) => db.release(b.projectId));
     });
     // Ledger --------------------------------------------------------------------------------------------------------------------------------------
@@ -529,7 +548,7 @@ export default function piProjectsExtension(pi) {
         if (text)
             await bound.client.request("record_chat_message", { author: "coordinator", text }, 2000).catch(() => { });
     });
-    pi.on("agent_settled", () => { const b = bound; b?.later(0, () => deliver(b)); });
+    pi.on("agent_settled", () => { const b = bound; b?.later(0, () => b.nudge()); });
     pi.on("context_with_system", (event) => ({ messages: projectUpdates(event.messages) }));
     pi.on("before_agent_start", async (event, ctx) => {
         const sections = event.systemPromptOptions.sections;

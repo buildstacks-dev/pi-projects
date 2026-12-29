@@ -6,6 +6,8 @@ import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 export const MEMORY = "project-memory", STATE = "pi-projects-state", UPDATE = "pi-projects-update";
 /** Present for as long as a conversation holds a project, or is a worker. */
 const POLICIES = ["pi-projects-policy", "pi-projects-worker"];
+/** Every section that holds one project's data. */
+const PROJECT = ["project-instructions", MEMORY, STATE, "project-worktree", "project-files"];
 export const memorySection = (dir, index) => index.trim() ? `Notes are in ${dir}. Read one when its title is relevant.\n${index.trim()}` : "";
 const unwrap = (name, value) => value.startsWith(`<${name}>\n`) && value.endsWith(`\n</${name}>`) ? value.slice(name.length + 3, -name.length - 4) : value;
 /** The project a section describes, so one project's data is never patched onto another's. */
@@ -22,7 +24,8 @@ export function recordedSection(ctx, name, projectId) {
     const text = unwrap(name, value);
     return projectId && ownerOf(name, text) !== projectId ? undefined : text;
 }
-const LISTS = { "Available models": ", ", Resolved: "; ", "Kept worktrees": "; ", "Pinned files": "; " };
+/** How each list is joined, and where it can be split. Titles may hold a separator too, so an item has to start with its ID. */
+const LISTS = { "Available models": [", ", /, /], Resolved: ["; ", /; (?=T\d+ )/], "Kept worktrees": ["; ", /; (?=T\d+ on )/], "Pinned files": ["; ", /; (?=A\d+ )/] };
 /** Splits a section into items that can change on their own. */
 function parse(name, text) {
     const items = new Map();
@@ -50,8 +53,8 @@ function parse(name, text) {
         else if ((match = /^\d+\. (DEC\d+) /.exec(line)))
             add("question", match[1], line);
         else if ((match = /^(Project ID|Project progress|Project|Folders|Default model|Available models|Kept worktrees|Resolved|Pinned files)(?: \([^)]*\))?: /.exec(line))) {
-            const separator = LISTS[match[1]];
-            add("label", match[1], line, separator ? [match[1], separator, line.slice(match[0].length).split(separator)] : undefined);
+            const how = LISTS[match[1]];
+            add("label", match[1], line, how ? [match[1], how[0], line.slice(match[0].length).split(how[1])] : undefined);
         }
         else
             add("other", line, line);
@@ -108,12 +111,14 @@ export function sectionChange(name, before, after) {
     const short = `Changes to ${name}:\n${lines.join("\n")}`;
     return lines.length && short.length < whole.length ? short : whole;
 }
+const without = (sections) => Object.fromEntries(Object.entries(sections).filter(([name]) => !PROJECT.includes(name)));
 /**
  * Replaces later patches of the project's sections with updates at the same position. The first system message, other sections and
- * tool changes stay as they are. Opening, leaving or switching a project starts over from the full sections Pi recorded.
+ * tool changes stay as they are. Opening, leaving or switching a project starts over: the message that did it carries the project's full
+ * sections, and what earlier messages held of the project before it is taken out.
  */
 export function projectUpdates(messages) {
-    const now = new Map();
+    const now = new Map(), raw = new Map();
     const added = new Set();
     let out = [], first = true, dirty = false;
     for (const message of messages) {
@@ -130,17 +135,28 @@ export function projectUpdates(messages) {
             else if (value !== undefined)
                 now.set(name, unwrap(name, value));
         }
+        for (const name of PROJECT) {
+            const value = sections[name];
+            if (value === null)
+                raw.delete(name);
+            else if (value !== undefined)
+                raw.set(name, value);
+        }
         const touched = [MEMORY, STATE].filter((name) => name in sections && before.get(name) !== now.get(name));
         const owner = ownerOf(STATE, before.get(STATE)) ?? ownerOf(MEMORY, before.get(MEMORY));
         const restart = POLICIES.some((name) => before.has(name) !== now.has(name)) || (before.has(STATE) && !now.has(STATE))
             || touched.some((name) => { const next = ownerOf(name, now.get(name)); return !!owner && !!next && next !== owner; });
         if (first || restart) {
-            if (added.size) {
-                out = out.filter((m) => !added.has(m));
-                added.clear();
-            }
+            const held = out.some((m) => added.has(m) || (m.role === "system" && PROJECT.some((name) => name in (m.sections ?? {}))));
             first = false;
-            out.push(message);
+            if (!held) {
+                out.push(message);
+                continue;
+            }
+            out = out.filter((m) => !added.has(m)).map((m) => (m.role === "system" && m.sections ? { ...m, sections: without(m.sections) } : m));
+            added.clear();
+            out.push({ ...message, sections: { ...without(sections), ...Object.fromEntries(raw) } });
+            dirty = true;
             continue;
         }
         if (!touched.length) {

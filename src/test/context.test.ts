@@ -1,6 +1,7 @@
 // What the model is sent as the project changes: earlier content must stay byte for byte, and the current state must be in it.
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -159,6 +160,14 @@ describe("project updates", () => {
     const prompt = getCurrentSystemPrompt(sent.filter((m) => m.role === "system") as any);
     assert.match(prompt, /P-bbbb0002/);
     assert.doesNotMatch(prompt, /P-aaaa0001|one\.md/);
+    assert.doesNotMatch(JSON.stringify(sent), /P-aaaa0001|one\.md/, "nor in an earlier system message");
+    // Unchanged sections are not in Pi's patch, and a mixed patch has other content. Both must survive.
+    const mixed = new Recorder();
+    mixed.run({ ...A, "project-instructions": "same rules", skills: "old" }, { toolsAdded: [tool("read")] });
+    const after = mixed.run({ ...other, "project-instructions": "same rules", skills: "new" }, { toolsAdded: [tool("grep")] }).filter((m) => m.role === "system") as any;
+    assert.equal(count(JSON.stringify(after), "same rules"), 1);
+    assert.match(getCurrentSystemPrompt(after), /<skills>\nnew/);
+    assert.deepEqual(getCurrentTools(after).map((t) => t.name), ["read", "grep"]);
   });
 
   test("a change names what was added, changed and cleared, and nothing else", () => {
@@ -351,7 +360,7 @@ test("a note list or supervisor that cannot be read is not a deletion", async ()
     asks = mine(w).slice(-2);
     extendsPrefix(asks[0]!, asks[1]!, "offline");
     assert.equal(updatesIn(asks[1]!).length, 0, "the last known state stands");
-    (await import("node:fs")).rmSync(run);
+    rmSync(run);
     renameSync(`${run}-away`, run);
     await until("the supervisor", async () => { try { await w.reconnect(); return true; } catch { return false; } });
     await w.client.request("set_project", { goal: "Recovered goal" });
@@ -418,24 +427,35 @@ test("wakes and failures that come up during a turn wait for it and then see the
   } finally { release(); await host.close(); await w.close(); }
 });
 
-test("closing a project and starting another leaves none of the first one's data in effect", async () => {
-  const w = await world(() => done);
+for (const model of ["native", "script"]) test(`closing a project and starting another leaves none of the first one's data in the request (${model})`, async () => {
+  const w = await world((ask) => (ask.thread === "coordinator" || ask.lastRole === "tool" ? done : call("no_reply_needed", { reason: "ok" })), { model, setup: ({ projectDir }) => writeFileSync(path.join(projectDir, "project-instructions.md"), "FIRST RULES") });
   register(w);
   const host = await coordinator(w);
   try {
     await host.send("/project open Test");
-    await host.say("baseline");
+    await w.client.request("set_project", { goal: "First goal" });
     await w.client.request("update_memory", { slug: "alpha", title: "Alpha secret", content: "x" });
+    await host.say("baseline");
+    await w.client.request("update_memory", { slug: "beta", title: "Beta secret", content: "x" });
     await host.say("changed");
-    assert.match(mine(w).at(-1)!.all, /Alpha secret/);
+    for (const part of [/Alpha secret/, /Beta secret/, /First goal/, /FIRST RULES/]) assert.match(mine(w).at(-1)!.all, part);
+    // A notice still waiting for the next turn belongs to this project too.
+    await w.start("OLD THREAD");
+    await w.state("T01", "idle");
+    await host.send("/resolve T01");
+    await until("the card", async () => (await host.entries("pi-projects-report")).length === 1);
     await host.send("/project archive");
-    await host.say("no project");
-    assert.doesNotMatch(mine(w).at(-1)!.all, /Alpha secret|Project ID/);
+    if (model === "native") {
+      await host.say("no project");
+      assert.doesNotMatch(mine(w).at(-1)!.all, /Alpha|Beta|First goal|FIRST RULES|Project ID|OLD THREAD/);
+    }
     await host.send("/project init Second");
     await host.say("second");
     const last = mine(w).at(-1)!;
     assert.match(last.all, /Project: Second/);
-    assert.doesNotMatch(last.all, /Alpha secret|P-test0001/);
+    assert.doesNotMatch(last.all, /Alpha|Beta|First goal|FIRST RULES|P-test0001|OLD THREAD/);
+    await host.say("still second");
+    extendsPrefix(last, mine(w).at(-1)!, "after the switch");
   } finally { await host.close(); await w.close(); }
 });
 
@@ -501,6 +521,75 @@ test("both roles retire a note, its contents stay, and it can come back", async 
     await assert.rejects(w.client.request("update_memory", { slug: "index", title: "x", content: "x" }), /reserved/);
     assert.ok(existsSync(memoryIndex));
   } finally { await w.close(); }
+});
+
+test("a note that cannot be read breaks neither the list nor a wake", async () => {
+  const w = await world((ask) => (ask.thread === "coordinator" || ask.lastRole === "tool" ? done : call("post_update", { text: "FRESH REPORT" })));
+  register(w);
+  const host = await coordinator(w);
+  const paths = projectPaths(w.projectsRoot, w.projectId), alpha = path.join(paths.memory, "alpha.md");
+  try {
+    await host.send("/project open Test");
+    for (const slug of ["alpha", "other"]) await w.client.request("update_memory", { slug, title: `Title ${slug}`, content: "x" });
+    await host.say("baseline");
+    chmodSync(alpha, 0);
+    await w.start("Finish");
+    const wake = await until("the wake", () => mine(w).find((a) => a.last.includes("finished with a report")));
+    assert.match(wake.all, /T01 latest report: FRESH REPORT/);
+    assert.match(wake.all, /- T01 · Finish · idle/);
+    await w.client.request("retire_memory", { slug: "other" });
+    assert.equal(readFileSync(paths.memoryIndex, "utf8"), "- Title alpha (alpha.md)\n", "the unreadable note keeps its title");
+    assert.deepEqual((await w.snapshot()).memory.map((m) => m.title), ["Title alpha"]);
+    await sleep(2000);
+    assert.equal(mine(w).filter((a) => a.last.includes("finished with a report")).length, 1, "one wake");
+  } finally { await host.close(); await w.close(); }
+});
+
+test("a wake waits for the state when a snapshot fails, and is neither lost nor repeated", async () => {
+  const w = await world((ask) => (ask.thread === "coordinator" || ask.lastRole === "tool" ? done : call("post_update", { text: "FRESH REPORT" })));
+  register(w);
+  // Refuses the coordinator's snapshots while this file exists.
+  const flag = path.join(w.dir, "refuse"), patch = path.join(w.dir, "refuse.js");
+  const client = new URL("../protocol/client.js", import.meta.url).href;
+  writeFileSync(patch, `import { existsSync } from "node:fs"; import { WireClient } from ${JSON.stringify(client)};
+const request = WireClient.prototype.request;
+WireClient.prototype.request = function (op, ...rest) { return op === "get_snapshot" && existsSync(${JSON.stringify(flag)}) ? Promise.reject(new Error("refused")) : request.call(this, op, ...rest); };
+export default () => {};`);
+  const host = await coordinator(w, { extensions: [patch] });
+  try {
+    await host.send("/project open Test");
+    await host.say("baseline");
+    writeFileSync(flag, "");
+    await w.start("Finish");
+    await w.state("T01", "idle");
+    await sleep(2500);
+    assert.ok(!mine(w).some((a) => a.last.includes("finished with a report")), "held back");
+    rmSync(flag);
+    const wake = await until("the wake", () => mine(w).find((a) => a.last.includes("finished with a report")));
+    assert.match(wake.all, /T01 latest report: FRESH REPORT/);
+    await sleep(2000);
+    assert.equal(mine(w).filter((a) => a.last.includes("finished with a report")).length, 1);
+  } finally { await host.close(); await w.close(); }
+});
+
+test("a change to the notes whose index cannot be saved is undone", () => {
+  const paths = projectPaths(mkdtempSync(path.join(tmpdir(), "pi-projects-notes-")), "P-a");
+  try {
+    mkdirSync(paths.memory, { recursive: true });
+    const save = (content: string) => updateMemory(paths, { slug: "one", title: "One", content }, "test");
+    save("first");
+    const index = readFileSync(paths.memoryIndex, "utf8");
+    mkdirSync(`${paths.memoryIndex}.tmp`); // makes saving the index fail
+    assert.throws(() => retireMemory(paths, { slug: "one" }));
+    assert.throws(() => save("second"));
+    assert.throws(() => updateMemory(paths, { slug: "two", title: "Two", content: "x" }, "test"));
+    assert.match(readFileSync(path.join(paths.memory, "one.md"), "utf8"), /first/);
+    assert.ok(!existsSync(path.join(paths.memory, "two.md")));
+    assert.equal(readFileSync(paths.memoryIndex, "utf8"), index);
+    rmSync(`${paths.memoryIndex}.tmp`, { recursive: true });
+    retireMemory(paths, { slug: "one" });
+    assert.equal(readMemoryIndex(paths)!.trim(), "");
+  } finally { rmSync(paths.root, { recursive: true, force: true }); }
 });
 
 test("static policy says what belongs in memory and when to check it", () => {
