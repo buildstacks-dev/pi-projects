@@ -41,6 +41,8 @@ const WORKER_OPS = new Set(["worker_checklist", "worker_post", "worker_decision"
   "worker_job_output", "worker_stop_job", "worker_dialog", "worker_unshowable", "worker_screen", "get_worker_context"]);
 const READ_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "inspect_task", "list_tasks", "list_messages", "job_output", "worker_list_peers",
   "worker_list_jobs", "worker_job_output", "worker_dialog", "worker_screen", "get_worker_context", "open_rex_view", "close_overview", "close_viewers", "ack_events", "set_palette", "shutdown", "restart_now", "check_worktree", "init_repo", "write_logs"]);
+/** What a Pi that leaves may still ask of a supervisor that is ending. */
+const PARTING_OPS = new Set(["ack_events", "close_viewers"]);
 /** What a coordinator that was away has to hear about. The rest is in the snapshot. */
 const MISSED = ["worker_update", "decision_requested", "decision_text_reply", "thread_state_changed", "thread_reopened", "thread_resolved", "worktree_finished", "peer_message"];
 
@@ -69,6 +71,11 @@ export class Daemon {
   /** The user ends the project's work. */
   private ending = false;
   private replacing = false;
+  /** The database is closed. */
+  private finished = false;
+  /** The panes were closed with the project, so one that comes back late has to go too. */
+  private panesClosed = false;
+  private closingPanes?: Promise<void>;
   private idleTimer?: NodeJS.Timeout;
   private closing?: Promise<void>;
   /** `successor`: this supervisor made way for an update, and there is work or someone waiting for the next one. */
@@ -231,7 +238,7 @@ export class Daemon {
     const counted = client.role !== "worker" && op !== "shutdown" && op !== "restart_now";
     if (counted) this.requests++;
     try {
-      if (this.closing) throw new WireError("RESTARTING", "The project supervisor is closing or restarting. Nothing was done. Try again in a moment.");
+      if (this.finished || (this.closing && !(client.role === "coordinator" && PARTING_OPS.has(op)))) throw new WireError("RESTARTING", "The project supervisor is closing or restarting. Nothing was done. Try again in a moment.");
       if (typeof reqId !== "string" || typeof op !== "string") throw new WireError("BAD_REQUEST", "op and reqId are required");
       if (v !== PROTOCOL) throw new WireError("PROTOCOL_MISMATCH", `Supervisor speaks protocol ${PROTOCOL}, client sent ${v}`, { version: VERSION, protocol: PROTOCOL });
       if (op === "hello") return reply({ ok: true, data: this.hello(client, body) });
@@ -263,7 +270,8 @@ export class Daemon {
     if (body.role === "coordinator") {
       this.rex.setCoordinator(body.rexBin || this.options.rexBin, body.rexBlock || undefined);
       this.store.tx(() => this.store.setState("coordinator_trusted", body.projectTrusted ? "1" : "0"));
-    } else this.rex.attached(client.scope!, client.rexBlock);
+    } else if (body.returning && this.panesClosed) setImmediate(() => this.closeViewers((c) => c === client));
+    else this.rex.attached(client.scope!, client.rexBlock);
     const after = body.role === "coordinator" ? Number(body.afterSeq ?? this.store.state("coordinator_seq") ?? 0) : body.afterSeq;
     // `build` also says that this supervisor notices updates itself. What a client reports about versions never restarts it.
     return { version: VERSION, protocol: PROTOCOL, build: this.options.build ?? VERSION, snapshot: this.snapshot(), ...(body.role === "viewer" ? { palette: this.palette() } : {}), missed: after === undefined ? [] : this.store.eventsAfter(Number(after), MISSED) };
@@ -477,6 +485,7 @@ export class Daemon {
         return { defaultModel: store.projectRow().default_model };
       }
       case "open_rex_view": {
+        this.panesClosed = false;
         if (b.scope === "overview") return this.rex.open("overview", store.projectRow().name, b.focus !== false).then(() => ({}));
         const thread = store.requireThread(b.scope);
         return this.rex.visit(thread.id, `${thread.id} · ${thread.title}`, client.rexBlock).then((problem) => ({ problem }));
@@ -486,8 +495,9 @@ export class Daemon {
       case "close_viewers": {
         if (role !== "coordinator") throw new WireError("BAD_REQUEST", "close_viewers is only available to the coordinator");
         // Quitting Pi closes the project's panes, but the supervisor, threads and jobs keep running.
+        this.panesClosed = true;
         this.closeViewers();
-        void this.rex.closeAll().catch((error: Error) => this.log.write(`rex: could not close panes: ${error.message}`));
+        this.closingPanes = this.rex.closeAll().catch((error: Error) => this.log.write(`rex: could not close panes: ${error.message}`));
         return {};
       }
       case "shutdown": {
@@ -749,8 +759,10 @@ export class Daemon {
       for (const client of this.clients) client.socket.end();
       await Promise.race([listening, new Promise<void>((resolve) => setTimeout(() => { for (const c of this.clients) c.socket.destroy(); resolve(); }, 300))]);
       rmSync(this.paths.socket, { force: true });
+      await this.closingPanes;
       const successor = handOver && !this.ending && (watched || this.working());
       this.jobs.detach();
+      this.finished = true;
       this.store.close();
       this.unlock();
       this.onClosed?.(successor);

@@ -1117,14 +1117,19 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     const b = bound;
     if (!b) return void need();
     if (steppedDown(b)) return;
-    await refresh(b, 2000);
-    const s = b.snapshot, count = (state: string) => s!.threads.filter((t) => t.state === state).length;
-    const online = !!b.client && !b.client.closed;
-    if (online) {
-      // What this conversation has shown must not come again when the project is opened.
-      if (b.ackSeq) await b.client!.request("ack_events", { seq: b.ackSeq }, 2000).catch(() => {});
-      await b.client!.request("close_viewers", {}, 2000).catch(() => {});
+    // If the supervisor is restarting, the next one has to close the panes. Without that they stay, and keep it running.
+    let online = false, gone: WireClient | undefined;
+    for (let tries = 0; tries < 3 && !online; tries++) {
+      try { gone = (await ready(15_000, gone)).client; } catch { if (b.disposed) return; break; }
+      // Another Pi may have the project by now, and these would be its panes.
+      if (bound !== b || steppedDown(b)) return;
+      online = await gone.request("close_viewers", {}, 5000).then(() => true, () => false);
     }
+    // What this conversation has shown must not come again when the project is opened.
+    if (online && b.ackSeq) await gone!.request("ack_events", { seq: b.ackSeq }, 2000).catch(() => {});
+    await refresh(b, 2000);
+    if (bound !== b || steppedDown(b)) return;
+    const s = b.snapshot, count = (state: string) => s!.threads.filter((t) => t.state === state).length;
     const { IndexDb } = await load();
     unbind(true);
     IndexDb.use(projectsRoot, (db) => { if (db.get(b.projectId)?.active_coordinator_pid === process.pid) db.unbind(b.projectId); });

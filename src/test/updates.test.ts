@@ -7,6 +7,7 @@ import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { projectPaths } from "../config/paths.js";
 import { readLock } from "../protocol/launch.js";
+import { OverviewApp } from "../viewer/overview-app.js";
 import { alive, type Ask, coordinator, type Host, register, type Say, sleep, until, updatePlugin, type World, type WorldOptions, world } from "./helpers.js";
 
 const done: Say = { text: "ok" };
@@ -275,6 +276,43 @@ test("missing plugin files are reported to a Pi that is open", () => withWorld({
     await host.send("/newtask Short");
     await rests(w, "T01", "idle");
   } finally { await host.close(); }
+}));
+
+test("closing while the supervisor restarts, or right after it crashed, still closes the panes", () => withWorld({
+  timings: { idleExitMs: 1500 },
+  setup: ({ agentDir }) => { mkdirSync(path.join(agentDir, "extensions")); writeFileSync(path.join(agentDir, "extensions", "slow.js"),
+    `export default () => { if (process.env.PI_PROJECT_ROLE === "worker") process.prependListener("SIGTERM", () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200)); };`); },
+}, async (w) => {
+  register(w);
+  // A supervisor that this Pi starts after the crash gets the same times.
+  const host = await coordinator(w, { env: { PI_PROJECTS_TIMINGS: w.launch.env!.PI_PROJECTS_TIMINGS! } }), panes: OverviewApp[] = [];
+  const pane = async () => {
+    let open = true;
+    const terminal = new Proxy({ columns: 80, rows: 40, kittyProtocolActive: false, drainInput: async () => {} } as any, { get: (t, k) => (k in t ? t[k] : () => {}) });
+    const app = new OverviewApp({ projectId: w.projectId, projectsRoot: w.projectsRoot, terminal, onExit: () => { open = false; } });
+    panes.push(app);
+    app.start();
+    await until("the pane to connect", () => (app as any).client);
+    return () => open;
+  };
+  try {
+    let opened = 0;
+    for (const how of ["restart", "crash"]) {
+      await host.send("/project open Test");
+      if (how === "restart") { await host.send("/newtask One"); await rests(w, "T01", "idle"); }
+      opened++;
+      await until("the Overview", () => (log(w).match(/rex: opened overview/g)?.length ?? 0) === opened);
+      const open = await pane(), old = w.supervisorPid();
+      w.client.close();
+      if (how === "restart") { updatePlugin(w); await until("the supervisor to end", () => log(w).includes("supervisor stopping")); }
+      else process.kill(old, "SIGKILL");
+      await host.send("/project close");
+      assert.match(host.notices.at(-1)!, /Test is closed here\. /, how);
+      assert.doesNotMatch(host.notices.at(-1)!, /could not be reached/, how);
+      await until(`the pane to close after a ${how}`, () => !open(), 6000);
+      await until("the supervisor to end by itself", () => !readLock(w.projectsRoot, w.projectId));
+    }
+  } finally { for (const app of panes) app.quit(); await host.close(); }
 }));
 
 /** The last version without update detection. CI has no history, so this runs only where the commit is present. */

@@ -29,6 +29,8 @@ const WORKER_OPS = new Set(["worker_checklist", "worker_post", "worker_decision"
     "worker_job_output", "worker_stop_job", "worker_dialog", "worker_unshowable", "worker_screen", "get_worker_context"]);
 const READ_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "inspect_task", "list_tasks", "list_messages", "job_output", "worker_list_peers",
     "worker_list_jobs", "worker_job_output", "worker_dialog", "worker_screen", "get_worker_context", "open_rex_view", "close_overview", "close_viewers", "ack_events", "set_palette", "shutdown", "restart_now", "check_worktree", "init_repo", "write_logs"]);
+/** What a Pi that leaves may still ask of a supervisor that is ending. */
+const PARTING_OPS = new Set(["ack_events", "close_viewers"]);
 /** What a coordinator that was away has to hear about. The rest is in the snapshot. */
 const MISSED = ["worker_update", "decision_requested", "decision_text_reply", "thread_state_changed", "thread_reopened", "thread_resolved", "worktree_finished", "peer_message"];
 export class Daemon {
@@ -55,6 +57,11 @@ export class Daemon {
     /** The user ends the project's work. */
     ending = false;
     replacing = false;
+    /** The database is closed. */
+    finished = false;
+    /** The panes were closed with the project, so one that comes back late has to go too. */
+    panesClosed = false;
+    closingPanes;
     idleTimer;
     closing;
     /** `successor`: this supervisor made way for an update, and there is work or someone waiting for the next one. */
@@ -246,7 +253,7 @@ export class Daemon {
         if (counted)
             this.requests++;
         try {
-            if (this.closing)
+            if (this.finished || (this.closing && !(client.role === "coordinator" && PARTING_OPS.has(op))))
                 throw new WireError("RESTARTING", "The project supervisor is closing or restarting. Nothing was done. Try again in a moment.");
             if (typeof reqId !== "string" || typeof op !== "string")
                 throw new WireError("BAD_REQUEST", "op and reqId are required");
@@ -295,6 +302,8 @@ export class Daemon {
             this.rex.setCoordinator(body.rexBin || this.options.rexBin, body.rexBlock || undefined);
             this.store.tx(() => this.store.setState("coordinator_trusted", body.projectTrusted ? "1" : "0"));
         }
+        else if (body.returning && this.panesClosed)
+            setImmediate(() => this.closeViewers((c) => c === client));
         else
             this.rex.attached(client.scope, client.rexBlock);
         const after = body.role === "coordinator" ? Number(body.afterSeq ?? this.store.state("coordinator_seq") ?? 0) : body.afterSeq;
@@ -544,6 +553,7 @@ export class Daemon {
                 return { defaultModel: store.projectRow().default_model };
             }
             case "open_rex_view": {
+                this.panesClosed = false;
                 if (b.scope === "overview")
                     return this.rex.open("overview", store.projectRow().name, b.focus !== false).then(() => ({}));
                 const thread = store.requireThread(b.scope);
@@ -557,8 +567,9 @@ export class Daemon {
                 if (role !== "coordinator")
                     throw new WireError("BAD_REQUEST", "close_viewers is only available to the coordinator");
                 // Quitting Pi closes the project's panes, but the supervisor, threads and jobs keep running.
+                this.panesClosed = true;
                 this.closeViewers();
-                void this.rex.closeAll().catch((error) => this.log.write(`rex: could not close panes: ${error.message}`));
+                this.closingPanes = this.rex.closeAll().catch((error) => this.log.write(`rex: could not close panes: ${error.message}`));
                 return {};
             }
             case "shutdown": {
@@ -895,8 +906,10 @@ export class Daemon {
             await Promise.race([listening, new Promise((resolve) => setTimeout(() => { for (const c of this.clients)
                     c.socket.destroy(); resolve(); }, 300))]);
             rmSync(this.paths.socket, { force: true });
+            await this.closingPanes;
             const successor = handOver && !this.ending && (watched || this.working());
             this.jobs.detach();
+            this.finished = true;
             this.store.close();
             this.unlock();
             this.onClosed?.(successor);

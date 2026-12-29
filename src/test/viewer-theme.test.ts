@@ -23,7 +23,12 @@ class FakeTerminal implements Terminal {
   kittyProtocolActive = false;
   constructor(public columns: number, public rows: number) {}
   start(onInput: (data: string) => void, onResize: () => void): void { this.onInput = onInput; this.onResize = onResize; }
-  stop(): void {} async drainInput(): Promise<void> {} write(): void {} moveBy(): void {} hideCursor(): void {} showCursor(): void {}
+  readonly clipboard: string[] = [];
+  stop(): void {} async drainInput(): Promise<void> {} moveBy(): void {} hideCursor(): void {} showCursor(): void {}
+  write(data: string): void {
+    const copy = /^\u001b\]52;c;([^\u0007]*)\u0007$/.exec(data);
+    if (copy) this.clipboard.push(Buffer.from(copy[1]!, "base64").toString());
+  }
   clearLine(): void {} clearFromCursor(): void {} clearScreen(): void {} setTitle(): void {} setProgress(): void {} setProgramStatus(): void {}
   type(...keys: string[]): void { for (const key of keys) this.onInput!(key); }
   resize(columns: number, rows: number): void { this.columns = columns; this.rows = rows; this.onResize!(); }
@@ -373,6 +378,163 @@ test("clicking a row selects the item shown there, after scrolling, resizing, fi
     progress(0); await sweep("without progress");
     v.terminal.type("/", "1", ENTER); await sweep("filtered");
     assert.ok(clicks > 40, `${clicks} clicks`);
+  } finally { v.app.quit(); }
+});
+
+test("thread tab: comment overlay stays within bounds and keeps cursor and keys visible across narrow and short panes", async () => {
+  const at = Date.now();
+  const t = thread(1, { state: "idle" });
+  const detail = {
+    thread: t, decisions: [], artifacts: [], notice: null, jobs: [],
+    timeline: [{ kind: "update", id: "U1", at, text: "First selectable row in the thread\nSecond selectable row in the thread\nThird selectable row" }],
+  };
+  for (const [columns, rows] of SIZES) {
+    setPalette(palette(8));
+    const v = offline(columns, rows, { threads: [t] }, "T01", detail);
+    try {
+      await sleep(150);
+      const y = v.screen().split("\n").findIndex((l) => l.includes("selectable")) + 1;
+      assert.ok(y > 0, `${columns}x${rows}\n${v.screen()}`);
+      const endY = Math.max(y, Math.min(rows - 3, y + 1));
+      v.terminal.type(`\u001b[<0;2;${y}M`, `\u001b[<32;${Math.min(columns - 2, 20)};${endY}M`, `\u001b[<0;${Math.min(columns - 2, 20)};${endY}m`);
+      await v.shows(/c comment/);
+      v.terminal.type("c", ..."word ".repeat(30), ..."CURSOR_END");
+      await sleep(150);
+      const where = `${columns}x${rows}\n${v.screen()}`;
+      assert.equal(v.raw().length, rows, where);
+      for (const line of v.raw()) assert.ok(visibleWidth(line) <= columns, where);
+      assert.match(v.screen(), /CURSOR_END/, where);
+      assert.match(v.screen(), /Enter (?:add to draft|add) {3}Esc (?:cancel|no)/, where);
+      v.terminal.type(ESC);
+      await sleep(80);
+      assert.equal(v.raw().length, rows, where);
+    } finally { v.app.quit(); setPalette(undefined); }
+  }
+  // Divider drag resizing and wheel scrolling still work alongside selection and commenting.
+  const split = offline(130, 30, { threads: [t] }, "T01", {
+    ...detail, timeline: Array.from({ length: 14 }, (_, i) => ({ kind: "update", id: `U${i}`, at, text: `Timeline row ${i + 1}` })),
+  });
+  try {
+    split.inner.detailed = true;
+    split.inner.stream = [{ kind: "text", id: "s1", text: "Live stream line" }];
+    split.inner.render();
+    await sleep(180);
+    assert.doesNotMatch(split.screen(), /Timeline row 1\b/);
+    const y = split.screen().split("\n").findIndex((l) => l.includes("Timeline row")) + 1;
+    split.terminal.type(`\u001b[<0;2;${y}M`, `\u001b[<32;16;${y}M`, `\u001b[<0;16;${y}m`, "c", ..."Looks good", ENTER, ESC);
+    await sleep(120);
+    const dividerAt = () => split.screen().split("\n").find((l) => l.includes("Live stream"))?.lastIndexOf("│");
+    const before = dividerAt();
+    assert.ok(before && before > 60);
+    const row = split.screen().split("\n").findIndex((l) => l.includes("Timeline row")) + 1;
+    split.terminal.type(`\u001b[<0;2;${row}M`, `\u001b[<32;16;${row}M`, `\u001b[<0;16;${row}m`);
+    await split.shows(/c comment/);
+    split.terminal.type(`\u001b[<0;${before + 1};8M`, "\u001b[<32;61;8M", "\u001b[<0;61;8m");
+    await until("divider drag after commenting", () => dividerAt() === 60);
+    assert.equal(split.app.tui.hasActiveSelection(), false);
+    assert.doesNotMatch(split.screen(), /c comment/);
+    split.terminal.type(...Array<string>(24).fill("\u001b[<64;10;10M"));
+    await until("wheel scroll after commenting", () => /Timeline row 1\b/.test(split.screen()));
+  } finally { split.app.quit(); }
+});
+
+test("thread tab: inactive screen selections stay forgotten, and timeline quotes follow their document", async () => {
+  const at = Date.now();
+  const t = thread(1, { state: "idle", title: "Alpha heading" });
+  const item = (id: string, text: string) => ({ kind: "update", id, at, text });
+  const original = item("U1", "Original timeline row");
+  const detail = { thread: t, decisions: [], artifacts: [], notice: null, jobs: [], timeline: [original] };
+  const v = offline(70, 40, { threads: [t] }, "T01", detail);
+  const draw = (next: typeof detail) => { v.inner.detail = next; v.app.tui.renderNow(); };
+  const drag = (row: number, from: number, to: number) =>
+    v.terminal.type(`\u001b[<0;${from};${row}M`, `\u001b[<32;${to};${row}M`, `\u001b[<0;${to};${row}m`);
+  try {
+    await v.shows(/Original timeline row/);
+    const title = v.screen().split("\n")[0]!.indexOf("Alpha heading") + 1;
+    assert.ok(title > 0);
+    drag(1, title, title + 4);
+    await v.shows(/c comment/);
+    draw({ ...detail, thread: { ...t, title: "" } });
+    assert.equal(v.app.tui.hasActiveSelection(), false);
+    draw({ ...detail, thread: { ...t, title: "Omega heading" } });
+    v.terminal.type("c", "c");
+    await v.shows(/Select text first/);
+    assert.equal(v.app.tui.hasActiveSelection(), false);
+    assert.doesNotMatch(v.screen(), /Comment on selection|c comment/);
+
+    const row = v.screen().split("\n").findIndex((line) => line.includes("Original timeline row")) + 1;
+    assert.ok(row > 0);
+    drag(row, 2, 9);
+    await v.shows(/c comment/);
+    const appended = item("U2", "Appended timeline row");
+    draw({ ...detail, timeline: [original, appended] });
+    assert.match(v.screen(), /c comment/, "an append does not change selected document coordinates");
+    v.terminal.type("c");
+    await v.shows(/Comment on selection[\s\S]*▎ Original/);
+    v.terminal.type(ESC);
+    draw({ ...detail, timeline: [item("U1", "Replaced timeline row"), appended] });
+    v.terminal.type("c", "c");
+    v.app.tui.renderNow();
+    assert.equal(v.app.tui.hasActiveSelection(), false);
+    assert.doesNotMatch(v.screen(), /Comment on selection|c comment/);
+  } finally { v.app.quit(); }
+});
+
+function streamingSelection() {
+  const t = thread(1, { state: "running" });
+  const v = offline(60, 40, { threads: [t] }, "T01", { thread: t, decisions: [], artifacts: [], jobs: [], timeline: [] });
+  v.inner.detailed = true;
+  const item = (id: string, text: string, append = false) => {
+    v.inner.ephemeral({ item: { id, kind: "text", text }, append });
+    v.app.tui.renderNow();
+  };
+  item("first", "Stable first line");
+  item("second", "Streaming");
+  const row = v.screen().split("\n").findIndex((line) => line.includes("Stable first line")) + 1;
+  assert.ok(row > 0);
+  const drag = () => v.terminal.type(`\u001b[<0;2;${row}M`, `\u001b[<32;18;${row}M`);
+  const release = () => v.terminal.type(`\u001b[<0;18;${row}m`);
+  return { v, item, drag, release };
+}
+
+test("thread tab: a token below an active live drag does not interrupt copy-on-release", () => {
+  const { v, item, drag, release } = streamingSelection();
+  try {
+    drag();
+    assert.equal(v.app.tui.hasActiveSelection(), true);
+    item("second", " more", true);
+    assert.match(v.screen(), /Streaming more/);
+    assert.deepEqual(v.terminal.clipboard, [], "copy waits for release");
+    release();
+    assert.deepEqual(v.terminal.clipboard, ["Stable first line"]);
+    assert.equal(v.app.tui.hasActiveSelection(), true);
+  } finally { v.app.quit(); }
+});
+
+test("thread tab: streaming below a completed live selection keeps the quote available", async () => {
+  const { v, item, drag, release } = streamingSelection();
+  try {
+    drag(); release();
+    await v.shows(/c comment/);
+    item("second", " more", true);
+    v.terminal.type("c");
+    await v.shows(/Comment on selection[\s\S]*▎ Stable first line/);
+    assert.deepEqual(v.terminal.clipboard, ["Stable first line"]);
+  } finally { v.app.quit(); }
+});
+
+test("thread tab: replacing selected live text invalidates its quote without resetting pi-tui", async () => {
+  const { v, item, drag, release } = streamingSelection();
+  try {
+    drag(); release();
+    await v.shows(/c comment/);
+    item("first", "Replaced first line");
+    assert.equal(v.app.tui.hasActiveSelection(), true, "only the remembered quote is invalidated on render");
+    item("first", "Stable first line");
+    v.terminal.type("c", "c");
+    await v.shows(/Select text first/);
+    assert.doesNotMatch(v.screen(), /Comment on selection|c comment/);
+    assert.deepEqual(v.terminal.clipboard, ["Stable first line"]);
   } finally { v.app.quit(); }
 });
 

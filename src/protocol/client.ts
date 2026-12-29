@@ -8,6 +8,8 @@ export interface HelloOptions {
   /** The version on disk now. It differs from `version` when the package was updated while this program ran. */
   installed?: string;
   pid?: number; projectTrusted?: boolean;
+  /** A pane that was connected before, so it was not opened just now. */
+  returning?: boolean;
 }
 
 /** One connection to the supervisor. Create a new instance to reconnect. */

@@ -7,6 +7,7 @@
 - Two supervisors can no longer run for one project when several start at the same moment after a crash.
 - A supervisor with only resting workers now ends by itself after 10 minutes. Before, a resting worker kept it running.
 - Requests and messages sent while the supervisor restarts are sent again once it is back, instead of failing.
+- In a thread's tab, selecting text with the mouse still copies it and now offers `c` to add a comment. Submitting in the comment overlay appends the quoted lines (`> `) and your comment to that thread's reply draft and opens the reply box without sending automatically; `Esc` cancels without changing the draft or selection.
 
 - `/project open` now resumes the coordinator's last conversation, with its transcript on screen and in context, instead of attaching the project to a new, empty one. This also holds after `/project close` and `/project archive`. `/new` in an open project starts an empty conversation that keeps the project, and later opens resume that one; `/fork`, and `/resume` to an earlier conversation of the project, take it along too. A conversation you leave this way stays saved, and you are told how to return to it.
 - If the last conversation is missing, damaged, from another folder or still open in another Pi, the project opens in the current conversation or a new one and says why. Two Pi processes no longer get the same conversation, a cancelled or failed switch leaves the project as it was, and a Pi whose project was taken over leaves it, so reports and wakes no longer come in both.
