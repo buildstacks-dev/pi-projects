@@ -1,4 +1,4 @@
-import { CURSOR_MARKER, Editor, HStack, Markdown, ScrollView, stripTerminalSequences, truncateToWidth, visibleWidth, VStack } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, Editor, HStack, Markdown, stripTerminalSequences, truncateToWidth, visibleWidth, VStack } from "@earendil-works/pi-tui";
 import { BaseApp, hintLine, Lines } from "./base-app.js";
 import { accent, added, age, bold, check, chip, clean, clip, cut, dim, duration, editorTheme, EMOJI, error, italic, markdownTheme, muted, oneLine, output, paint, panelBg, peer, removed, roomy, row, rule, scrollbar, STATE, styled, success, thinking, warning, wrap } from "./style.js";
 const SPLIT_WIDTH = 120, CHECKLIST_SHOWN = 4, OUTPUT_SHOWN = 6, STREAM_KEPT = 400;
@@ -14,13 +14,12 @@ export class ThreadApp extends BaseApp {
     job;
     /** Markdown is parsed once per item and width, so live updates stay cheap in long threads. */
     cache = new Map();
-    timelineSignatures = [];
     lastWidth = 0;
     constructor(options) {
         super(options);
         this.scope = this.threadId = options.threadId.toUpperCase();
         this.clockMs = 1000;
-        const pane = (build) => new ScrollView(new Lines(build), { follow: "end", primary: true, scrollbar: "auto", ...scrollbar });
+        const pane = (build) => this.selectablePane(build, { follow: "end", primary: true, scrollbar: "auto", ...scrollbar });
         // One blank column on each side keeps the text off the edges and the divider.
         this.main = pane((width) => { const w = Math.max(8, width - 2); return (this.job ? this.renderJob(w) : [...this.renderTimeline(w), ...this.renderSteps(w)]).map((line) => ` ${line}`); });
         this.live = pane((width) => { const w = Math.max(8, width - 2); return this.shade([...this.renderStream(w), ...(this.split() ? [] : this.renderSteps(w))], width); });
@@ -101,12 +100,8 @@ export class ThreadApp extends BaseApp {
     get thread() { return this.detail?.thread; }
     async load(client) {
         this.detail = await client.request("get_thread", { threadId: this.threadId });
-        const nextSignatures = this.detail.timeline.map((item) => [`${item.kind}:${item.id}`, JSON.stringify(item)]);
-        if (this.timelineSignatures.some(([key, sig], i) => nextSignatures[i]?.[0] !== key || nextSignatures[i]?.[1] !== sig))
-            this.clearSelection();
-        this.timelineSignatures = nextSignatures;
         // The timeline holds only the newest items, so forget the text of those that dropped out.
-        const shown = new Set(nextSignatures.map(([key]) => key));
+        const shown = new Set(this.detail.timeline.map((item) => `${item.kind}:${item.id}`));
         for (const key of this.cache.keys())
             if (!shown.has(key))
                 this.cache.delete(key);
@@ -136,10 +131,8 @@ export class ThreadApp extends BaseApp {
             known.text += item.text;
         else
             Object.assign(known, item);
-        if (this.stream.length > STREAM_KEPT) {
+        if (this.stream.length > STREAM_KEPT)
             this.stream.splice(0, this.stream.length - STREAM_KEPT);
-            this.clearSelection();
-        }
     }
     // Header, cards and footer --------------------------------------------------------------------------------------------------------------
     renderHeader(full) {
@@ -234,7 +227,7 @@ export class ThreadApp extends BaseApp {
             ...list.items.flatMap((i) => wrap(i.status === "done" ? muted(oneLine(i.text)) : oneLine(i.text), width - 4).map((line, n) => `${n ? "    " : `  ${check(i.status)} `}${line}`))];
     }
     hints() {
-        const comment = this.selectedText() ? [["c", "comment"]] : [];
+        const comment = this.hasCommentSelection() ? [["c", "comment"]] : [];
         if (this.job)
             return [...comment, ["Esc", "back"], ...(this.job.status === "running" ? [["x", "stop job"]] : []), ["J", "jobs"], ["q", "close"]];
         const keys = [...comment, ...(this.pendingDecisions().length ? [["a", "answer"], ["r", "reply"]] : [["r", "reply"]])];
@@ -325,18 +318,21 @@ export class ThreadApp extends BaseApp {
         return [row(`${muted(j.id)}  ${bold(oneLine(j.description))}`, muted(`${j.status}${j.exitCode === null ? "" : ` · exit ${j.exitCode}`}`), width), ...wrap(styled(`$ ${clean(j.command)}`, muted), width), "", ...wrap(clean(j.output) || muted("(no output yet)"), width)];
     }
     // Keys ------------------------------------------------------------------------------------------------------------------------------------------
-    back() { if (this.job) {
-        this.job = undefined;
-        this.clearSelection();
-    } }
+    selectionView() {
+        return this.job ? `job:${this.job.id}` : this.detailed ? "live" : "timeline";
+    }
+    setJob(job) {
+        if (this.job?.id !== job?.id)
+            this.clearSelection();
+        this.job = job;
+    }
+    back() { this.setJob(); }
     event(event) {
         if (this.job && event.type.startsWith("job_"))
             this.showJob(this.job.id);
     }
     showJob(id) {
-        const switching = this.job?.id !== id;
-        this.act(async () => { this.job = await this.request("job_output", { jobId: id, tailLines: 500 }); if (switching)
-            this.clearSelection(); this.render(); });
+        this.act(async () => { this.setJob(await this.request("job_output", { jobId: id, tailLines: 500 })); this.render(); });
     }
     stopJob(job) {
         this.confirm(`Stop ${job.id} · ${job.description}?`, async () => { await this.request("stop_job", { jobId: job.id }); this.say(`Stopping ${job.id}`); });
@@ -356,7 +352,7 @@ export class ThreadApp extends BaseApp {
                 return;
             this.setDraft(key, next);
             this.clearSelection();
-            this.job = undefined;
+            this.setJob();
             this.reply(t.id, t.title);
         };
         const previewText = stripTerminalSequences(selection).replace(/\r\n?/g, "\n").split("\n").map((l) => clean(l).trimEnd()).join("\n");
@@ -418,7 +414,7 @@ export class ThreadApp extends BaseApp {
         switch (key) {
             case "c": return this.commentOnSelection(t);
             case "r":
-                this.job = undefined;
+                this.setJob();
                 return this.reply(t.id, t.title);
             case "v":
                 this.detailed = !this.detailed;

@@ -502,13 +502,60 @@ export default (pi) => pi.registerCommand("recolor", { handler: async (args) => 
             const dividerAt = () => split.screen().split("\n").find((l) => l.includes("Live stream"))?.lastIndexOf("│");
             const before = dividerAt();
             assert.ok(before && before > 60);
+            const row = split.screen().split("\n").findIndex((l) => l.includes("Timeline row")) + 1;
+            split.terminal.type(`\u001b[<0;2;${row}M`, `\u001b[<32;16;${row}M`, `\u001b[<0;16;${row}m`);
+            await split.shows(/c comment/);
             split.terminal.type(`\u001b[<0;${before + 1};8M`, "\u001b[<32;61;8M", "\u001b[<0;61;8m");
             await until("divider drag after commenting", () => dividerAt() === 60);
+            assert.equal(split.app.tui.hasActiveSelection(), false);
+            assert.doesNotMatch(split.screen(), /c comment/);
             split.terminal.type(...Array(24).fill("\u001b[<64;10;10M"));
             await until("wheel scroll after commenting", () => /Timeline row 1\b/.test(split.screen()));
         }
         finally {
             split.app.quit();
+        }
+    });
+    test("thread tab: inactive screen selections stay forgotten, and timeline quotes follow their document", async () => {
+        const at = Date.now();
+        const t = thread(1, { state: "idle", title: "Alpha heading" });
+        const item = (id, text) => ({ kind: "update", id, at, text });
+        const original = item("U1", "Original timeline row");
+        const detail = { thread: t, decisions: [], artifacts: [], notice: null, jobs: [], timeline: [original] };
+        const v = offline(70, 40, { threads: [t] }, "T01", detail);
+        const draw = (next) => { v.inner.detail = next; v.app.tui.renderNow(); };
+        const drag = (row, from, to) => v.terminal.type(`\u001b[<0;${from};${row}M`, `\u001b[<32;${to};${row}M`, `\u001b[<0;${to};${row}m`);
+        try {
+            await v.shows(/Original timeline row/);
+            const title = v.screen().split("\n")[0].indexOf("Alpha heading") + 1;
+            assert.ok(title > 0);
+            drag(1, title, title + 4);
+            await v.shows(/c comment/);
+            draw({ ...detail, thread: { ...t, title: "" } });
+            assert.equal(v.app.tui.hasActiveSelection(), false);
+            draw({ ...detail, thread: { ...t, title: "Omega heading" } });
+            v.terminal.type("c", "c");
+            await v.shows(/Select text first/);
+            assert.equal(v.app.tui.hasActiveSelection(), false);
+            assert.doesNotMatch(v.screen(), /Comment on selection|c comment/);
+            const row = v.screen().split("\n").findIndex((line) => line.includes("Original timeline row")) + 1;
+            assert.ok(row > 0);
+            drag(row, 2, 9);
+            await v.shows(/c comment/);
+            const appended = item("U2", "Appended timeline row");
+            draw({ ...detail, timeline: [original, appended] });
+            assert.match(v.screen(), /c comment/, "an append does not change selected document coordinates");
+            v.terminal.type("c");
+            await v.shows(/Comment on selection[\s\S]*▎ Original/);
+            v.terminal.type(ESC);
+            draw({ ...detail, timeline: [item("U1", "Replaced timeline row"), appended] });
+            v.terminal.type("c", "c");
+            v.app.tui.renderNow();
+            assert.equal(v.app.tui.hasActiveSelection(), false);
+            assert.doesNotMatch(v.screen(), /Comment on selection|c comment/);
+        }
+        finally {
+            v.app.quit();
         }
     });
     test("without a palette the terminal's own colors mark the selection", async () => {

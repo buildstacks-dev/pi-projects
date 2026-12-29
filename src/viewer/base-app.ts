@@ -3,7 +3,7 @@ import path from "node:path";
 import { type EditorChoice, findEditors } from "./editors.js";
 import { openFile } from "./open-file.js";
 import {
-  type Component, CURSOR_MARKER, decodePrintableKey, Editor, isKeyRelease, matchesKey, type OverlayHandle, type OverlayOptions, type RgbColor, ScrollView, type Terminal, TuiAltScreen, truncateToWidth, visibleWidth, VStack,
+  type Component, CURSOR_MARKER, decodePrintableKey, Editor, isKeyRelease, matchesKey, type OverlayHandle, type OverlayOptions, type RgbColor, ScrollView, type ScrollViewOptions, sliceByColumn, stripTerminalSequences, type Terminal, TuiAltScreen, truncateToWidth, visibleWidth, VStack,
 } from "@earendil-works/pi-tui";
 import { WireClient } from "../protocol/client.js";
 import { readLock } from "../protocol/launch.js";
@@ -42,6 +42,21 @@ export function hintLine(hints: Hint[], width: number, last?: Hint): string {
 }
 const pad = (text: string, width: number): string => text + " ".repeat(Math.max(0, width - visibleWidth(text)));
 
+type SelectionSource = { lines: readonly string[] };
+type SelectionCell = { x: number; y: number };
+type SelectionGesture = { view: string; start: SelectionCell; end: SelectionCell; source?: SelectionSource };
+type FixedSelection = { start: SelectionCell; end: SelectionCell; lines: string[] };
+type CapturedSelection = { view: string; text: string; source?: SelectionSource; fixed?: FixedSelection };
+
+/** Observe completed frames, not the temporary absence of a layout while drawing one. */
+class ThreadScreen extends TuiAltScreen {
+  constructor(terminal: Terminal, copy: (text: string) => boolean, private readonly rendered: () => void, private readonly reset: () => void) {
+    super(terminal, undefined, undefined, { copySelection: async (text) => copy(text) });
+  }
+  protected override doRender(): void { super.doRender(); this.rendered(); }
+  override resetTextSelection(): void { super.resetTextSelection(); this.reset(); }
+}
+
 /** Connection, prompts, notices and key handling shared by the Overview pane and the worker tabs. */
 export abstract class BaseApp {
   readonly tui: TuiAltScreen;
@@ -63,7 +78,9 @@ export abstract class BaseApp {
   private readonly helpScroll = new ScrollView(new Lines((width) => this.renderHelp(width)), { primary: true, scrollbar: "auto", ...scrollbar });
   private readonly helpRoot: Component;
   private paletteTimer?: NodeJS.Timeout;
-  private copiedSelection?: string;
+  private selection?: CapturedSelection;
+  private gesture?: SelectionGesture;
+  private renderedSelectionView?: string;
   private modal?: { overlay: OverlayHandle; component: Component; hints?: Hint[]; cancel?: () => void };
   private modalMouse = false;
   private lastColumns: number;
@@ -82,13 +99,12 @@ export abstract class BaseApp {
         return typeof value === "function" ? value.bind(target) : value;
       },
     }) : options.terminal;
-    this.tui = new TuiAltScreen(terminal, undefined, undefined, options.threadId ? {
-      copySelection: async (text) => this.onCopySelection(text),
-    } : {});
-    if (options.threadId) {
-      const resetSelection = this.tui.resetTextSelection.bind(this.tui);
-      this.tui.resetTextSelection = () => { this.copiedSelection = undefined; resetSelection(); this.render(); };
-    }
+    this.tui = options.threadId
+      ? new ThreadScreen(terminal, (text) => this.onCopySelection(text), () => this.onSelectionFrame(), () => {
+        this.gesture = this.selection = undefined;
+        this.render();
+      })
+      : new TuiAltScreen(terminal);
     this.renders = throttle(() => { if (!this.stopped) this.tui.requestRender(); });
     this.editor = new Editor(this.tui, editorTheme);
     this.editor.onSubmit = (text) => this.submit(text);
@@ -233,58 +249,71 @@ export abstract class BaseApp {
 
   // Footer and prompts ------------------------------------------------------------------------------------------------------------------
   protected say(text: string, error = false): void { this.notice = { text: oneLine(text), error, until: Date.now() + (error ? 8000 : 4000) }; this.render(); }
-  protected confirm(text: string, run: () => unknown): void { this.prompt = { kind: "confirm", text, run }; this.render(); }
+  private setPrompt(prompt?: Prompt): void {
+    if (this.options.threadId) this.clearSelection();
+    const wasEditing = this.prompt?.kind === "edit";
+    this.prompt = prompt;
+    if (!prompt || wasEditing || prompt.kind === "edit") this.tui.setFocus(prompt?.kind === "edit" ? this.editor : null);
+    this.render();
+  }
+  protected confirm(text: string, run: () => unknown): void { this.setPrompt({ kind: "confirm", text, run }); }
   protected pick(text: string, choices: Choice[], dismiss?: () => unknown): void {
-    if (!choices.length) return;
-    this.prompt = { kind: "pick", text, choices, index: 0, dismiss }; this.render();
+    if (choices.length) this.setPrompt({ kind: "pick", text, choices, index: 0, dismiss });
   }
   /** Opens the editor. Drafts are kept by key until sent. */
   protected edit(key: string, text: string, run: (value: string) => unknown): void {
-    this.prompt = { kind: "edit", key, text, run };
-    this.editor.setText(this.drafts.get(key) ?? "");
-    this.tui.setFocus(this.editor);
-    this.render();
+    this.setPrompt({ kind: "edit", key, text, run });
+    this.editor.setText(this.draft(key));
   }
   private submit(value: string): void {
     const prompt = this.prompt;
     if (prompt?.kind !== "edit") return;
     const text = value.trim();
-    this.prompt = undefined;
-    this.tui.setFocus(null);
+    this.setPrompt();
     this.drafts.delete(prompt.key);
-    this.render();
     if (!text) return;
     this.act(async () => {
       try { await prompt.run(text); } catch (error) {
-        const later = this.drafts.get(prompt.key);
-        this.drafts.set(prompt.key, later?.trim() ? `${text}\n\n${later}` : text);
+        const later = this.draft(prompt.key);
+        const restored = later.trim() ? `${text}\n\n${later}` : text;
+        this.setDraft(prompt.key, restored);
+        if (this.prompt?.kind === "edit" && this.prompt.key === prompt.key) this.editor.setText(restored);
         throw error;
       }
     });
   }
   protected closePrompt(): void {
     if (this.prompt?.kind === "edit") this.setDraft(this.prompt.key, this.editor.getExpandedText());
-    this.prompt = undefined;
-    this.tui.setFocus(null);
-    this.render();
+    this.setPrompt();
   }
   private onRawInput(data: string, forward: (data: string) => void): void {
     const packet = /^\u001b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(data);
     if (!packet) {
-      if (data === "\u001b[O") this.modalMouse = false; // terminal focus lost mid-gesture
-      return forward(data);
+      if (data === "\u001b[O") { this.modalMouse = false; this.gesture = undefined; }
+      forward(data);
+      this.checkSelection();
+      return;
     }
     const code = Number(packet[1]), release = packet[4] === "m";
     const wheel = (code & 64) !== 0, press = !release && (code & 32) === 0;
+    const x = Number(packet[2]) - 1, y = Number(packet[3]) - 1;
     if (!wheel && this.modal) {
-      const x = Number(packet[2]) - 1, y = Number(packet[3]) - 1, b = this.modal.overlay.getBounds();
+      const b = this.modal.overlay.getBounds();
       const inside = b && x >= b.col && x < b.col + b.width && y >= b.row && y < b.row + b.height;
       // The editor already has focus. Keep its clicks out of the underlying selection gesture.
       if (press) this.modalMouse = !!inside;
       if (this.modalMouse) { if (release) this.modalMouse = false; return; }
     }
-    if (!wheel && press && (code & 3) === 0) { this.copiedSelection = undefined; this.render(); }
+    if (!wheel && press && (code & 3) === 0) {
+      const view = this.selectionContext();
+      this.gesture = view !== undefined && view === this.renderedSelectionView ? { view, start: { x, y }, end: { x, y } } : undefined;
+      this.selection = undefined;
+      this.render();
+    }
+    if (release && this.gesture) this.gesture.end = { x, y };
     forward(data);
+    if (release) this.gesture = undefined;
+    this.checkSelection();
   }
   private onTerminalResize(): void {
     const { columns, rows } = this.options.terminal;
@@ -293,16 +322,76 @@ export abstract class BaseApp {
     this.lastRows = rows;
     this.clearSelection();
   }
+  /** The underlying transcript or job, distinct from transient views. */
+  protected selectionView(): string { return this.scope; }
+  private selectionContext(): string | undefined {
+    if (!this.help && !this.prompt && !this.tui.hasOverlay()) return this.selectionView();
+  }
+  /** Tag presses dispatched to scroll content, whose coordinates survive scrolling. */
+  protected selectablePane(build: (width: number) => string[], options: ScrollViewOptions): ScrollView {
+    const source: SelectionSource = { lines: [] };
+    const content = new Lines((width) => {
+      const next = build(width);
+      // Scroll selections use document coordinates. A pure append does not move
+      // them, but any change to the old prefix may put different text underneath.
+      if ((this.selection?.source === source || this.gesture?.source === source)
+        && (next.length < source.lines.length || source.lines.some((line, i) => line !== next[i]))) this.clearSelection();
+      source.lines = next;
+      return next;
+    });
+    const pane = new ScrollView(content, options);
+    pane.handleMouse = (event) => {
+      if (this.gesture && event.type === "press" && event.button === "left") this.gesture.source = source;
+      return undefined; // pi-tui still selects, scrolls and copies as usual
+    };
+    return pane;
+  }
+  private fixedLines(start: SelectionCell, end: SelectionCell): string[] {
+    // Outside a scroll view pi-tui uses screen coordinates. Compare the selected
+    // cells against later frames. A multi-click may select more than the pointer.
+    const width = this.options.terminal.columns, wholeRow = start.x === end.x && start.y === end.y;
+    return this.tui.getScreenLines().slice(start.y, end.y + 1).map((line, i) => {
+      const from = i === 0 && !wholeRow ? start.x : 0;
+      const to = start.y + i === end.y && !wholeRow ? end.x + 1 : width;
+      return stripTerminalSequences(sliceByColumn(line, from, to - from, true)).trimEnd();
+    });
+  }
   private onCopySelection(text: string): boolean {
     this.options.terminal.write(`\u001b]52;c;${Buffer.from(text).toString("base64")}\u0007`);
-    this.copiedSelection = this.help ? undefined : text;
-    this.render();
+    const g = this.gesture;
+    if (g && g.view === this.selectionContext() && text.trim()) {
+      const forward = g.start.y < g.end.y || (g.start.y === g.end.y && g.start.x <= g.end.x);
+      const [start, end] = forward ? [g.start, g.end] : [g.end, g.start];
+      this.selection = g.source ? { view: g.view, text, source: g.source }
+        : { view: g.view, text, fixed: { start, end, lines: this.fixedLines(start, end) } };
+      this.render();
+    }
     return true;
   }
-  /** Active selection text while the viewport selection matches the last completed selection. */
+  private onSelectionFrame(): void {
+    this.renderedSelectionView = this.selectionContext();
+    this.checkSelection();
+  }
+  private checkSelection(): void {
+    const s = this.selection;
+    if (!s) return;
+    if (s.view !== this.selectionView()) return this.clearSelection();
+    // Help swaps out the layout. The comment box can cover screen-coordinate
+    // selections, but leaves document coordinates intact. Recheck obscured
+    // selections once their source is visible again.
+    if (this.help || (this.modal && s.fixed)) return;
+    if (!this.tui.hasActiveSelection()) return this.clearSelection();
+    if (s.fixed && this.renderedSelectionView === s.view) {
+      const { start, end, lines } = s.fixed;
+      const current = this.fixedLines(start, end);
+      if (lines.length !== current.length || lines.some((line, i) => line !== current[i])) this.clearSelection();
+    }
+  }
+  /** Render hints from the last validated capture, rather than querying a half-built layout. */
+  protected hasCommentSelection(): boolean { return !!this.selection && this.selection.view === this.selectionContext(); }
   protected selectedText(): string | undefined {
-    if (!this.tui.hasActiveSelection()) return undefined;
-    return this.copiedSelection?.trim() ? this.copiedSelection : undefined;
+    this.checkSelection();
+    return this.hasCommentSelection() ? this.selection!.text : undefined;
   }
   protected clearSelection(): void { this.tui.resetTextSelection(); }
   protected draft(key: string): string { return this.drafts.get(key) ?? ""; }
@@ -318,6 +407,7 @@ export abstract class BaseApp {
     this.modal = undefined;
     this.modalMouse = false;
     active.overlay.hide();
+    if (this.selection?.fixed && !this.stopped) this.tui.renderNow();
     this.render();
   }
 
@@ -377,13 +467,16 @@ export abstract class BaseApp {
     ...(["waiting_user", "running", "queued", "idle", "stopping", "stopped", "interrupted", "failed", "resolved"] as const).map((s): [string, string] => [STATE[s].color(STATE[s].mark), STATE[s].label]),
     ["⎇", "has its own worktree"], ["⚙", "background jobs running"]] });
   private toggleHelp(open: boolean): void {
+    if (open) {
+      this.checkSelection();
+      if (this.gesture) this.clearSelection();
+      this.helpScroll.scrollToStart();
+    } else if (!this.selection && this.options.threadId) this.clearSelection(); // never carry a Help selection back
     this.help = open;
-    if (open) this.helpScroll.scrollToStart();
     // The other view keeps its scroll position while it is not laid out.
     this.tui.setLayoutRoot(open ? this.helpRoot : this.root);
-    // The new root has no laid-out scroll view yet. Rebuild it before handling an
-    // immediate `c` after Escape, then refresh the footer against that layout.
-    if (!open && this.copiedSelection) { this.tui.renderNow(); if (this.selectedText()) this.tui.renderNow(); }
+    // Rebuild before handling an immediate `c` after Escape.
+    if (!open && this.selection) this.tui.renderNow();
     this.render();
   }
 

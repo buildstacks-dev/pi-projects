@@ -40,6 +40,15 @@ class FakeTerminal {
         this.onInput(key); }
     resize(columns, rows = this.rows) { this.columns = columns; this.rows = rows; this.onResize(); }
 }
+function drag(terminal, row, start, end) {
+    terminal.type(`\u001b[<0;${start};${row}M`, `\u001b[<32;${end};${row}M`, `\u001b[<0;${end};${row}m`);
+}
+function copiedText(terminal) {
+    return terminal.writes.flatMap((line) => {
+        const copy = /^\u001b\]52;c;([^\u0007]*)\u0007$/.exec(line);
+        return copy ? [Buffer.from(copy[1], "base64").toString()] : [];
+    });
+}
 function open(w, threadId, columns = 60) {
     const terminal = new FakeTerminal(columns);
     let exited;
@@ -622,11 +631,19 @@ describe("viewer", { concurrency: 4 }, () => {
             await v.shows(/c comment/);
             v.terminal.type("?");
             await v.shows(/comment on selected text/);
-            v.terminal.type(ESC);
-            await v.shows(/c comment {3}r reply/);
-            assert.equal(v.app.tui.hasActiveSelection(), true);
-            v.terminal.type("c");
+            v.terminal.type(ESC, "c");
             await v.shows(/Comment on selection[\s\S]*▎ Beta target/);
+            assert.equal(v.app.tui.hasActiveSelection(), true);
+            v.terminal.type(ESC, "?");
+            await v.shows(/comment on selected text/);
+            const line = v.screen().split("\n")[rowOf("comment on selected text") - 1];
+            const col = line.indexOf("comment on selected text") + 1;
+            drag(v.terminal, rowOf("comment on selected text"), col, col + 6);
+            assert.equal(copiedText(v.terminal).at(-1), "comment", "Help still copies, but replaces the original selection");
+            v.terminal.type(ESC, "c");
+            await v.shows(/Select text first/);
+            assert.equal(v.app.tui.hasActiveSelection(), false);
+            assert.doesNotMatch(v.screen(), /Comment on selection|c comment/);
         }
         finally {
             v.app.quit();
@@ -651,6 +668,95 @@ describe("viewer", { concurrency: 4 }, () => {
             await v.shows(/c comment/);
             v.terminal.type("e");
             await until("expand clears selection", () => !v.app.tui.hasActiveSelection() && !/\bc comment\b/.test(v.screen()));
+            select(rowOf("Beta target"), 12);
+            await v.shows(/c comment/);
+            v.terminal.type("v");
+            await v.shows(/v summary/);
+            assert.equal(v.app.tui.hasActiveSelection(), false);
+            v.terminal.type("v");
+            await v.shows(/Beta target/);
+            v.terminal.type("c", "c");
+            await v.shows(/Select text first/);
+            assert.doesNotMatch(v.screen(), /Comment on selection|c comment/);
+        }
+        finally {
+            v.app.quit();
+            await w.close();
+        }
+    });
+    test("thread tab: leaving reply and confirm prompts cannot resurrect their copied text", async () => {
+        const { w, v, rowOf, select } = await selectionThread(60);
+        try {
+            await v.shows(/Beta target/);
+            select(rowOf("Beta target"), 12);
+            await v.shows(/c comment/);
+            v.terminal.type("r", ..."Draft data");
+            await v.shows(/Draft data/);
+            select(rowOf("Draft data"), 11);
+            assert.equal(copiedText(v.terminal).at(-1), "Draft data");
+            await until("the editor text is selected", () => v.app.tui.hasActiveSelection());
+            v.terminal.type(ESC);
+            await v.shows(/r reply/);
+            v.terminal.type("c");
+            await v.shows(/Select text first/); // the notice used to put the divider under the old selection
+            const before = copiedText(v.terminal).length;
+            v.terminal.type("c");
+            v.app.tui.renderNow();
+            assert.equal(v.app.tui.hasActiveSelection(), false);
+            assert.doesNotMatch(v.screen(), /Comment on selection|c comment/);
+            assert.equal(copiedText(v.terminal).length, before);
+            v.terminal.type("D");
+            await v.shows(/Resolve T01/);
+            select(rowOf("Resolve T01"), 12);
+            assert.equal(copiedText(v.terminal).at(-1), "Resolve T01");
+            v.terminal.type(ESC, "c", "c");
+            await v.shows(/r reply/);
+            assert.equal(v.app.tui.hasActiveSelection(), false);
+            assert.doesNotMatch(v.screen(), /Comment on selection|c comment/);
+            v.terminal.type("r");
+            await v.shows(/Draft data/);
+        }
+        finally {
+            v.app.quit();
+            await w.close();
+        }
+    });
+    test("thread tab: job and picker selections cannot leak back onto the timeline", async () => {
+        const w = await world((ask) => ask.lastRole === "tool" ? done : call("start_job", { command: "echo serving; sleep 30", description: "Dev server" }));
+        const id = await w.start("Serve it");
+        const v = open(w, id);
+        const rowOf = (text) => v.screen().split("\n").findIndex((line) => line.includes(text)) + 1;
+        try {
+            await v.shows(/⚙ Dev server/);
+            v.terminal.type("J");
+            await v.shows(/Background jobs/);
+            assert.ok(rowOf("Background jobs") > 0);
+            drag(v.terminal, rowOf("Background jobs"), 2, 16);
+            assert.equal(copiedText(v.terminal).at(-1), "Background jobs");
+            v.terminal.type("1");
+            await v.shows(/\$ echo serving; sleep 30/);
+            assert.equal(v.app.tui.hasActiveSelection(), false);
+            assert.ok(rowOf("$ echo serving") > 0);
+            drag(v.terminal, rowOf("$ echo serving"), 4, 15);
+            await v.shows(/c comment/);
+            v.terminal.type("c");
+            await v.shows(/Comment on selection[\s\S]*▎ echo serving/);
+            v.terminal.type(ESC, "r");
+            await v.shows(/Reply directly to T01/);
+            v.terminal.type(ESC);
+            await v.shows(/r reply/);
+            v.terminal.type("c", "c");
+            v.app.tui.renderNow();
+            assert.equal(v.app.tui.hasActiveSelection(), false);
+            assert.doesNotMatch(v.screen(), /Comment on selection|c comment/);
+            v.terminal.type("J", "1");
+            await v.shows(/\$ echo serving; sleep 30/);
+            drag(v.terminal, rowOf("$ echo serving"), 4, 15);
+            await v.shows(/c comment/);
+            v.terminal.type(ESC, "c", "c");
+            await v.shows(/r reply/);
+            assert.equal(v.app.tui.hasActiveSelection(), false);
+            assert.doesNotMatch(v.screen(), /Comment on selection|c comment/);
         }
         finally {
             v.app.quit();
@@ -709,6 +815,35 @@ describe("viewer", { concurrency: 4 }, () => {
         }
         finally {
             releaseSend();
+            v.app.quit();
+            await w.close();
+        }
+    });
+    test("thread tab: failed send restores its text into an open newer reply draft", async () => {
+        const { w, v, rowOf, select } = await selectionThread();
+        const original = v.app.request.bind(v.app);
+        let unblock;
+        const gate = new Promise((resolve) => { unblock = resolve; });
+        v.app.request = async (op, body) => {
+            if (op !== "reply_thread")
+                return original(op, body);
+            await gate;
+            throw new Error("Reply failed for test");
+        };
+        try {
+            await v.shows(/Beta target/);
+            v.terminal.type("r", ..."First reply", ENTER);
+            select(rowOf("Beta target"), 12);
+            await v.shows(/c comment/);
+            v.terminal.type("c", ..."Newer comment", ENTER);
+            await v.shows(/Reply directly to T01[\s\S]*Newer comment/);
+            unblock();
+            await v.shows(/Reply failed for test/);
+            v.terminal.type(ESC, "r");
+            await v.shows(/Reply directly to T01[\s\S]*First reply[\s\S]*> Beta target[\s\S]*Newer comment/);
+        }
+        finally {
+            unblock();
             v.app.quit();
             await w.close();
         }

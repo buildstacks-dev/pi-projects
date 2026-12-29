@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { findEditors } from "./editors.js";
 import { openFile } from "./open-file.js";
-import { CURSOR_MARKER, decodePrintableKey, Editor, isKeyRelease, matchesKey, ScrollView, TuiAltScreen, truncateToWidth, visibleWidth, VStack, } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, decodePrintableKey, Editor, isKeyRelease, matchesKey, ScrollView, sliceByColumn, stripTerminalSequences, TuiAltScreen, truncateToWidth, visibleWidth, VStack, } from "@earendil-works/pi-tui";
 import { WireClient } from "../protocol/client.js";
 import { readLock } from "../protocol/launch.js";
 import { parsePalette } from "../protocol/palette.js";
@@ -30,6 +30,18 @@ export function hintLine(hints, width, last) {
     return [...shown, ...end].join("   ");
 }
 const pad = (text, width) => text + " ".repeat(Math.max(0, width - visibleWidth(text)));
+/** Observe completed frames, not the temporary absence of a layout while drawing one. */
+class ThreadScreen extends TuiAltScreen {
+    rendered;
+    reset;
+    constructor(terminal, copy, rendered, reset) {
+        super(terminal, undefined, undefined, { copySelection: async (text) => copy(text) });
+        this.rendered = rendered;
+        this.reset = reset;
+    }
+    doRender() { super.doRender(); this.rendered(); }
+    resetTextSelection() { super.resetTextSelection(); this.reset(); }
+}
 /** Connection, prompts, notices and key handling shared by the Overview pane and the worker tabs. */
 export class BaseApp {
     options;
@@ -52,7 +64,9 @@ export class BaseApp {
     helpScroll = new ScrollView(new Lines((width) => this.renderHelp(width)), { primary: true, scrollbar: "auto", ...scrollbar });
     helpRoot;
     paletteTimer;
-    copiedSelection;
+    selection;
+    gesture;
+    renderedSelectionView;
     modal;
     modalMouse = false;
     lastColumns;
@@ -71,13 +85,12 @@ export class BaseApp {
                 return typeof value === "function" ? value.bind(target) : value;
             },
         }) : options.terminal;
-        this.tui = new TuiAltScreen(terminal, undefined, undefined, options.threadId ? {
-            copySelection: async (text) => this.onCopySelection(text),
-        } : {});
-        if (options.threadId) {
-            const resetSelection = this.tui.resetTextSelection.bind(this.tui);
-            this.tui.resetTextSelection = () => { this.copiedSelection = undefined; resetSelection(); this.render(); };
-        }
+        this.tui = options.threadId
+            ? new ThreadScreen(terminal, (text) => this.onCopySelection(text), () => this.onSelectionFrame(), () => {
+                this.gesture = this.selection = undefined;
+                this.render();
+            })
+            : new TuiAltScreen(terminal);
         this.renders = throttle(() => { if (!this.stopped)
             this.tui.requestRender(); });
         this.editor = new Editor(this.tui, editorTheme);
@@ -249,29 +262,32 @@ export class BaseApp {
     act(run) { void (async () => run())().catch((error) => this.say(error.message, true)); }
     // Footer and prompts ------------------------------------------------------------------------------------------------------------------
     say(text, error = false) { this.notice = { text: oneLine(text), error, until: Date.now() + (error ? 8000 : 4000) }; this.render(); }
-    confirm(text, run) { this.prompt = { kind: "confirm", text, run }; this.render(); }
-    pick(text, choices, dismiss) {
-        if (!choices.length)
-            return;
-        this.prompt = { kind: "pick", text, choices, index: 0, dismiss };
+    setPrompt(prompt) {
+        if (this.options.threadId)
+            this.clearSelection();
+        const wasEditing = this.prompt?.kind === "edit";
+        this.prompt = prompt;
+        if (!prompt || wasEditing || prompt.kind === "edit")
+            this.tui.setFocus(prompt?.kind === "edit" ? this.editor : null);
         this.render();
+    }
+    confirm(text, run) { this.setPrompt({ kind: "confirm", text, run }); }
+    pick(text, choices, dismiss) {
+        if (choices.length)
+            this.setPrompt({ kind: "pick", text, choices, index: 0, dismiss });
     }
     /** Opens the editor. Drafts are kept by key until sent. */
     edit(key, text, run) {
-        this.prompt = { kind: "edit", key, text, run };
-        this.editor.setText(this.drafts.get(key) ?? "");
-        this.tui.setFocus(this.editor);
-        this.render();
+        this.setPrompt({ kind: "edit", key, text, run });
+        this.editor.setText(this.draft(key));
     }
     submit(value) {
         const prompt = this.prompt;
         if (prompt?.kind !== "edit")
             return;
         const text = value.trim();
-        this.prompt = undefined;
-        this.tui.setFocus(null);
+        this.setPrompt();
         this.drafts.delete(prompt.key);
-        this.render();
         if (!text)
             return;
         this.act(async () => {
@@ -279,8 +295,11 @@ export class BaseApp {
                 await prompt.run(text);
             }
             catch (error) {
-                const later = this.drafts.get(prompt.key);
-                this.drafts.set(prompt.key, later?.trim() ? `${text}\n\n${later}` : text);
+                const later = this.draft(prompt.key);
+                const restored = later.trim() ? `${text}\n\n${later}` : text;
+                this.setDraft(prompt.key, restored);
+                if (this.prompt?.kind === "edit" && this.prompt.key === prompt.key)
+                    this.editor.setText(restored);
                 throw error;
             }
         });
@@ -288,21 +307,24 @@ export class BaseApp {
     closePrompt() {
         if (this.prompt?.kind === "edit")
             this.setDraft(this.prompt.key, this.editor.getExpandedText());
-        this.prompt = undefined;
-        this.tui.setFocus(null);
-        this.render();
+        this.setPrompt();
     }
     onRawInput(data, forward) {
         const packet = /^\u001b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(data);
         if (!packet) {
-            if (data === "\u001b[O")
-                this.modalMouse = false; // terminal focus lost mid-gesture
-            return forward(data);
+            if (data === "\u001b[O") {
+                this.modalMouse = false;
+                this.gesture = undefined;
+            }
+            forward(data);
+            this.checkSelection();
+            return;
         }
         const code = Number(packet[1]), release = packet[4] === "m";
         const wheel = (code & 64) !== 0, press = !release && (code & 32) === 0;
+        const x = Number(packet[2]) - 1, y = Number(packet[3]) - 1;
         if (!wheel && this.modal) {
-            const x = Number(packet[2]) - 1, y = Number(packet[3]) - 1, b = this.modal.overlay.getBounds();
+            const b = this.modal.overlay.getBounds();
             const inside = b && x >= b.col && x < b.col + b.width && y >= b.row && y < b.row + b.height;
             // The editor already has focus. Keep its clicks out of the underlying selection gesture.
             if (press)
@@ -314,10 +336,17 @@ export class BaseApp {
             }
         }
         if (!wheel && press && (code & 3) === 0) {
-            this.copiedSelection = undefined;
+            const view = this.selectionContext();
+            this.gesture = view !== undefined && view === this.renderedSelectionView ? { view, start: { x, y }, end: { x, y } } : undefined;
+            this.selection = undefined;
             this.render();
         }
+        if (release && this.gesture)
+            this.gesture.end = { x, y };
         forward(data);
+        if (release)
+            this.gesture = undefined;
+        this.checkSelection();
     }
     onTerminalResize() {
         const { columns, rows } = this.options.terminal;
@@ -327,17 +356,84 @@ export class BaseApp {
         this.lastRows = rows;
         this.clearSelection();
     }
+    /** The underlying transcript or job, distinct from transient views. */
+    selectionView() { return this.scope; }
+    selectionContext() {
+        if (!this.help && !this.prompt && !this.tui.hasOverlay())
+            return this.selectionView();
+    }
+    /** Tag presses dispatched to scroll content, whose coordinates survive scrolling. */
+    selectablePane(build, options) {
+        const source = { lines: [] };
+        const content = new Lines((width) => {
+            const next = build(width);
+            // Scroll selections use document coordinates. A pure append does not move
+            // them, but any change to the old prefix may put different text underneath.
+            if ((this.selection?.source === source || this.gesture?.source === source)
+                && (next.length < source.lines.length || source.lines.some((line, i) => line !== next[i])))
+                this.clearSelection();
+            source.lines = next;
+            return next;
+        });
+        const pane = new ScrollView(content, options);
+        pane.handleMouse = (event) => {
+            if (this.gesture && event.type === "press" && event.button === "left")
+                this.gesture.source = source;
+            return undefined; // pi-tui still selects, scrolls and copies as usual
+        };
+        return pane;
+    }
+    fixedLines(start, end) {
+        // Outside a scroll view pi-tui uses screen coordinates. Compare the selected
+        // cells against later frames. A multi-click may select more than the pointer.
+        const width = this.options.terminal.columns, wholeRow = start.x === end.x && start.y === end.y;
+        return this.tui.getScreenLines().slice(start.y, end.y + 1).map((line, i) => {
+            const from = i === 0 && !wholeRow ? start.x : 0;
+            const to = start.y + i === end.y && !wholeRow ? end.x + 1 : width;
+            return stripTerminalSequences(sliceByColumn(line, from, to - from, true)).trimEnd();
+        });
+    }
     onCopySelection(text) {
         this.options.terminal.write(`\u001b]52;c;${Buffer.from(text).toString("base64")}\u0007`);
-        this.copiedSelection = this.help ? undefined : text;
-        this.render();
+        const g = this.gesture;
+        if (g && g.view === this.selectionContext() && text.trim()) {
+            const forward = g.start.y < g.end.y || (g.start.y === g.end.y && g.start.x <= g.end.x);
+            const [start, end] = forward ? [g.start, g.end] : [g.end, g.start];
+            this.selection = g.source ? { view: g.view, text, source: g.source }
+                : { view: g.view, text, fixed: { start, end, lines: this.fixedLines(start, end) } };
+            this.render();
+        }
         return true;
     }
-    /** Active selection text while the viewport selection matches the last completed selection. */
-    selectedText() {
+    onSelectionFrame() {
+        this.renderedSelectionView = this.selectionContext();
+        this.checkSelection();
+    }
+    checkSelection() {
+        const s = this.selection;
+        if (!s)
+            return;
+        if (s.view !== this.selectionView())
+            return this.clearSelection();
+        // Help swaps out the layout. The comment box can cover screen-coordinate
+        // selections, but leaves document coordinates intact. Recheck obscured
+        // selections once their source is visible again.
+        if (this.help || (this.modal && s.fixed))
+            return;
         if (!this.tui.hasActiveSelection())
-            return undefined;
-        return this.copiedSelection?.trim() ? this.copiedSelection : undefined;
+            return this.clearSelection();
+        if (s.fixed && this.renderedSelectionView === s.view) {
+            const { start, end, lines } = s.fixed;
+            const current = this.fixedLines(start, end);
+            if (lines.length !== current.length || lines.some((line, i) => line !== current[i]))
+                this.clearSelection();
+        }
+    }
+    /** Render hints from the last validated capture, rather than querying a half-built layout. */
+    hasCommentSelection() { return !!this.selection && this.selection.view === this.selectionContext(); }
+    selectedText() {
+        this.checkSelection();
+        return this.hasCommentSelection() ? this.selection.text : undefined;
     }
     clearSelection() { this.tui.resetTextSelection(); }
     draft(key) { return this.drafts.get(key) ?? ""; }
@@ -357,6 +453,8 @@ export class BaseApp {
         this.modal = undefined;
         this.modalMouse = false;
         active.overlay.hide();
+        if (this.selection?.fixed && !this.stopped)
+            this.tui.renderNow();
         this.render();
     }
     renderFooter(full) {
@@ -425,18 +523,20 @@ export class BaseApp {
             ["⎇", "has its own worktree"], ["⚙", "background jobs running"]
         ] });
     toggleHelp(open) {
-        this.help = open;
-        if (open)
+        if (open) {
+            this.checkSelection();
+            if (this.gesture)
+                this.clearSelection();
             this.helpScroll.scrollToStart();
+        }
+        else if (!this.selection && this.options.threadId)
+            this.clearSelection(); // never carry a Help selection back
+        this.help = open;
         // The other view keeps its scroll position while it is not laid out.
         this.tui.setLayoutRoot(open ? this.helpRoot : this.root);
-        // The new root has no laid-out scroll view yet. Rebuild it before handling an
-        // immediate `c` after Escape, then refresh the footer against that layout.
-        if (!open && this.copiedSelection) {
+        // Rebuild before handling an immediate `c` after Escape.
+        if (!open && this.selection)
             this.tui.renderNow();
-            if (this.selectedText())
-                this.tui.renderNow();
-        }
         this.render();
     }
     // Keys --------------------------------------------------------------------------------------------------------------------------------------
