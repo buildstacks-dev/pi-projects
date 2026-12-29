@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, w
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, test } from "node:test";
+import { whyNotResume } from "../../extensions/conversation.js";
 import { IndexDb, sameFile } from "../db/index-db.js";
 import { type Ask, coordinator, type Host, register, type Say, sleep, until, type World, world } from "./helpers.js";
 
@@ -160,9 +161,26 @@ test("a last conversation that cannot be used is explained, and the current one 
   mkdirSync(elsewhere);
   const header = (cwd: string) => `${JSON.stringify({ type: "session", version: 3, id: "x", timestamp: new Date().toISOString(), cwd })}\n`;
   const entry = (id: string, parentId: string | null) => `${JSON.stringify({ type: "message", id, parentId, timestamp: new Date().toISOString(), message: { role: "user", content: `Line ${id}`, timestamp: 1 } })}\n`;
+  // Valid JSON, but not entries that Pi can work with.
+  const id = '"id":"abc","parentId":null';
+  const unusable = [`{"type":"message",${id}}`, `{"type":"message",${id},"message":null}`, `{"type":"message",${id},"message":{"content":"x"}}`,
+    `{"type":"message",${id},"message":{"role":"user","content":5}}`, `{"type":"message",${id},"message":{"role":"assistant","content":[null]}}`,
+    "{}", "5", "[]", `{${id}}`, '{"type":"custom","customType":"x","parentId":null}', '{"type":"custom","customType":"x","id":"abc"}', `{"type":"compaction",${id}}`];
+  for (const [i, line] of unusable.entries()) {
+    const target = path.join(w.dir, `unusable-${i}.jsonl`);
+    writeFileSync(target, `${header(w.workspace)}${line}\n`);
+    assert.equal(whyNotResume(target, w.workspace), "is damaged", line);
+    writeFileSync(target, `${header(w.workspace)}${line}\n${entry("a", null)}${entry("b", "a")}`);
+    assert.equal(whyNotResume(target, w.workspace), "is damaged", `${line} beside a good branch`);
+  }
+  const fine = path.join(w.dir, "fine.jsonl");
+  writeFileSync(fine, `${header(w.workspace)}${entry("a", null)}${JSON.stringify({ type: "from-a-later-pi", id: "b", parentId: "a", anything: [1] })}\n`
+    + `${JSON.stringify({ type: "message", id: "c", parentId: "b", message: { role: "assistant", content: null } })}\n${JSON.stringify({ type: "message", id: "d", parentId: "c", message: { role: "bashExecution", command: "ls", output: "" } })}\n`);
+  assert.equal(whyNotResume(fine, w.workspace), undefined);
   const cases: [string, string | undefined, RegExp][] = [
     ["gone", undefined, /was never saved or is gone/], ["garbage", "not a session\n", /cannot be read/],
     ["empty", "", /cannot be read/], ["cut", `${header(w.workspace)}{"type":"message","id":"1234",\n`, /is damaged/],
+    ["no-message", `${header(w.workspace)}${unusable[0]}\n`, /is damaged/], ["no-fields", `${header(w.workspace)}{}\n`, /is damaged/],
     ["gap", `${header(w.workspace)}${entry("a", null)}{"type":"mess\n${entry("c", "b")}`, /is damaged/], ["foreign", header(elsewhere), /belongs to another folder/],
   ];
   for (const [name, text, why] of cases) {
@@ -176,6 +194,9 @@ test("a last conversation that cannot be used is explained, and the current one 
     assert.match(host.notices.at(-1)!, /so the project is in this one/);
     assert.equal(last(w), host.sessionFile);
     if (text !== undefined) assert.equal(readFileSync(target, "utf8"), text, "the file is left alone");
+    assert.deepEqual(host.events.filter((e) => e.type === "extension_error"), []);
+    await host.say("Does it work?");
+    assert.match(lastAsk(w).last, /\[M\d+/, `${name}: the project is usable`);
     await host.close();
   }
   // Only the last line was cut off: the rest is still there.
