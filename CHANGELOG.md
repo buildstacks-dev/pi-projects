@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The repository now has Dependabot for npm and GitHub Actions, private vulnerability reporting (see `SECURITY.md`), secret scanning with push protection, required SHA pinning for Actions, and a `main` ruleset that blocks force pushes and deletion, requires a pull request and the two Ubuntu checks. CI behavior is unchanged.
+
 - CI no longer runs macOS when a change is merged to `main`. macOS runs only when a pull request has the label `test-all-os`, or when the workflow is started by hand. The local Mac remains the everyday macOS check.
 - In project chat, with a project open, select text with the mouse and press `Ctrl+\` to comment on it. `Enter` in the small comment box adds the quoted lines (`> `) and your comment to the end of Pi's input box, keeping what is already there, and sends nothing; repeat for as many passages as you like, then press `Enter` in the input box to send them together. It uses the same quote format as a thread tab, works while the coordinator is answering, and replaces no Pi shortcut. Without a selection it says `Select text first`; without fullscreen mode or a readable local clipboard (for example over SSH) it says so in one line, and without an open project it does nothing. `Esc` changes nothing. The shortcut reads the active selection through Pi's public fullscreen selection API, not private fields, and `docs/select-and-comment-design.md` records why no Pi change is needed.
 - CI now runs only the two Ubuntu jobs on a pull request; macOS runs on a push to `main`, when the pull request has the label `test-all-os`, or when started by hand. A new push cancels the pull request's earlier run, and changes that only touch Markdown, `docs/**` or `LICENSE` start no run.

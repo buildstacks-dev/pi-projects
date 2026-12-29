@@ -102,6 +102,8 @@ Good tests here check what the user would notice, and fail without the change. F
 
 GitHub runs the build and tests on Node 22.19, with Pi 1.11 and 1.12. A pull request and a push to `main` run only the two Ubuntu jobs. macOS runs only when a pull request has the label `test-all-os`, or when someone starts the workflow by hand; those jobs can wait in the queue for a long time. A new push to a pull request cancels its earlier run, and changes that only touch Markdown, `docs/**` or `LICENSE` start no run. A merge waits for both Ubuntu jobs on the latest commit. macOS is not run automatically.
 
+Dependabot checks npm and GitHub Actions weekly and opens grouped minor and patch updates, at most 5 pull requests per ecosystem. Actions must be pinned to a full commit SHA. `main` is protected by a ruleset: force pushes and deletion are blocked, changes need a pull request, and the two Ubuntu checks (`test (ubuntu-latest, 1.11.0)` and `test (ubuntu-latest, 1.12.0)`) are required. A docs-only pull request starts no workflow, so its required checks stay pending and it cannot merge unless the ruleset is updated.
+
 To run on CI's Node version:
 
 ```bash
