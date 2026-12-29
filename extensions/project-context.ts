@@ -7,6 +7,10 @@ import type { ContextWithSystemEvent, ExtensionContext } from "@earendil-works/p
 
 type Message = ContextWithSystemEvent["messages"][number];
 export const MEMORY = "project-memory", STATE = "pi-projects-state", UPDATE = "pi-projects-update";
+export const REPORT = "pi-projects-report", TRIGGER = "pi-projects-report-trigger", NOTICE = "pi-projects-notice", WAKE = "pi-projects-wake";
+/** Hidden messages the plugin adds for one project. Their thread and message IDs mean something else in another project. */
+const OWNED = [REPORT, TRIGGER, NOTICE, WAKE];
+const LEFT = "[A Pi Projects message about a project this conversation has left. It no longer applies.]";
 /** Present for as long as a conversation holds a project, or is a worker. */
 const POLICIES = ["pi-projects-policy", "pi-projects-worker"];
 /** Every section that holds one project's data. */
@@ -97,10 +101,15 @@ export function sectionChange(name: string, before: string | undefined, after: s
 
 const without = (sections: Record<string, string | null>) => Object.fromEntries(Object.entries(sections).filter(([name]) => !PROJECT.includes(name)));
 
+/** Empties the plugin's messages that `drop` selects. They stay as placeholders, so that user and assistant messages still alternate. */
+function clear(messages: Message[], drop: (project: string | undefined) => boolean): Message[] {
+  return messages.map((m) => (m.role === "custom" && OWNED.includes(m.customType) && m.content !== LEFT && drop((m.details as { projectId?: string } | undefined)?.projectId) ? { ...m, content: LEFT } : m));
+}
+
 /**
  * Replaces later patches of the project's sections with updates at the same position. The first system message, other sections and
  * tool changes stay as they are. Opening, leaving or switching a project starts over: the message that did it carries the project's full
- * sections, and what earlier messages held of the project before it is taken out.
+ * sections, and what earlier system messages and the plugin's own hidden messages held of the project before it is taken out.
  */
 export function projectUpdates(messages: Message[]): Message[] {
   const now = new Map<string, string>(), raw = new Map<string, string>();
@@ -123,6 +132,8 @@ export function projectUpdates(messages: Message[]): Message[] {
     const restart = POLICIES.some((name) => before.has(name) !== now.has(name)) || (before.has(STATE) && !now.has(STATE))
       || touched.some((name) => { const next = ownerOf(name, now.get(name)); return !!owner && !!next && next !== owner; });
     if (first || restart) {
+      // Messages from before they carried a project ID can only belong to the project that was left.
+      if (!first) out = clear(out, (project) => project === undefined);
       const held = out.some((m) => added.has(m) || (m.role === "system" && PROJECT.some((name) => name in (m.sections ?? {}))));
       first = false;
       if (!held) { out.push(message); continue; }
@@ -146,5 +157,8 @@ export function projectUpdates(messages: Message[]): Message[] {
     added.add(update);
     out.push(update);
   }
-  return dirty ? out : messages;
+  // Checked for the whole list, because a compaction can keep such a message without the patch that ended its project.
+  const bound = POLICIES.some((name) => now.has(name)), owner = ownerOf(STATE, now.get(STATE)) ?? ownerOf(MEMORY, now.get(MEMORY));
+  if (!bound || owner) out = clear(out, (project) => project !== undefined && project !== owner);
+  return dirty || out.some((m, i) => m !== messages[i]) ? out : messages;
 }

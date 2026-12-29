@@ -9,12 +9,17 @@ import { titleFrom } from "../src/protocol/relay.js";
 import { VERSION } from "../src/protocol/wire.js";
 import { readMemoryIndex } from "../src/supervisor/memory.js";
 import { COORDINATOR_POLICY, HELP, receiptLines, stateSection } from "./policy.js";
-import { MEMORY, memorySection, projectUpdates, recordedSection, STATE } from "./project-context.js";
+import { MEMORY, memorySection, NOTICE, projectUpdates, recordedSection, REPORT, STATE, TRIGGER, WAKE } from "./project-context.js";
 import { artifactIds, memorySchema, RETIRE_MEMORY, retireMemorySchema, StringEnum, thinkingLevels, Type } from "./schemas.js";
-const RECEIPT = "pi-projects-receipt", REPORT = "pi-projects-report", TRIGGER = "pi-projects-report-trigger", NOTICE = "pi-projects-notice", STATUS = "pi-projects-status", WIDGET = "pi-projects", WAKE = "pi-projects-wake";
+const RECEIPT = "pi-projects-receipt", STATUS = "pi-projects-status", WIDGET = "pi-projects";
 const WAKE_BATCH_MS = 1500, BUSY_POLL_MS = 300, REFRESH_TRIES = 5;
 const EMOJI = { "+1": "👍", eyes: "👀", check: "✅", heart: "❤️" };
 const SECTIONS = ["pi-projects-policy", "project-instructions", MEMORY, STATE];
+const reportText = (r) => {
+    const label = { update: "", decision: " needs the user's answer", failed: " failed", interrupted: " was interrupted", resolved: " is resolved", reply: "" }[r.kind];
+    return `[${r.threadId} · ${r.title}]${label}${r.decisionId ? ` (${r.decisionId})` : ""}\n${r.body}`;
+};
+const STALE = " pi-projects-state could not be updated just now, so check with inspect_task first.";
 export default function piProjectsExtension(pi) {
     // Workers load this package too, through the user's own settings.
     if (process.env.PI_PROJECT_ROLE === "worker")
@@ -240,6 +245,7 @@ export default function piProjectsExtension(pi) {
         b.rex = check;
         if (b.disposed)
             return false;
+        recoverTriggers(b);
         try {
             await link(b);
         }
@@ -251,6 +257,7 @@ export default function piProjectsExtension(pi) {
         }
         if (b.disposed)
             return false;
+        void deliver(b);
         pi.setActiveTools([...new Set([...pi.getActiveTools(), ...TOOL_NAMES])]);
         if (ctx.mode === "tui")
             ctx.ui.setWidget(WIDGET, (tui, theme) => {
@@ -267,8 +274,8 @@ export default function piProjectsExtension(pi) {
     function unbind(deactivate, keep = false) {
         const b = bound;
         bound = undefined;
-        // Keep in the conversation what was still waiting for a turn. Unfinished wakes come back from the supervisor.
-        for (const message of b && keep ? [...b.notices, ...b.triggers] : [])
+        // Keep waiting notices in the conversation. Triggers are found again through their cards, and wakes come back from the supervisor.
+        for (const message of b && keep ? b.notices : [])
             pi.sendMessage(message, { triggerTurn: false });
         b?.dispose();
         if (deactivate)
@@ -292,22 +299,38 @@ export default function piProjectsExtension(pi) {
     }
     // Events from the supervisor -----------------------------------------------------------------------------------------------------------
     function report(kind, event, title, body, trigger, decisionId) {
-        const label = { update: "", decision: " needs the user's answer", failed: " failed", interrupted: " was interrupted", resolved: " is resolved", reply: "" }[kind];
-        const content = `[${event.threadId} · ${title}]${label}${decisionId ? ` (${decisionId})` : ""}\n${body}`;
+        const b = bound;
+        if (!b)
+            return;
+        const card = { threadId: event.threadId, title, kind, decisionId, body, ...(trigger ? { projectId: b.projectId, trigger: event.seq } : {}) };
         // The card is display-only: custom entries stay out of the coordinator's LLM context.
-        pi.appendEntry(REPORT, { threadId: event.threadId, title, kind, decisionId, body });
+        pi.appendEntry(REPORT, card);
         // Failures and answers typed in a thread's tab still need a turn, with the details in the hidden message (which stays in later context too).
-        if (trigger && bound) {
-            bound.triggers.push({ customType: TRIGGER, content, display: false, details: { threadId: event.threadId, title, kind, decisionId, body } });
-            void deliver(bound);
+        if (trigger && !b.triggers.some((t) => t.report.trigger === event.seq)) {
+            b.triggers.push({ report: card });
+            void deliver(b);
         }
     }
+    /** Cards in this conversation whose turn never came, because Pi was reloaded or closed first. The session is the only record needed. */
+    function recoverTriggers(b) {
+        const sent = new Set(b.ctx.sessionManager.getEntries().flatMap((e) => (e.type === "custom_message" && e.customType === TRIGGER ? [e.details?.trigger] : [])));
+        const cards = b.ctx.sessionManager.getBranch().flatMap((e) => (e.type === "custom" && e.customType === REPORT ? [e.data] : []))
+            .filter((r) => r?.trigger !== undefined && r.projectId === b.projectId);
+        for (const [i, card] of cards.entries()) {
+            const replaced = card.kind === "failed" && cards.slice(i + 1).some((r) => r.kind === "failed" && r.threadId === card.threadId);
+            if (!sent.has(card.trigger) && !replaced && !b.triggers.some((t) => t.report.trigger === card.trigger))
+                b.triggers.push({ report: card, recovered: true });
+        }
+    }
+    /** A thread that was retried, or a question that was answered, since the card was made needs no turn any more. */
+    const stillOpen = (b, { kind, threadId, decisionId }) => kind === "failed"
+        ? b.snapshot.threads.some((t) => t.id === threadId && t.state === "failed") : b.snapshot.decisions.some((d) => d.id === decisionId);
     /**
      * A quiet coordinator notice that does not start a turn but is visible on the next one. It is added when that turn starts: a hidden
      * message added while Pi is idle makes Pi rebuild its context, which can end prompt-cache warming.
      */
     function notice(content) {
-        bound?.notices.push({ customType: NOTICE, content, display: false });
+        bound?.notices.push({ customType: NOTICE, content, display: false, details: { projectId: bound.projectId } });
     }
     /**
      * Starts the turns the plugin asks for, one at a time and only while Pi is idle. A message queued into a running turn would skip
@@ -323,20 +346,24 @@ export default function piProjectsExtension(pi) {
                 await b.pause(BUSY_POLL_MS);
                 continue;
             }
-            // While the supervisor is away, triggers go out with the last known state and wakes wait for it to come back.
-            if (b.client && !b.client.closed) {
-                if (await refresh(b))
-                    failed = 0;
-                else if (++failed < REFRESH_TRIES) {
-                    await b.pause(1000);
-                    continue;
-                }
-                if (b.disposed || !b.ctx.isIdle())
-                    continue;
+            // While the supervisor is away, everything waits: the current state is what the turn is for.
+            if (!b.client || b.client.closed) {
+                await b.pause(1000);
+                continue;
             }
+            if (await refresh(b))
+                failed = 0;
+            else if (++failed < REFRESH_TRIES) {
+                await b.pause(1000);
+                continue;
+            }
+            if (b.disposed || !b.ctx.isIdle())
+                continue;
             const trigger = b.triggers.shift();
+            if (trigger?.recovered && !stillOpen(b, trigger.report))
+                continue;
             if (trigger)
-                pi.sendMessage(trigger, { triggerTurn: true, deliverAs: "followUp" });
+                pi.sendMessage({ customType: TRIGGER, content: reportText(trigger.report) + (failed ? `\n\n${STALE.trim()}` : ""), display: false, details: trigger.report }, { triggerTurn: true, deliverAs: "followUp" });
             else {
                 b.wakesDue = false;
                 flushWakes(b, failed > 0);
@@ -372,8 +399,8 @@ export default function piProjectsExtension(pi) {
             : "A thread resolved itself. Check its result and decide the next step, or report it to the user. Leave any thread that is still waiting on another thread open.";
         // Hidden from the user, who already has the report cards; it wakes the coordinator once for the whole batch.
         pi.sendMessage({
-            customType: WAKE, display: false, details: { items },
-            content: `${lines.join("\n")}\n\n${advice}${stale ? " pi-projects-state could not be updated just now, so check these threads with inspect_task first." : ""}`,
+            customType: WAKE, display: false, details: { projectId: b.projectId, items },
+            content: `${lines.join("\n")}\n\n${advice}${stale ? STALE : ""}`,
         }, { triggerTurn: true, deliverAs: "followUp" });
         const client = b.client;
         void client?.request("ack_wakes", { wakes: items.map((item) => ({ threadId: item.threadId, at: item.at })) }).then(() => { if (!b.disposed)

@@ -18,6 +18,11 @@ import { type Ask, coordinator, register, type Say, sleep, until, world, type Wo
 
 const done: Say = { text: "ok" };
 const call = (name: string, args: unknown = {}): Say => ({ tools: [{ name, args }] });
+/** An extension that refuses the coordinator's snapshots while the file exists, and can reload Pi. */
+const REFUSE = (flag: string) => `import { existsSync } from "node:fs"; import { WireClient } from ${JSON.stringify(new URL("../protocol/client.js", import.meta.url).href)};
+const request = WireClient.prototype.request;
+WireClient.prototype.request = function (op, ...rest) { return op === "get_snapshot" && existsSync(${JSON.stringify(flag)}) ? Promise.reject(new Error("refused")) : request.call(this, op, ...rest); };
+export default (pi) => pi.registerCommand("reload-now", { description: "test", handler: (_a, ctx) => ctx.reload() });`;
 const count = (text: string, part: string) => text.split(part).length - 1;
 const updatesIn = (ask: Ask) => ask.all.match(/<project-update>[\s\S]*?<\/project-update>/g) ?? [];
 /** Everything `before` sent must lead `after` unchanged, tools included. */
@@ -168,6 +173,25 @@ describe("project updates", () => {
     assert.equal(count(JSON.stringify(after), "same rules"), 1);
     assert.match(getCurrentSystemPrompt(after), /<skills>\nnew/);
     assert.deepEqual(getCurrentTools(after).map((t) => t.name), ["read", "grep"]);
+  });
+
+  test("another project's hidden messages are emptied, also when a compaction kept them without the patch that ended it", () => {
+    const rec = new Recorder();
+    const hidden = (type: string, project?: string) => rec.manager.appendCustomMessageEntry(type, `${project} says T01`, false, project ? { projectId: project } : undefined);
+    rec.run(A);
+    const kept = hidden("pi-projects-wake", "P-aaaa0001");
+    hidden("pi-projects-notice");
+    rec.run(B);
+    assert.equal(count(text(rec.sent()), "says T01"), 2, "the same project keeps its history");
+    rec.manager.appendMessage({ role: "user", content: "I said T01", timestamp: 9 });
+    rec.run({ preamble: base.preamble });
+    rec.manager.appendCompaction("summary", kept, 100);
+    assert.doesNotMatch(text(rec.sent()), /P-aaaa0001 says/);
+    hidden("pi-projects-notice", "P-bbbb0002");
+    const sent = text(rec.run({ ...base, [STATE]: stateSection(snapshot({}, "P-bbbb0002")) }));
+    assert.equal(count(sent, "says T01"), 1);
+    assert.match(sent, /P-bbbb0002 says T01/, "a notice from just before the first run stays");
+    assert.match(sent, /I said T01/, "the user's words stay");
   });
 
   test("a change names what was added, changed and cleared, and nothing else", () => {
@@ -428,7 +452,7 @@ test("wakes and failures that come up during a turn wait for it and then see the
 });
 
 for (const model of ["native", "script"]) test(`closing a project and starting another leaves none of the first one's data in the request (${model})`, async () => {
-  const w = await world((ask) => (ask.thread === "coordinator" || ask.lastRole === "tool" ? done : call("no_reply_needed", { reason: "ok" })), { model, setup: ({ projectDir }) => writeFileSync(path.join(projectDir, "project-instructions.md"), "FIRST RULES") });
+  const w = await world((ask) => (ask.thread === "coordinator" || ask.lastRole === "tool" ? done : call("post_update", { text: "Old report" })), { model, setup: ({ projectDir }) => writeFileSync(path.join(projectDir, "project-instructions.md"), "FIRST RULES") });
   register(w);
   const host = await coordinator(w);
   try {
@@ -441,9 +465,10 @@ for (const model of ["native", "script"]) test(`closing a project and starting a
     for (const part of [/Alpha secret/, /Beta secret/, /First goal/, /FIRST RULES/]) assert.match(mine(w).at(-1)!.all, part);
     // A notice still waiting for the next turn belongs to this project too.
     await w.start("OLD THREAD");
-    await w.state("T01", "idle");
+    await until("the wake", () => mine(w).some((a) => a.last.includes("[T01 · OLD THREAD] finished with a report")));
+    await sleep(300);
     await host.send("/resolve T01");
-    await until("the card", async () => (await host.entries("pi-projects-report")).length === 1);
+    await until("the card", async () => (await host.entries("pi-projects-report")).length === 2);
     await host.send("/project archive");
     if (model === "native") {
       await host.say("no project");
@@ -550,11 +575,7 @@ test("a wake waits for the state when a snapshot fails, and is neither lost nor 
   register(w);
   // Refuses the coordinator's snapshots while this file exists.
   const flag = path.join(w.dir, "refuse"), patch = path.join(w.dir, "refuse.js");
-  const client = new URL("../protocol/client.js", import.meta.url).href;
-  writeFileSync(patch, `import { existsSync } from "node:fs"; import { WireClient } from ${JSON.stringify(client)};
-const request = WireClient.prototype.request;
-WireClient.prototype.request = function (op, ...rest) { return op === "get_snapshot" && existsSync(${JSON.stringify(flag)}) ? Promise.reject(new Error("refused")) : request.call(this, op, ...rest); };
-export default () => {};`);
+  writeFileSync(patch, REFUSE(flag));
   const host = await coordinator(w, { extensions: [patch] });
   try {
     await host.send("/project open Test");
@@ -569,6 +590,51 @@ export default () => {};`);
     assert.match(wake.all, /T01 latest report: FRESH REPORT/);
     await sleep(2000);
     assert.equal(mine(w).filter((a) => a.last.includes("finished with a report")).length, 1);
+  } finally { await host.close(); await w.close(); }
+});
+
+test("a typed answer and a failure whose turn had not come survive a reload and a restart, once", async () => {
+  const w = await world((ask) => (ask.thread === "coordinator" || ask.lastRole === "tool" ? done : ask.all.includes("Will fail") ? { status: 400 } : call("request_decision", { question: "Approve old task?" })));
+  register(w);
+  const flag = path.join(w.dir, "refuse"), patch = path.join(w.dir, "refuse.js");
+  writeFileSync(patch, REFUSE(flag));
+  let host = await coordinator(w, { extensions: [patch] });
+  const answers = () => mine(w).filter((a) => a.last.includes("The user answered DEC001")), failures = () => mine(w).filter((a) => /T02 · Will fail\] failed/.test(a.last));
+  try {
+    await host.send("/project open Test");
+    await host.say("baseline");
+    await w.start("Ask");
+    await w.state("T01", "waiting_user");
+    writeFileSync(flag, "");
+    await w.client.request("decision_text", { decisionId: "DEC001", text: "Yes, approve it" });
+    await until("the reply card", async () => (await host.entries("pi-projects-report")).some((e) => e.data.kind === "reply"));
+    await sleep(450);
+    await host.send("/reload-now");
+    await sleep(500);
+    assert.equal(answers().length, 0);
+    rmSync(flag);
+    await until("the answer", () => answers().length === 1);
+    assert.match(answers()[0]!.all, /DEC001 \(T01 · Ask\): Approve old task\?/);
+
+    writeFileSync(flag, "");
+    await w.start("Will fail");
+    await w.state("T02", "failed");
+    await until("the failure card", async () => (await host.entries("pi-projects-report")).some((e) => e.data.kind === "failed"));
+    const session = host.sessionFile;
+    await host.close();
+    rmSync(flag);
+    host = await coordinator(w, { session, extensions: [patch] });
+    await until("the failure", () => failures().length === 1);
+    assert.match(failures()[0]!.all, /- T02 · Will fail · failed/);
+    await host.send("/reload-now");
+    await sleep(2500);
+    assert.deepEqual([answers().length, failures().length], [1, 1], "nothing comes twice");
+    const cards = (await host.entries("pi-projects-report")).map((e) => e.data.kind);
+    assert.deepEqual(["reply", "failed"].map((k) => cards.filter((c) => c === k).length), [1, 1], "no extra card");
+    await host.send("/project archive");
+    await host.send("/project init Second");
+    await host.say("in second");
+    assert.doesNotMatch(mine(w).at(-1)!.all, /DEC001|Approve old task|approve it|Will fail/);
   } finally { await host.close(); await w.close(); }
 });
 
