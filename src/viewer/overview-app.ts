@@ -74,7 +74,8 @@ export class OverviewApp extends BaseApp {
       lines: (width, selected) => {
         const full = width + LEFT + RIGHT, needs = question !== undefined || t.state === "waiting_user", broken = t.state === "failed" || t.state === "interrupted", over = t.state === "resolved";
         const note = question ?? (broken ? t.lastError : t.state === "idle" || t.state === "stopped" || over ? null
-          : t.state === "queued" && t.dependsOn.some((d) => s.threads.find((x) => x.id === d)?.state !== "resolved") ? `Waits for ${t.dependsOn.join(", ")}` : t.liveSubtitle);
+          : t.state === "queued" && t.dependsOn.some((d) => s.threads.find((x) => x.id === d)?.state !== "resolved") ? `Waits for ${t.dependsOn.join(", ")}`
+          : t.outsideAgent && (t.state === "running" || t.state === "queued") ? "No live progress" : t.liveSubtitle);
         const state = needs ? STATE.waiting_user : STATE[t.state];
         const title = selected || needs ? bold(oneLine(t.title)) : over ? muted(oneLine(t.title)) : oneLine(t.title);
         const icons = [full >= WIDE && t.worktree && ["planned", "ready", "kept"].includes(t.worktree.status) ? "⎇" : "", t.runningJobs ? `⚙ ${t.runningJobs}` : ""].filter(Boolean).join("  ");

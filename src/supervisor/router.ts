@@ -6,6 +6,7 @@ import {
 import { type DeliveryMode, type TimelineItem, WireError } from "../protocol/wire.js";
 import { checkedPath, storeBlob } from "./artifacts.js";
 import { allowedRoots, type Core, scratchIdentity } from "./core.js";
+import type { OutsideAgent } from "./outside.js";
 
 type Row = Record<string, any>;
 export const LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -175,6 +176,8 @@ export function modelName(value: unknown): string {
 export class Router {
   /** Set by the daemon. Carries out the user's choice about a thread's worktree. */
   worktreeChoice: (threadId: string, answer: string) => void = () => {};
+  /** Set by the daemon. Says whether the effective model (given or the project default) is an outside agent. */
+  outside: (cwd: string, model: string | null) => OutsideAgent | undefined = () => undefined;
   constructor(private readonly core: Core) {}
   private get store() { return this.core.store; }
 
@@ -313,6 +316,8 @@ export class Router {
       if (b.confirmed !== undefined) throw new WireError("PATH_DENIED", "The scratch folder changed before the thread could start.");
       throw new WireError("NEEDS_CONFIRM", "Confirm this thread's scratch folder", { cwd, identity });
     }
+    const outside = this.outside(cwd, b.model ?? null);
+    if (outside && b.outsideConfirmed !== true) throw new WireError("NEEDS_CONFIRM", outside.notice, { outside });
     const id = this.store.nextId("T");
     const now = Date.now();
     this.store.run(`INSERT INTO threads (id,project_id,title,brief,state,cwd,session_file,model,model_reason,thinking_level,last_activity_at,created_at)

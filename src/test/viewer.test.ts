@@ -9,7 +9,7 @@ import type { BaseApp } from "../viewer/base-app.js";
 import { OverviewApp } from "../viewer/overview-app.js";
 import { throttle } from "../viewer/render-throttle.js";
 import { formatSelectionComment, ThreadApp } from "../viewer/thread-app.js";
-import { type Say, sleep, until, updatePlugin, type World, world } from "./helpers.js";
+import { installOutsideProvider, type Say, sleep, until, updatePlugin, type World, world } from "./helpers.js";
 
 const done: Say = { text: "ok" };
 const call = (name: string, args: unknown = {}): Say => ({ tools: [{ name, args }] });
@@ -73,6 +73,62 @@ test("both panes say that a restart is pending and which turn it waits for", asy
     await until("the restart", () => panes.every((v) => !/was updated|Reconnecting/.test(v.screen())));
     await panes[0]!.shows(/Idle {2}1/);
   } finally { for (const v of panes) v.app.quit(); writeFileSync(path.join(w.workspace, "go"), ""); await w.close(); }
+});
+
+test("outside agent: viewer /model and Overview + ask, cancel changes nothing, and the tab says live progress is not available", async () => {
+  const w = await world((ask) => (ask.thread === "coordinator" ? done : done), { setup: ({ agentDir }) => installOutsideProvider(agentDir, { name: "Outside", delayMs: 900 }) });
+  const views: BaseApp[] = [];
+  try {
+    await w.client.request("set_model_catalog", { models: [{ model: "outside/agent", api: "outside-acp", provider: "Outside" }] });
+    const id = await w.start("Ordinary");
+    await w.state(id, "idle");
+    const v = open(w, id);
+    views.push(v.app);
+    await v.shows(/Ordinary/);
+
+    // /model in the reply box asks; Cancel keeps the thread's model and restores the draft.
+    v.terminal.type("r");
+    await v.shows(/Reply directly to T01/);
+    v.terminal.type(..."/model outside/agent", ENTER);
+    await v.shows(/Outside can't use project tools[\s\S]*1 Cancel[\s\S]*2 Continue/);
+    v.terminal.type(ENTER);
+    await v.shows(/Cancelled\. Nothing was changed/);
+    assert.equal((await w.thread(id)).thread.model, null, "cancel keeps the model");
+    v.terminal.type("r", ENTER);
+    await v.shows(/Outside can't use project tools/);
+    v.terminal.type("2");
+    await until("the model change", async () => (await w.thread(id)).thread.model === "outside/agent");
+    await v.shows(/T01 now uses outside\/agent/);
+    await v.shows(/live progress is not\s+available/);
+    v.terminal.type("v");
+    await v.shows(/live progress is not\s+available/);
+    assert.doesNotMatch(v.screen(), /Live output appears here while the thread runs\./, "the tab does not look idle");
+
+    // The same thread is not asked again.
+    v.terminal.type("r");
+    v.terminal.type(..."/model outside/agent high", ENTER);
+    await until("the second model change", async () => (await w.thread(id)).thread.thinkingLevel === "high");
+    await v.shows(/T01 now uses outside\/agent \(high\)/);
+
+    // An inherited outside project default makes + in Overview ask too; Cancel starts no thread.
+    await w.client.request("set_project", { defaultModel: "outside/agent", outsideConfirmed: true });
+    const o = open(w);
+    views.push(o.app);
+    await o.shows(/Ordinary/);
+    const threads = (await w.snapshot()).threads.length;
+    o.terminal.type("+", ..."New outside", ENTER);
+    await o.shows(/Outside can't use project tools[\s\S]*1 Cancel[\s\S]*2 Continue/);
+    o.terminal.type(ENTER);
+    await o.shows(/Cancelled\. Nothing was changed/);
+    assert.equal((await w.snapshot()).threads.length, threads, "cancelling + starts no thread");
+    o.terminal.type("+", ..." two", ENTER);
+    await o.shows(/Outside can't use project tools/);
+    o.terminal.type("2");
+    await until("the new thread", async () => (await w.snapshot()).threads.length > threads);
+    const created = (await w.snapshot()).threads.at(-1)!;
+    await w.state(created.id, "idle");
+    assert.equal(created.outsideAgent, "Outside");
+  } finally { for (const app of views) app.quit(); await w.close(); }
 });
 
 test("overview: a retired note leaves an open memory view", async () => {

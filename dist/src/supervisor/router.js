@@ -219,6 +219,8 @@ export class Router {
     core;
     /** Set by the daemon. Carries out the user's choice about a thread's worktree. */
     worktreeChoice = () => { };
+    /** Set by the daemon. Says whether the effective model (given or the project default) is an outside agent. */
+    outside = () => undefined;
     constructor(core) {
         this.core = core;
     }
@@ -363,6 +365,9 @@ export class Router {
                 throw new WireError("PATH_DENIED", "The scratch folder changed before the thread could start.");
             throw new WireError("NEEDS_CONFIRM", "Confirm this thread's scratch folder", { cwd, identity });
         }
+        const outside = this.outside(cwd, b.model ?? null);
+        if (outside && b.outsideConfirmed !== true)
+            throw new WireError("NEEDS_CONFIRM", outside.notice, { outside });
         const id = this.store.nextId("T");
         const now = Date.now();
         this.store.run(`INSERT INTO threads (id,project_id,title,brief,state,cwd,session_file,model,model_reason,thinking_level,last_activity_at,created_at)

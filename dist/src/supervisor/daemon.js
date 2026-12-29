@@ -2,7 +2,7 @@ import { closeSync, chmodSync, existsSync, mkdirSync, openSync, readFileSync, rm
 import { createServer, connect } from "node:net";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { ensureProjectDirs, projectPaths } from "../config/paths.js";
+import { ensureProjectDirs, isInside, projectPaths, realOrSelf } from "../config/paths.js";
 import { pidAlive } from "../db/index-db.js";
 import { Store } from "../db/store.js";
 import { formatSystem } from "../protocol/relay.js";
@@ -15,6 +15,7 @@ import { allowedRoots, DEFAULT_TIMINGS, threadRoots } from "./core.js";
 import { JobManager } from "./jobs.js";
 import { listMemory, readMemoryIndex, retireMemory, updateMemory } from "./memory.js";
 import { LEVELS, modelName, Router, text } from "./router.js";
+import { outsideAgentFor, parseLearnedApis, parseModelCatalog, piDefaultFromSettings } from "./outside.js";
 import { Scheduler } from "./scheduler.js";
 import { UpdateWatch } from "./update-watch.js";
 import { killGroup, Logger, pidStartedAt, sameProcess } from "./util.js";
@@ -23,7 +24,7 @@ import { LogWriter } from "./log-writer.js";
 import { parseAction, WorktreeManager } from "./worktree-manager.js";
 const COORDINATOR_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "record_chat_message", "start_task", "route_message", "reply_thread",
     "answer_decision", "decision_text", "stop_task", "retry_task", "set_thread_model", "resolve_task", "inspect_task", "list_tasks", "list_messages", "stop_job", "job_output",
-    "attach_context", "pin_artifact", "update_memory", "retire_memory", "update_progress", "open_rex_view", "close_overview", "close_viewers", "ack_events", "ack_wakes", "set_palette", "set_project", "shutdown", "restart_now", "check_worktree", "init_repo", "finish_worktree", "write_logs"]);
+    "attach_context", "pin_artifact", "update_memory", "retire_memory", "update_progress", "open_rex_view", "close_overview", "close_viewers", "ack_events", "ack_wakes", "set_palette", "set_project", "set_model_catalog", "shutdown", "restart_now", "check_worktree", "init_repo", "finish_worktree", "write_logs"]);
 const WORKER_OPS = new Set(["worker_checklist", "worker_post", "worker_decision", "worker_react", "worker_list_peers", "worker_peer_send",
     "worker_publish_artifact", "worker_resolve", "worker_no_reply", "worker_close_decision", "worker_update_memory", "worker_retire_memory", "worker_start_job", "worker_list_jobs",
     "worker_job_output", "worker_stop_job", "worker_dialog", "worker_unshowable", "worker_screen", "get_worker_context"]);
@@ -96,6 +97,7 @@ export class Daemon {
             this.logs = new LogWriter(this.store, this.paths);
             this.worktrees = new WorktreeManager(core, this.router, this.runner);
             this.router.worktreeChoice = (threadId, answer) => this.worktrees.choose(threadId, parseAction(answer));
+            this.router.outside = (cwd, model) => this.outsideFor(model ?? this.defaultModel(cwd));
             this.rex = new RexReconciler({
                 node: process.execPath, script: this.options.viewerScript, hostModules: this.options.hostModules,
                 args: ["--project", this.options.projectId, "--projects-root", this.options.projectsRoot],
@@ -105,6 +107,7 @@ export class Daemon {
             });
             this.store.onEvents = (events) => this.broadcast(events);
             await this.recover();
+            this.grandfatherOutside();
             this.scheduler = new Scheduler(core, this.runner);
             await this.listen();
         }
@@ -339,10 +342,47 @@ export class Daemon {
         }
     }
     // Views -----------------------------------------------------------------------------------------------------------------------------
+    modelCatalog() { return parseModelCatalog(this.store.state("model_catalog")); }
+    learnedApis() { return parseLearnedApis(this.store.state("model_apis")); }
+    piDefaultModel(cwd) {
+        const root = this.store.projectRow().workspace_root;
+        const trusted = this.store.state("coordinator_trusted") === "1" && isInside(realOrSelf(cwd), realOrSelf(root));
+        return piDefaultFromSettings(this.options.agentDir, cwd, trusted) ?? this.store.state("pi_default_model") ?? null;
+    }
+    defaultModel(cwd) {
+        return this.store.projectRow().default_model ?? this.piDefaultModel(cwd);
+    }
+    outsideFor(model) {
+        return outsideAgentFor(model, this.modelCatalog(), this.learnedApis());
+    }
+    acked(threadId) { return this.store.state(`outside_ack:${threadId}`) === "1"; }
+    markAcked(threadId) { this.store.setState(`outside_ack:${threadId}`, "1"); }
+    /** Threads that already existed before this version keep working without being asked again. */
+    grandfatherOutside() {
+        const project = this.store.projectRow();
+        let piDefault;
+        for (const t of this.store.all("SELECT * FROM threads")) {
+            if (this.acked(t.id) || !this.store.get("SELECT 1 AS x FROM runs WHERE thread_id=? LIMIT 1", t.id))
+                continue;
+            const model = t.model ?? project.default_model ?? (piDefault ??= this.piDefaultModel(t.cwd));
+            if (this.outsideFor(model))
+                this.markAcked(t.id);
+        }
+    }
+    /** Adds the provider name when a thread runs on an outside agent, so panes and the coordinator can say so. */
+    threadViews(threads) {
+        const project = this.store.projectRow();
+        const catalog = this.modelCatalog(), learned = this.learnedApis();
+        let piDefault;
+        return threads.map((t) => {
+            const model = t.model ?? project.default_model ?? (piDefault ??= this.piDefaultModel(t.cwd ?? project.workspace_root));
+            return { ...t, outsideAgent: outsideAgentFor(model, catalog, learned)?.provider ?? null };
+        });
+    }
     snapshot() {
         const { store } = this;
         return {
-            seq: store.seq(), version: VERSION, project: store.project(this.paths.dir), threads: store.threads(),
+            seq: store.seq(), version: VERSION, project: store.project(this.paths.dir), threads: this.threadViews(store.threads()),
             decisions: store.pendingDecisions().map((d) => store.decisionView(d)),
             artifacts: store.latestArtifacts().map((a) => store.artifactView(a, this.paths.objects)),
             jobs: this.jobs.running().map((j) => store.jobView(j)), deliveries: store.deliveryViews(), memory: listMemory(this.paths),
@@ -354,7 +394,7 @@ export class Daemon {
     detail(threadId, limit = 200) {
         const { store } = this;
         return {
-            thread: store.threads(threadId)[0], timeline: this.router.timeline(threadId, limit),
+            thread: this.threadViews(store.threads(threadId))[0], timeline: this.router.timeline(threadId, limit),
             decisions: store.pendingDecisions(threadId).map((d) => store.decisionView(d)),
             jobs: store.all("SELECT * FROM jobs WHERE thread_id=? ORDER BY started_at DESC LIMIT 20", threadId).map((j) => store.jobView(j)),
             artifacts: store.latestArtifacts().filter((a) => a.producer_thread_id === threadId).map((a) => store.artifactView(a, this.paths.objects)),
@@ -423,6 +463,8 @@ export class Daemon {
             case "start_task": {
                 const result = router.startTask(b, git.repo ? (id, title, cwd) => this.worktrees.plan(id, title, cwd, git.repo) : undefined);
                 const project = store.projectRow();
+                if (b.outsideConfirmed === true && this.outsideFor(b.model ?? this.defaultModel(this.taskFolder(b.cwd))))
+                    this.markAcked(result.threadId);
                 return { ...result, worktree: !!git.repo, model: b.model ?? project.default_model ?? null, thinkingLevel: b.thinkingLevel ?? project.default_thinking };
             }
             case "check_worktree": return inspectRepo(this.taskFolder(b.cwd)).then(async (repo) => {
@@ -473,8 +515,14 @@ export class Daemon {
                 const thread = store.requireThread(b.threadId);
                 if (this.runner.isBusy(thread.id))
                     throw new WireError("BAD_REQUEST", `${thread.id} is already running`);
+                const model = b.model ? modelName(b.model) : thread.model;
+                const outside = this.outsideFor(model ?? this.defaultModel(thread.cwd));
+                if (outside && !this.acked(thread.id) && b.outsideConfirmed !== true)
+                    throw new WireError("NEEDS_CONFIRM", outside.notice, { outside });
+                if (outside && b.outsideConfirmed === true)
+                    this.markAcked(thread.id);
                 if (b.model)
-                    store.run("UPDATE threads SET model=?, model_reason=NULL, rev=rev+1 WHERE id=?", modelName(b.model), thread.id);
+                    store.run("UPDATE threads SET model=?, model_reason=NULL, rev=rev+1 WHERE id=?", model, thread.id);
                 this.retry(thread, "user");
                 return { threadId: thread.id, title: thread.title };
             }
@@ -493,6 +541,11 @@ export class Daemon {
                 const level = b.thinkingLevel ?? thread.thinking_level;
                 if (!LEVELS.includes(level))
                     throw new WireError("BAD_REQUEST", `Unknown thinking level ${level}`);
+                const outside = this.outsideFor(model ?? this.defaultModel(thread.cwd));
+                if (outside && !this.acked(thread.id) && b.outsideConfirmed !== true)
+                    throw new WireError("NEEDS_CONFIRM", outside.notice, { outside });
+                if (outside && b.outsideConfirmed === true)
+                    this.markAcked(thread.id);
                 const busy = this.runner.isBusy(thread.id);
                 store.run("UPDATE threads SET model=?, thinking_level=?, model_reason=NULL, rev=rev+1 WHERE id=?", model, level, thread.id);
                 const again = !busy && b.retry === true && ["failed", "interrupted", "stopped"].includes(thread.state);
@@ -511,7 +564,7 @@ export class Daemon {
                 const { timeline, ...rest } = this.detail(id, Math.min(Math.max(b.maxItems ?? 10, 1), 50));
                 return b.includeRecentUpdates === false ? rest : { ...rest, recent: timeline };
             }
-            case "list_tasks": return store.threads().filter((t) => !b.states?.length || b.states.includes(t.state)).map(({ brief, checklist, ...t }) => ({
+            case "list_tasks": return this.threadViews(store.threads()).filter((t) => !b.states?.length || b.states.includes(t.state)).map(({ brief, checklist, ...t }) => ({
                 ...t, progress: checklist ? `${checklist.items.filter((i) => i.status === "done").length}/${checklist.items.length}` : null, waitingFor: this.scheduler.blockedBy(t.id),
             }));
             case "list_messages": return router.listMessages(b);
@@ -535,7 +588,38 @@ export class Daemon {
             case "update_memory": return this.memory(b, "coordinator");
             case "retire_memory": return this.memory(b, "coordinator", true);
             case "update_progress": return this.updateProgress(b);
+            case "set_model_catalog": {
+                if (role !== "coordinator")
+                    throw new WireError("BAD_REQUEST", "Only the coordinator can share the model list");
+                if (!Array.isArray(b.models) || b.models.length > 5000)
+                    throw new WireError("BAD_REQUEST", "models must be a list");
+                const seen = new Set();
+                const models = [];
+                for (const raw of b.models) {
+                    if (!raw || typeof raw.model !== "string" || !raw.model.includes("/") || typeof raw.api !== "string")
+                        continue;
+                    const model = raw.model.trim().slice(0, 200), api = raw.api.trim().slice(0, 80);
+                    if (!model || seen.has(model))
+                        continue;
+                    seen.add(model);
+                    const provider = typeof raw.provider === "string" && raw.provider.trim() ? raw.provider.trim().slice(0, 80) : model.slice(0, model.indexOf("/"));
+                    models.push({ model, api, provider });
+                }
+                const json = JSON.stringify(models);
+                if (store.state("model_catalog") !== json) {
+                    store.setState("model_catalog", json);
+                    store.emit("project_updated", null, {});
+                    this.grandfatherOutside();
+                }
+                return { models: models.length };
+            }
             case "set_project": {
+                const nextDefault = b.defaultModel === undefined ? undefined : b.defaultModel === null || b.defaultModel === "" ? null : modelName(b.defaultModel);
+                if (nextDefault) {
+                    const outside = this.outsideFor(nextDefault);
+                    if (outside && b.outsideConfirmed !== true)
+                        throw new WireError("NEEDS_CONFIRM", outside.notice, { outside });
+                }
                 if (b.goal !== undefined)
                     store.run("UPDATE projects SET goal=?, updated_at=? WHERE id=?", String(b.goal).slice(0, 2000), Date.now(), store.projectId);
                 if (b.maxConcurrentWorkers !== undefined) {
@@ -544,8 +628,8 @@ export class Daemon {
                         throw new WireError("BAD_REQUEST", "maxConcurrentWorkers must be 1 to 16");
                     store.run("UPDATE projects SET max_concurrent_workers=? WHERE id=?", n, store.projectId);
                 }
-                if (b.defaultModel !== undefined) {
-                    store.run("UPDATE projects SET default_model=?, updated_at=? WHERE id=?", b.defaultModel === null || b.defaultModel === "" ? null : modelName(b.defaultModel), Date.now(), store.projectId);
+                if (nextDefault !== undefined) {
+                    store.run("UPDATE projects SET default_model=?, updated_at=? WHERE id=?", nextDefault, Date.now(), store.projectId);
                     for (const t of store.all("SELECT id FROM threads WHERE model IS NULL"))
                         this.runner.reconfigure(String(t.id));
                 }
