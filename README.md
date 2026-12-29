@@ -161,14 +161,6 @@ With [pi-agy](https://github.com/buildstacks-dev/pi-agy) installed, a thread can
 
 ## Develop
 
-```bash
-npm install
-npm run build
-npm test
-```
-
-The built files in `dist/` are committed, because Pi installs from git without build tools. Run the build before you commit.
-
-`npm test` runs real Pi processes against a scripted local model in temporary folders. It needs Pi installed, uses no paid model, and does not touch your Pi settings.
+See [DEVELOPMENT.md](DEVELOPMENT.md) for setup, tests and debugging. Coding agents start with [AGENTS.md](AGENTS.md).
 
 MIT licensed. See the [changelog](CHANGELOG.md).
