@@ -106,6 +106,9 @@ export default (pi) => pi.registerCommand("recolor", { handler: async (args) => 
     await overview.shows(/▌ {2}○ T01/);
     tab.terminal.type("r", ..."half a thought");
     await tab.shows(/half a thought/);
+    // Both threads finished with a report, which wakes the coordinator a moment later. That turn must not fall into the part measured here.
+    await until("the wake turn to be over", async () => w.asks.some((a) => a.thread === "coordinator") && !(await w.snapshot()).pendingWakes.length
+      && !(await host.pi.send({ type: "get_state" })).isStreaming);
     await sleep(300);
     const events = w.events.length, asks = w.asks.length;
     await host.say("/recolor 20");
