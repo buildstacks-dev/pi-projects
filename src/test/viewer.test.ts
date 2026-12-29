@@ -540,20 +540,19 @@ test("thread tab: select text with the mouse, press c to comment, and build or c
     await until("empty comment to close without opening reply", () => !/Comment on selection/.test(v.screen()));
     assert.doesNotMatch(v.screen(), /Reply directly to/);
 
-    // Submitting fills the reply editor with the quote + comment and never sends by itself.
+    // Enter adds the quote + comment to the reply draft and goes back to reading; it never opens the reply box or sends.
     v.terminal.type("c");
     await v.shows(/Comment on selection/);
     v.terminal.type(..."Check this heading", ENTER);
-    await v.shows(/Reply directly to T01 · Quote test[\s\S]*> Alpha heading[\s\S]*Check this heading[\s\S]*Enter send {3}Esc save draft/);
+    await v.shows(/r review 1 comment/);
+    assert.doesNotMatch(v.screen(), /Comment on selection|Reply directly to/);
     const asksBefore = w.asks.filter((a) => a.thread === id).length;
     await sleep(150);
     assert.equal(w.asks.filter((a) => a.thread === id).length, asksBefore, "submitting a comment never sends automatically");
-    v.terminal.type(ESC);
-    await until("reply draft saved and editor closed", () => !/Enter send/.test(v.screen()));
 
     // Clearing a live selection by single click transitions active -> inactive and prevents quoting stale text.
     v.terminal.type(`\u001b[<0;2;${alphaRow}M`, `\u001b[<32;14;${alphaRow}M`, `\u001b[<0;14;${alphaRow}m`);
-    await v.shows(/c comment {3}r reply/);
+    await v.shows(/c comment {3}.*r review 1 comment/);
     assert.equal(v.app.tui.hasActiveSelection(), true);
     v.terminal.type(`\u001b[<0;2;${alphaRow}M`, `\u001b[<0;2;${alphaRow}m`);
     await until("selection cleared by click", () => !v.app.tui.hasActiveSelection() && !/\bc comment\b/.test(v.screen()));
@@ -577,7 +576,10 @@ test("thread tab: select text with the mouse, press c to comment, and build or c
     v.terminal.type("c");
     await v.shows(/Comment on selection[\s\S]*First styled line/);
     v.terminal.type(..."Update both lines", ENTER);
-    await v.shows(/Reply directly to T01[\s\S]*Update both lines/);
+    await v.shows(/r review 2 comments/);
+    // r opens the reply box with the existing draft and both comments in the order they were added.
+    v.terminal.type("r");
+    await v.shows(/Reply directly to T01[\s\S]*> Alpha heading[\s\S]*Check this heading[\s\S]*> First styled line[\s\S]*Update both lines[\s\S]*Enter send {3}Esc save draft/);
     // Cursor is at the end of the reply editor, so typing appends before sending with Enter.
     v.terminal.type(..." please", ENTER);
     await until("the combined quoted reply to reach the worker", () => w.asks.some((a) => a.thread === id && a.last.includes("Update both lines please")));
@@ -778,6 +780,8 @@ test("thread tab: sends the full bracket-pasted draft after Esc and appending a 
     select(rowOf("Beta target"), 12);
     await v.shows(/c comment/);
     v.terminal.type("c", ..."Appended after paste", ENTER);
+    await v.shows(/r review 1 comment/);
+    v.terminal.type("r");
     await v.shows(/Enter send {3}Esc save draft/);
     v.terminal.type(ENTER);
     await v.shows(/Sent to T01/);
@@ -801,10 +805,11 @@ test("thread tab: a reply in flight does not wipe a newer comment draft", async 
     select(rowOf("Beta target"), 12);
     await v.shows(/c comment/);
     v.terminal.type("c", ..."Saved during send", ENTER);
-    await v.shows(/Saved during send/);
+    await v.shows(/r review 1 comment/);
     v.terminal.type(ESC);
     releaseSend();
     await v.shows(/Sent to T01/);
+    await v.shows(/r review 1 comment/); // a comment added during the send is still waiting
     v.terminal.type("r");
     await v.shows(/Reply directly to T01[\s\S]*> Beta target[\s\S]*Saved during send/);
     assert.doesNotMatch(v.screen(), /Reply directly to T01[\s\S]*First reply[\s\S]*Saved during send/);
@@ -827,12 +832,319 @@ test("thread tab: failed send restores its text into an open newer reply draft",
     select(rowOf("Beta target"), 12);
     await v.shows(/c comment/);
     v.terminal.type("c", ..."Newer comment", ENTER);
-    await v.shows(/Reply directly to T01[\s\S]*Newer comment/);
+    await v.shows(/r review 1 comment/);
     unblock();
     await v.shows(/Reply failed for test/);
+    await v.shows(/r review 1 comment/); // a failed send leaves the waiting comment in the draft
     v.terminal.type(ESC, "r");
     await v.shows(/Reply directly to T01[\s\S]*First reply[\s\S]*> Beta target[\s\S]*Newer comment/);
+    // Deleting the newer comment leaves only the plain sent text, with no count.
+    v.terminal.type("\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", ESC);
+    await v.shows(/r reply/);
+    assert.doesNotMatch(v.screen(), /review \d+ comments?/);
   } finally { unblock(); v.app.quit(); await w.close(); }
+});
+
+test("thread tab: several comments wait in the reply draft, can be edited, and send as one message", async () => {
+  const { w, id, v, rowOf, select } = await selectionThread();
+  try {
+    await v.shows(/Beta target/);
+    // An existing draft stays first.
+    v.terminal.type("r", ..."Intro", ESC);
+    await v.shows(/r reply/);
+    select(rowOf("Alpha wrapped"), 14);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."First note", ENTER);
+    await v.shows(/r review 1 comment/);
+    assert.doesNotMatch(v.screen(), /Reply directly to|Comment on selection/);
+    select(rowOf("Beta target"), 12);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."Second note", ENTER);
+    await v.shows(/r review 2 comments/);
+    // Editing in the reply box keeps the count truthful.
+    v.terminal.type("r");
+    await v.shows(/Reply directly to T01[\s\S]*Intro[\s\S]*> Alpha wrapped[\s\S]*First note[\s\S]*> Beta target[\s\S]*Second note/);
+    v.terminal.type(..." please", ESC);
+    await v.shows(/r review 2 comments/);
+    // Help and resizing do not lose the waiting comments.
+    v.terminal.type("?");
+    await v.shows(/comment on selected text/);
+    v.terminal.type(ESC);
+    await v.shows(/r review 2 comments/);
+    v.terminal.resize(24);
+    await until("the narrow footer", () => /r review 2 comments/.test(v.screen().split("\n").at(-1)!));
+    v.terminal.resize(18);
+    await until("the narrow footer keeps the key and number", () => /r review 2/.test(v.screen().split("\n").at(-1)!));
+    v.terminal.resize(70);
+    await v.shows(/r review 2 comments/);
+    // One Enter sends one message in the order the comments were added.
+    v.terminal.type("r");
+    await v.shows(/Reply directly to T01[\s\S]*Intro[\s\S]*First note[\s\S]*Second note please/);
+    v.terminal.type(ENTER);
+    await v.shows(/Sent to T01/);
+    const messages = await w.client.request("list_messages", { threadId: id });
+    assert.equal(messages.at(-1)?.text, "Intro\n\n> Alpha wrapped\n\nFirst note\n\n> Beta target\n\nSecond note please");
+    await until("the count to go", () => !/review \d+ comments?/.test(v.screen()));
+  } finally { v.app.quit(); await w.close(); }
+});
+
+test("thread tab: a comment deleted in the reply box stops counting and is not sent", async () => {
+  const { w, id, v, rowOf, select } = await selectionThread();
+  try {
+    await v.shows(/Beta target/);
+    select(rowOf("Alpha wrapped"), 14);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."First note", ENTER);
+    await v.shows(/r review 1 comment/);
+    select(rowOf("Beta target"), 12);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."Second note", ENTER);
+    await v.shows(/r review 2 comments/);
+    v.terminal.type("r");
+    await v.shows(/Second note/);
+    // Ctrl+U at the end deletes the last note, its blank line, the quote and its blank line.
+    v.terminal.type("\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", ESC);
+    await v.shows(/r review 1 comment/);
+    v.terminal.type("r");
+    await v.shows(/Reply directly to T01[\s\S]*First note/);
+    assert.doesNotMatch(v.screen(), /Second note/);
+    v.terminal.type(ENTER);
+    await v.shows(/Sent to T01/);
+    const messages = await w.client.request("list_messages", { threadId: id });
+    assert.equal(messages.at(-1)?.text, "> Alpha wrapped\n\nFirst note");
+  } finally { v.app.quit(); await w.close(); }
+});
+
+test("thread tab: a failed send restores the count of a drafted comment", async () => {
+  const { w, v, rowOf, select } = await selectionThread();
+  const original = (v.app as any).request.bind(v.app);
+  let unblock!: () => void;
+  const gate = new Promise<void>((resolve) => { unblock = resolve; });
+  (v.app as any).request = async (op: string, body: Record<string, unknown>) => {
+    if (op !== "reply_thread") return original(op, body);
+    await gate;
+    throw new Error("Reply failed for test");
+  };
+  try {
+    await v.shows(/Beta target/);
+    select(rowOf("Beta target"), 12);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."Sent note", ENTER);
+    await v.shows(/r review 1 comment/);
+    v.terminal.type("r", ENTER);
+    unblock();
+    await v.shows(/Reply failed for test/);
+    await v.shows(/r review 1 comment/);
+    // Reopening the restored draft and saving it again keeps the count.
+    v.terminal.type("r");
+    await v.shows(/Sent note/);
+    v.terminal.type(ESC);
+    await v.shows(/r review 1 comment/);
+  } finally { unblock(); v.app.quit(); await w.close(); }
+});
+
+test("thread tab: a failed send keeps a sent comment and a newer comment apart", async () => {
+  const { w, v, rowOf, select } = await selectionThread();
+  const original = (v.app as any).request.bind(v.app);
+  let unblock!: () => void;
+  const gate = new Promise<void>((resolve) => { unblock = resolve; });
+  (v.app as any).request = async (op: string, body: Record<string, unknown>) => {
+    if (op !== "reply_thread") return original(op, body);
+    await gate;
+    throw new Error("Reply failed for test");
+  };
+  try {
+    await v.shows(/Beta target/);
+    select(rowOf("Beta target"), 12);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."Sent note", ENTER);
+    await v.shows(/r review 1 comment/);
+    v.terminal.type("r", ENTER);
+    // Add a newer comment while the send is in flight.
+    select(rowOf("Alpha wrapped"), 14);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."Newer note", ENTER);
+    await v.shows(/r review 1 comment/);
+    unblock();
+    await v.shows(/Reply failed for test/);
+    await v.shows(/r review 2 comments/);
+    // Delete only the newer block; the sent comment keeps its own count.
+    v.terminal.type("r");
+    await v.shows(/Newer note/);
+    v.terminal.type("\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", ESC);
+    await v.shows(/r review 1 comment/);
+    v.terminal.type("r");
+    await v.shows(/Sent note/);
+    assert.doesNotMatch(v.screen(), /Newer note/);
+  } finally { unblock(); v.app.quit(); await w.close(); }
+});
+
+test("thread tab: clearing a fresh comment and retyping a quote in one burst leaves no count", async () => {
+  const { w, v, rowOf, select } = await selectionThread();
+  try {
+    await v.shows(/Beta target/);
+    select(rowOf("Beta target"), 12);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."note", ENTER);
+    await v.shows(/r review 1 comment/);
+    v.terminal.type("r");
+    await v.shows(/note/);
+    v.terminal.type("\u0015", "\u0015", "\u0015", "\u0015", ..."> Beta target", ESC);
+    await v.shows(/r reply/);
+    assert.doesNotMatch(v.screen(), /review \d+ comments?/);
+  } finally { v.app.quit(); await w.close(); }
+});
+
+test("thread tab: replacing or retyping the draft does not keep old comment spans", async () => {
+  const { w, v, rowOf, select } = await selectionThread();
+  try {
+    await v.shows(/Beta target/);
+    select(rowOf("Beta target"), 12);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."First note", ENTER);
+    await v.shows(/r review 1 comment/);
+    select(rowOf("Beta target"), 12);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."Second note", ENTER);
+    await v.shows(/r review 2 comments/);
+    // Replace everything in one reply session.
+    v.terminal.type("r");
+    await v.shows(/Second note/);
+    v.terminal.type("\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", ..."hello", ESC);
+    await v.shows(/r reply/);
+    assert.doesNotMatch(v.screen(), /review \d+ comments?/);
+    // Emptying and retyping in one reply session leaves manual text uncounted.
+    select(rowOf("Beta target"), 12);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."note", ENTER);
+    await v.shows(/r review 1 comment/);
+    v.terminal.type("r");
+    await v.shows(/note/);
+    v.terminal.type("\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", ..."> Beta target", ESC);
+    await v.shows(/r reply/);
+    assert.doesNotMatch(v.screen(), /review \d+ comments?/);
+  } finally { v.app.quit(); await w.close(); }
+});
+
+test("thread tab: waiting counts do not return for manual drafts after send or empty", async () => {
+  const { w, v, rowOf, select } = await selectionThread();
+  try {
+    await v.shows(/Beta target/);
+    select(rowOf("Beta target"), 12);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."note", ENTER);
+    await v.shows(/r review 1 comment/);
+    // Sent comments leave no count behind, even for the same quote typed by hand.
+    v.terminal.type("r", ENTER);
+    await v.shows(/Sent to T01/);
+    await until("count cleared after send", () => !/review \d+ comments?/.test(v.screen()));
+    v.terminal.type("r", ..."> Beta target", ESC);
+    await v.shows(/r reply/);
+    assert.doesNotMatch(v.screen(), /review \d+ comments?/);
+
+    // An existing draft with the same quote is not a comment; deleting the appended comment leaves the count at zero.
+    select(rowOf("Beta target"), 12);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."note", ENTER);
+    await v.shows(/r review 1 comment/);
+    v.terminal.type("r");
+    await v.shows(/note/);
+    v.terminal.type("\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", ESC);
+    await v.shows(/r reply/);
+    assert.doesNotMatch(v.screen(), /review \d+ comments?/);
+    v.terminal.type("r");
+    await v.shows(/Reply directly to T01[\s\S]*> Beta target/);
+    v.terminal.type(ESC);
+    await v.shows(/r reply/);
+
+    // Emptying the draft also retires the count; typing the same quote again stays manual.
+    select(rowOf("Beta target"), 12);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."note", ENTER);
+    await v.shows(/r review 1 comment/);
+    v.terminal.type("r");
+    await v.shows(/note/);
+    v.terminal.type("\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", ESC);
+    await v.shows(/r reply/);
+    assert.doesNotMatch(v.screen(), /review \d+ comments?/);
+    v.terminal.type("r", ..."> Beta target", ESC);
+    await v.shows(/r reply/);
+    assert.doesNotMatch(v.screen(), /review \d+ comments?/);
+  } finally { v.app.quit(); await w.close(); }
+});
+
+test("thread tab: editing a quoted line keeps the comment count", async () => {
+  const { w, id, v, rowOf } = await selectionThread();
+  try {
+    await v.shows(/Beta target/);
+    const top = rowOf("Alpha wrapped"), bottom = rowOf("Beta target");
+    v.terminal.type(`\u001b[<0;2;${top}M`, `\u001b[<32;23;${bottom}M`, `\u001b[<0;23;${bottom}m`);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."multi", ENTER);
+    await v.shows(/r review 1 comment/);
+    v.terminal.type("r");
+    await v.shows(/multi/);
+    // Move to the first quoted line and append to it.
+    v.terminal.type("\u001b[A", "\u001b[A", "\u001b[A", "\u001b[A", "\u0005", ..." edited", ESC);
+    await v.shows(/r review 1 comment/);
+    v.terminal.type("r");
+    await v.shows(/> Alpha wrapped display sentence on top edited/);
+    v.terminal.type(ENTER);
+    await v.shows(/Sent to T01/);
+    const messages = await w.client.request("list_messages", { threadId: id });
+    assert.equal(messages.at(-1)?.text, "> Alpha wrapped display sentence on top edited\n> \n>  Beta target line below\n\nmulti");
+  } finally { v.app.quit(); await w.close(); }
+});
+
+test("thread tab: comments waiting in one thread do not appear in another", async () => {
+  const w = await world((ask) => ask.lastRole === "tool" || ask.last.includes("<direct-message") ? done : call("post_update", { text: "Alpha heading\n\nBeta target line" }));
+  const first = await w.start("First"), second = await w.start("Second");
+  await w.state(first, "idle"); await w.state(second, "idle");
+  const a = open(w, first), b = open(w, second);
+  const rowOf = (v: ReturnType<typeof open>) => v.screen().split("\n").findIndex((line) => line.includes("Alpha heading")) + 1;
+  const select = (v: ReturnType<typeof open>) => {
+    const row = rowOf(v);
+    assert.ok(row > 0);
+    v.terminal.type(`\u001b[<0;2;${row}M`, `\u001b[<32;14;${row}m`);
+  };
+  try {
+    await a.shows(/Alpha heading/); await b.shows(/Alpha heading/);
+    select(a);
+    await a.shows(/c comment/);
+    a.terminal.type("c", ..."For first", ENTER);
+    await a.shows(/r review 1 comment/);
+    assert.doesNotMatch(b.screen(), /review \d+ comments?/);
+    select(b);
+    await b.shows(/c comment/);
+    b.terminal.type("c", ..."For second", ENTER);
+    await b.shows(/r review 1 comment/);
+    await a.shows(/r review 1 comment/);
+    a.terminal.type("r");
+    await a.shows(/For first/);
+    assert.doesNotMatch(a.screen(), /For second/);
+  } finally { a.app.quit(); b.app.quit(); await w.close(); }
+});
+
+test("thread tab: waiting comments survive Esc, scrolling, jobs, the log picker and Help", async () => {
+  const { w, v, rowOf, select } = await selectionThread();
+  try {
+    await v.shows(/Beta target/);
+    select(rowOf("Beta target"), 12);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."Keep me", ENTER);
+    await v.shows(/r review 1 comment/);
+    v.terminal.type(ESC, "\u001b[5~", "\u001b[6~", "J");
+    await v.shows(/This thread has no background jobs/);
+    await v.shows(/r review 1 comment/);
+    v.terminal.type("l");
+    await v.shows(/Open logs in which editor/);
+    v.terminal.type(ESC);
+    await v.shows(/r review 1 comment/);
+    v.terminal.type("?");
+    await v.shows(/comment on selected text/);
+    v.terminal.type(ESC);
+    await v.shows(/r review 1 comment/);
+  } finally { v.app.quit(); await w.close(); }
 });
 
 test("rendering is limited to 15 frames a second", async () => {

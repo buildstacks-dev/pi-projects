@@ -110,6 +110,8 @@ export class BaseApp {
         this.clock = setInterval(() => this.render(), this.clockMs);
     }
     clockMs = 5000;
+    /** A footer key that must stay visible in a narrow pane, in place of the usual help hint. */
+    footerLast(_width) { return undefined; }
     /** The colors changed: forget anything that was styled before. */
     restyled() { }
     layout(root) { this.root = root; this.tui.setLayoutRoot(root); }
@@ -311,17 +313,25 @@ export class BaseApp {
         if (prompt?.kind !== "edit")
             return;
         const text = value.trim();
+        // The editor clears itself and fires onChange before onSubmit, so take the
+        // draft snapshot before setPrompt or a render can observe the empty draft.
+        this.draftSending(prompt.key, text);
         this.setPrompt();
         this.drafts.delete(prompt.key);
-        if (!text)
+        if (!text) {
+            this.draftSent(prompt.key, true, text, "");
             return;
+        }
         this.act(async () => {
             try {
                 await prompt.run(text);
+                this.draftSent(prompt.key, true, text, this.draft(prompt.key));
             }
             catch (error) {
                 const later = this.draft(prompt.key);
                 const restored = later.trim() ? `${text}\n\n${later}` : text;
+                // Let the viewer map its comment spans into the restored draft before it is set.
+                this.draftSent(prompt.key, false, text, later);
                 this.setDraft(prompt.key, restored);
                 if (this.prompt?.kind === "edit" && this.prompt.key === prompt.key)
                     this.editor.setText(restored);
@@ -508,6 +518,10 @@ export class BaseApp {
         this.drafts.set(key, text);
     else
         this.drafts.delete(key); }
+    /** A reply draft is about to be sent; the draft text is still available to the editor. */
+    draftSending(_key, _text) { }
+    /** The send finished. On failure the draft is about to be restored from sent + later. */
+    draftSent(_key, _ok, _sent, _later) { }
     showModal(component, options, hints, cancel) {
         this.closeModal();
         this.modal = { overlay: this.tui.showOverlay(component, options), component, hints, cancel };
@@ -569,8 +583,13 @@ export class BaseApp {
             lines.push(hintLine(this.modal.hints ?? [["Esc", "cancel"]], width));
         else if (this.help)
             lines.push(hintLine([["Esc", "back"], ["↑ ↓", "scroll"]], width));
-        else
-            lines.push(hintLine(this.hints(width < 62), width, ["?", "help"]));
+        else {
+            const last = this.footerLast(width);
+            const hints = this.hints(width < 62);
+            if (last)
+                hints.push(["?", "help"]);
+            lines.push(hintLine(hints, width, last ?? ["?", "help"]));
+        }
         return [rule("─".repeat(width)), ...lines].map((line) => ` ${line}`);
     }
     renderHelp(full) {

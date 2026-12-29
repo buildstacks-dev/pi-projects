@@ -49,7 +49,7 @@ After you quit Pi, start `pi` in the folder and type `/project open`: the last c
 
 The Overview lists what needs you first, then threads to retry, working, queued and idle ones, recent files and resolved threads. The bottom line shows the main keys for what is selected; `?` shows all of them, what the marks mean and the project's default model. `Esc` goes back.
 
-In a thread's tab, select text with the mouse to copy it, then press `c` to comment on it. Your comment and the quoted lines are added to that thread's reply draft and opened in the reply box, so you can edit before pressing `Enter` to send.
+In a thread's tab, select text with the mouse to copy it, then press `c` to comment on it. `Enter` in the comment box adds the quoted lines and your comment to that thread's reply draft and goes back to the thread, so you can comment on as many passages as you like. The bottom line shows how many comments are waiting. Press `r` to open the reply box with the whole draft in the order you added them, edit or delete anything, and press `Enter` once to send it all; nothing is sent before that. `Esc` in the comment box changes nothing.
 
 The panes use the colors of the theme Pi is showing, and follow it while they are open: a change in `/settings`, a light/dark switch, or an edit to your active custom theme. If Pi's colors are not available, the panes use your terminal's own.
 

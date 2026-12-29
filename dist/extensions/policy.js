@@ -177,7 +177,7 @@ export const HELP = `Pi Projects
 In the Overview and a thread's tab
 D resolves after confirmation. R reopens a resolved thread or retries a stopped, failed or interrupted one. Stop with x in Overview or s in a thread's tab.
 Press r to reply; typing /model <provider/id> [thinking level] there, or /model default, changes that thread's model without sending a message. The user can also ask in project chat.
-In a thread's tab, select text with the mouse and press c to add a comment; the quoted lines and comment are added to the reply draft for you to edit and send.
+In a thread's tab, select text with the mouse and press c to add a comment. Enter in the comment box adds the quoted lines and comment to the reply draft and goes back to the thread, so you can comment on several passages. The bottom line shows how many comments are waiting; r opens the reply box with the whole draft in order, to edit or delete before one Enter sends it. Esc in the comment box changes nothing.
 Enter goes to the thread's tab. l opens its log in your editor, L opens all logs, E changes the editor. The bottom line shows the main keys and ? shows all of them; Esc goes back. The panes follow Pi's theme.
 
 The project's conversation

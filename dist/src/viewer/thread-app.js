@@ -15,6 +15,11 @@ export class ThreadApp extends BaseApp {
     /** Markdown is parsed once per item and width, so live updates stay cheap in long threads. */
     cache = new Map();
     lastWidth = 0;
+    /** Where comments added with c sit in the reply draft. The draft itself is the only text sent. */
+    commentSpans = [];
+    spanText = "";
+    spanSyncPending = false;
+    sending = [];
     constructor(options) {
         super(options);
         this.scope = this.threadId = options.threadId.toUpperCase();
@@ -230,9 +235,10 @@ export class ThreadApp extends BaseApp {
     }
     hints() {
         const comment = this.hasCommentSelection() ? [["c", "comment"]] : [];
+        const reply = this.waitingComments() ? [] : [["r", "reply"]];
         if (this.job)
             return [...comment, ["Esc", "back"], ...(this.job.status === "running" ? [["x", "stop job"]] : []), ["J", "jobs"], ["q", "close"]];
-        const keys = [...comment, ...(this.pendingDecisions().length ? [["a", "answer"], ["r", "reply"]] : [["r", "reply"]])];
+        const keys = [...comment, ...(this.pendingDecisions().length ? [["a", "answer"], ...reply] : reply)];
         keys.push(...this.stateKeys(this.thread, "s"), ["v", this.detailed ? "summary" : "live detail"]);
         if (this.detail?.artifacts.length)
             keys.push(["o", "open file"]);
@@ -240,10 +246,18 @@ export class ThreadApp extends BaseApp {
             keys.push(["J", "jobs"]);
         return [...keys, ["e", this.expanded ? "collapse" : "expand"], ["l", "log"]];
     }
+    footerLast(width) {
+        const n = this.waitingComments();
+        if (!n)
+            return undefined;
+        const full = `review ${n} comment${n === 1 ? "" : "s"}`, short = `review ${n}`;
+        // Keep at least the key and the number when the pane is too narrow for the sentence.
+        return ["r", width >= full.length + 2 ? full : width >= short.length + 2 ? short : `${n}`];
+    }
     helpGroups() {
         const t = this.thread;
         return [
-            { title: "This thread", keys: [["r", "reply to it"], ["c", "comment on selected text"], ["a", "answer its question"], ["s", "stop it"], ["D", "resolve it"], ["R", "reopen or run again"], ["o", "open a file it made"], ["J", "its background jobs"], ["l", "open its log"]] },
+            { title: "This thread", keys: [["r", "reply to it, or review the waiting comments"], ["c", "comment on selected text; Enter adds it to the reply draft"], ["a", "answer its question"], ["s", "stop it"], ["D", "resolve it"], ["R", "reopen or run again"], ["o", "open a file it made"], ["J", "its background jobs"], ["l", "open its log"]] },
             { title: "View", keys: [["v", "live detail or summary"], ["e", "expand or collapse"], ["< >", "width of live detail, also , . or drag"], ["PgUp", "scroll, also PgDn and the wheel"], ["x", "stop the open job"], ["Esc", "back from a job"]] },
             { title: "Project", keys: [["L", "open all logs"], ["E", "choose the log editor"], ["q", "close this pane, also Ctrl+C"]] },
             this.marks(),
@@ -342,7 +356,109 @@ export class ThreadApp extends BaseApp {
     stopJob(job) {
         this.confirm(`Stop ${job.id} · ${job.description}?`, async () => { await this.request("stop_job", { jobId: job.id }); this.say(`Stopping ${job.id}`); });
     }
-    commentOnSelection(t) {
+    replyKey() { return `reply:${this.threadId}`; }
+    setDraft(key, text) {
+        super.setDraft(key, text);
+        if (key !== this.replyKey())
+            return;
+        if (!text) {
+            this.deferSpanSync();
+            return;
+        }
+        if (this.spanSyncPending) {
+            // The draft was emptied, then new text arrived in the same burst: the old
+            // comments were deleted, not edited into this text.
+            this.spanSyncPending = false;
+            this.commentSpans = [];
+            this.spanText = "";
+        }
+        this.syncSpans();
+    }
+    /** An empty draft may be the editor clearing itself for submit, so let that snapshot happen first. */
+    deferSpanSync() {
+        if (this.spanSyncPending)
+            return;
+        this.spanSyncPending = true;
+        setImmediate(() => { this.spanSyncPending = false; this.syncSpans(); });
+    }
+    /** Moves the comment spans through an edit to the draft, dropping those that were deleted or replaced. */
+    syncSpans(to = this.draft(this.replyKey())) {
+        const draft = to;
+        if (draft === this.spanText)
+            return;
+        const old = this.spanText;
+        // Text before the old draft keeps every comment after it, wherever a shared
+        // prefix would otherwise make the diff land inside a comment.
+        if (old && draft.length > old.length && draft.endsWith(old) && !draft.startsWith(old)) {
+            const shift = draft.length - old.length;
+            this.commentSpans = this.commentSpans.map((span) => ({ start: span.start + shift, end: span.end + shift }));
+            this.spanText = draft;
+            return;
+        }
+        let prefix = 0;
+        const shared = Math.min(old.length, draft.length);
+        while (prefix < shared && old.charCodeAt(prefix) === draft.charCodeAt(prefix))
+            prefix++;
+        let suffix = 0;
+        const rest = Math.min(old.length - prefix, draft.length - prefix);
+        while (suffix < rest && old.charCodeAt(old.length - 1 - suffix) === draft.charCodeAt(draft.length - 1 - suffix))
+            suffix++;
+        const oldEnd = old.length - suffix, newEnd = draft.length - suffix, delta = draft.length - old.length;
+        const replacing = oldEnd > prefix;
+        const moveStart = (at) => at < prefix ? at : at >= oldEnd ? at + delta : at === prefix ? prefix : newEnd;
+        const moveEnd = (at) => at <= prefix ? at : at > oldEnd ? at + delta : at === oldEnd ? newEnd : prefix;
+        this.commentSpans = this.commentSpans.flatMap((span) => {
+            // Replacing a region that holds the whole comment deletes it, not edits it.
+            if (replacing && span.start >= prefix && span.end <= oldEnd)
+                return [];
+            const start = moveStart(span.start), end = moveEnd(span.end);
+            return end > start ? [{ start, end }] : [];
+        });
+        this.spanText = draft;
+    }
+    waitingComments() {
+        this.syncSpans();
+        return this.commentSpans.length;
+    }
+    /** The editor clears itself before onSubmit, so snapshot from the submitted text, not the empty draft. */
+    draftSending(key, text) {
+        if (key !== this.replyKey())
+            return;
+        this.syncSpans(text);
+        this.sending.push({ spans: this.commentSpans, text });
+        this.commentSpans = [];
+        this.spanText = "";
+    }
+    draftSent(key, ok, sentText, later) {
+        if (key !== this.replyKey())
+            return;
+        const at = this.sending.findIndex((send) => send.text === sentText);
+        if (at < 0)
+            return;
+        const [sent] = this.sending.splice(at, 1);
+        this.spanSyncPending = false;
+        if (ok) {
+            // Comments added while the send was in flight stay; a deleted draft does not.
+            if (!later.trim()) {
+                this.commentSpans = [];
+                this.spanText = "";
+                return;
+            }
+            this.spanText = later;
+            this.syncSpans();
+            return;
+        }
+        // BaseApp is about to restore the sent text, then any newer draft after a
+        // blank line. Map the newer spans by that insertion: a diff against the
+        // restored text would confuse the shared "> " prefix with an edit.
+        const hasLater = later.trim().length > 0;
+        const restored = hasLater ? `${sentText}\n\n${later}` : sentText;
+        const shift = hasLater ? sentText.length + 2 : 0;
+        const newer = hasLater ? this.commentSpans.map((span) => ({ start: span.start + shift, end: span.end + shift })) : [];
+        this.commentSpans = [...sent.spans, ...newer];
+        this.spanText = restored;
+    }
+    commentOnSelection() {
         const selection = this.selectedText();
         if (!selection) {
             this.say("Select text first");
@@ -351,14 +467,16 @@ export class ThreadApp extends BaseApp {
         const commentEditor = new Editor(this.tui, editorTheme, { paddingX: 0 });
         commentEditor.onSubmit = (value) => {
             this.closeModal();
-            const key = `reply:${t.id}`;
-            const next = formatSelectionComment(selection, value, this.draft(key));
-            if (!next)
+            const block = formatSelectionComment(selection, value);
+            if (!block)
                 return;
+            const key = this.replyKey();
+            const next = formatSelectionComment(selection, value, this.draft(key));
             this.setDraft(key, next);
+            this.commentSpans.push({ start: next.length - block.length, end: next.length });
             this.clearSelection();
             this.setJob();
-            this.reply(t.id, t.title);
+            this.render();
         };
         const previewText = stripTerminalSequences(selection).replace(/\r\n?/g, "\n").split("\n").map((l) => clean(l).trimEnd()).join("\n");
         const bubble = {
@@ -417,7 +535,7 @@ export class ThreadApp extends BaseApp {
             return;
         }
         switch (key) {
-            case "c": return this.commentOnSelection(t);
+            case "c": return this.commentOnSelection();
             case "r":
                 this.setJob();
                 return this.reply(t.id, t.title);
