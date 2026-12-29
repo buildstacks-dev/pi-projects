@@ -279,8 +279,10 @@ export abstract class BaseApp {
     const prompt = this.prompt;
     if (prompt?.kind !== "edit") return;
     const text = value.trim();
+    // The editor clears itself and fires onChange before onSubmit, so take the
+    // draft snapshot before setPrompt or a render can observe the empty draft.
+    this.draftSending(prompt.key, text);
     this.setPrompt();
-    this.draftSending(prompt.key);
     this.drafts.delete(prompt.key);
     if (!text) { this.draftSent(prompt.key, true); return; }
     this.act(async () => {
@@ -444,8 +446,8 @@ export abstract class BaseApp {
   protected clearSelection(): void { this.tui.resetTextSelection(); }
   protected draft(key: string): string { return this.drafts.get(key) ?? ""; }
   protected setDraft(key: string, text: string): void { if (text) this.drafts.set(key, text); else this.drafts.delete(key); }
-  /** A reply draft is about to be sent; the draft is still available. */
-  protected draftSending(_key: string): void {}
+  /** A reply draft is about to be sent; the draft text is still available to the editor. */
+  protected draftSending(_key: string, _text: string): void {}
   /** The send finished. On failure the draft has already been restored. */
   protected draftSent(_key: string, _ok: boolean): void {}
   protected showModal(component: Component, options?: OverlayOptions, hints?: Hint[], cancel?: () => void): void {

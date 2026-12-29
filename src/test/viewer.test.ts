@@ -782,6 +782,10 @@ test("thread tab: failed send restores its text into an open newer reply draft",
     await v.shows(/r review 1 comment/); // a failed send leaves the waiting comment in the draft
     v.terminal.type(ESC, "r");
     await v.shows(/Reply directly to T01[\s\S]*First reply[\s\S]*> Beta target[\s\S]*Newer comment/);
+    // Deleting the newer comment leaves only the plain sent text, with no count.
+    v.terminal.type("\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", ESC);
+    await v.shows(/r reply/);
+    assert.doesNotMatch(v.screen(), /review \d+ comments?/);
   } finally { unblock(); v.app.quit(); await w.close(); }
 });
 
@@ -852,6 +856,65 @@ test("thread tab: a comment deleted in the reply box stops counting and is not s
     await v.shows(/Sent to T01/);
     const messages = await w.client.request("list_messages", { threadId: id });
     assert.equal(messages.at(-1)?.text, "> Alpha wrapped\n\nFirst note");
+  } finally { v.app.quit(); await w.close(); }
+});
+
+test("thread tab: a failed send restores the count of a drafted comment", async () => {
+  const { w, v, rowOf, select } = await selectionThread();
+  const original = (v.app as any).request.bind(v.app);
+  let unblock!: () => void;
+  const gate = new Promise<void>((resolve) => { unblock = resolve; });
+  (v.app as any).request = async (op: string, body: Record<string, unknown>) => {
+    if (op !== "reply_thread") return original(op, body);
+    await gate;
+    throw new Error("Reply failed for test");
+  };
+  try {
+    await v.shows(/Beta target/);
+    select(rowOf("Beta target"), 12);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."Sent note", ENTER);
+    await v.shows(/r review 1 comment/);
+    v.terminal.type("r", ENTER);
+    unblock();
+    await v.shows(/Reply failed for test/);
+    await v.shows(/r review 1 comment/);
+    // Reopening the restored draft and saving it again keeps the count.
+    v.terminal.type("r");
+    await v.shows(/Sent note/);
+    v.terminal.type(ESC);
+    await v.shows(/r review 1 comment/);
+  } finally { unblock(); v.app.quit(); await w.close(); }
+});
+
+test("thread tab: replacing or retyping the draft does not keep old comment spans", async () => {
+  const { w, v, rowOf, select } = await selectionThread();
+  try {
+    await v.shows(/Beta target/);
+    select(rowOf("Beta target"), 12);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."First note", ENTER);
+    await v.shows(/r review 1 comment/);
+    select(rowOf("Beta target"), 12);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."Second note", ENTER);
+    await v.shows(/r review 2 comments/);
+    // Replace everything in one reply session.
+    v.terminal.type("r");
+    await v.shows(/Second note/);
+    v.terminal.type("\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", ..."hello", ESC);
+    await v.shows(/r reply/);
+    assert.doesNotMatch(v.screen(), /review \d+ comments?/);
+    // Emptying and retyping in one reply session leaves manual text uncounted.
+    select(rowOf("Beta target"), 12);
+    await v.shows(/c comment/);
+    v.terminal.type("c", ..."note", ENTER);
+    await v.shows(/r review 1 comment/);
+    v.terminal.type("r");
+    await v.shows(/note/);
+    v.terminal.type("\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", "\u0015", ..."> Beta target", ESC);
+    await v.shows(/r reply/);
+    assert.doesNotMatch(v.screen(), /review \d+ comments?/);
   } finally { v.app.quit(); await w.close(); }
 });
 

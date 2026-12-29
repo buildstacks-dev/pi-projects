@@ -293,8 +293,10 @@ export class BaseApp {
         if (prompt?.kind !== "edit")
             return;
         const text = value.trim();
+        // The editor clears itself and fires onChange before onSubmit, so take the
+        // draft snapshot before setPrompt or a render can observe the empty draft.
+        this.draftSending(prompt.key, text);
         this.setPrompt();
-        this.draftSending(prompt.key);
         this.drafts.delete(prompt.key);
         if (!text) {
             this.draftSent(prompt.key, true);
@@ -495,8 +497,8 @@ export class BaseApp {
         this.drafts.set(key, text);
     else
         this.drafts.delete(key); }
-    /** A reply draft is about to be sent; the draft is still available. */
-    draftSending(_key) { }
+    /** A reply draft is about to be sent; the draft text is still available to the editor. */
+    draftSending(_key, _text) { }
     /** The send finished. On failure the draft has already been restored. */
     draftSent(_key, _ok) { }
     showModal(component, options, hints, cancel) {

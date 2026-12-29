@@ -18,6 +18,7 @@ export class ThreadApp extends BaseApp {
     /** Where comments added with c sit in the reply draft. The draft itself is the only text sent. */
     commentSpans = [];
     spanText = "";
+    spanSyncPending = false;
     sending;
     constructor(options) {
         super(options);
@@ -351,9 +352,25 @@ export class ThreadApp extends BaseApp {
         this.confirm(`Stop ${job.id} · ${job.description}?`, async () => { await this.request("stop_job", { jobId: job.id }); this.say(`Stopping ${job.id}`); });
     }
     replyKey() { return `reply:${this.threadId}`; }
-    /** Moves the comment spans through an edit to the draft, dropping those that were deleted. */
-    syncSpans() {
-        const draft = this.draft(this.replyKey());
+    setDraft(key, text) {
+        super.setDraft(key, text);
+        if (key !== this.replyKey())
+            return;
+        if (text)
+            this.syncSpans();
+        else
+            this.deferSpanSync();
+    }
+    /** An empty draft may be the editor clearing itself for submit, so let that snapshot happen first. */
+    deferSpanSync() {
+        if (this.spanSyncPending)
+            return;
+        this.spanSyncPending = true;
+        setImmediate(() => { this.spanSyncPending = false; this.syncSpans(); });
+    }
+    /** Moves the comment spans through an edit to the draft, dropping those that were deleted or replaced. */
+    syncSpans(to = this.draft(this.replyKey())) {
+        const draft = to;
         if (draft === this.spanText)
             return;
         const old = this.spanText;
@@ -366,9 +383,14 @@ export class ThreadApp extends BaseApp {
         while (suffix < rest && old.charCodeAt(old.length - 1 - suffix) === draft.charCodeAt(draft.length - 1 - suffix))
             suffix++;
         const oldEnd = old.length - suffix, newEnd = draft.length - suffix, delta = draft.length - old.length;
-        const move = (at, end) => at <= prefix ? at : at >= oldEnd ? at + delta : end ? newEnd : prefix;
+        const replacing = oldEnd > prefix;
+        const moveStart = (at) => at < prefix ? at : at >= oldEnd ? at + delta : at === prefix ? prefix : newEnd;
+        const moveEnd = (at) => at <= prefix ? at : at > oldEnd ? at + delta : at === oldEnd ? newEnd : prefix;
         this.commentSpans = this.commentSpans.flatMap((span) => {
-            const start = move(span.start, false), end = move(span.end, true);
+            // Replacing a region that holds the whole comment deletes it, not edits it.
+            if (replacing && span.start >= prefix && span.end <= oldEnd)
+                return [];
+            const start = moveStart(span.start), end = moveEnd(span.end);
             return end > start ? [{ start, end }] : [];
         });
         this.spanText = draft;
@@ -377,12 +399,12 @@ export class ThreadApp extends BaseApp {
         this.syncSpans();
         return this.commentSpans.length;
     }
-    /** The send starts with the draft still here; a failed one restores it before draftSent(false). */
-    draftSending(key) {
+    /** The editor clears itself before onSubmit, so snapshot from the submitted text, not the empty draft. */
+    draftSending(key, text) {
         if (key !== this.replyKey())
             return;
-        this.syncSpans();
-        this.sending = { spans: this.commentSpans, text: this.spanText };
+        this.syncSpans(text);
+        this.sending = this.commentSpans;
         this.commentSpans = [];
         this.spanText = "";
     }
@@ -393,16 +415,10 @@ export class ThreadApp extends BaseApp {
         this.sending = undefined;
         if (!sent || ok)
             return;
-        // The restored draft starts with the trimmed sent text; newer comments follow it.
-        const text = sent.text.trim();
-        const lead = sent.text.length - sent.text.trimStart().length;
+        // BaseApp restored the sent text, then any newer draft after a blank line.
         const restored = this.draft(key);
-        const mapped = sent.spans.flatMap((span) => {
-            const start = Math.max(0, span.start - lead), end = Math.min(text.length, span.end - lead);
-            return end > start ? [{ start, end }] : [];
-        });
         this.syncSpans();
-        this.commentSpans = [...mapped, ...this.commentSpans];
+        this.commentSpans = [...sent, ...this.commentSpans];
         this.spanText = restored;
     }
     commentOnSelection() {
@@ -420,9 +436,7 @@ export class ThreadApp extends BaseApp {
             const key = this.replyKey();
             const next = formatSelectionComment(selection, value, this.draft(key));
             this.setDraft(key, next);
-            this.syncSpans();
             this.commentSpans.push({ start: next.length - block.length, end: next.length });
-            this.spanText = next;
             this.clearSelection();
             this.setJob();
             this.render();
