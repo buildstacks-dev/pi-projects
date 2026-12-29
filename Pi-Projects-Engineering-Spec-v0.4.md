@@ -191,8 +191,12 @@ A folder has at most one active project. Threads already run several pieces of w
 - **`/project init [name]`:** creates the folder's project. If there is one, it opens that and says so; the name is not used. The check and the insert are one transaction, so two Pi sessions cannot both create one.
 - **`/project open`:** opens this folder's project, or the nearest one in a folder above, as Git finds a repository. If there is none, it asks which project from another folder to open.
 - **`/project open <name or id>`:** opens any project by ID, name or part of a name. Active projects are matched before archived ones.
+- **The last conversation is resumed:** in any folder, opening switches to the conversation the project was last open in, also after a close or an archive. It is never a question.
+  - It is not resumed if it is missing, unreadable, belongs to another folder, or is open in another live Pi, which includes the one the project is taken over from. The user is told why. The current conversation then takes the project, or a new one if the current one is in another folder or also open in another Pi.
+  - A conversation with messages that is left this way stays saved, and the user is told that `/resume` goes back to it.
+  - `/new` and `/fork` in an open project take it along, and so does `/resume` to a conversation that held it before. Reports whose turn had not come yet move too. `/resume` to any other conversation leaves the project.
+  - A cancelled or failed switch puts the index back as it was, including another Pi's lease and the archived mark.
 - **Pi moves with the project:** the coordinator and the workers always use the project's folder. Pi ties a conversation to one folder, so when the project belongs to another one, `/project open` switches with `ctx.switchSession()`:
-  - It returns to the project's last conversation. It starts a new one if there is none, if that conversation belongs to another folder, or if another Pi held the project.
   - Pi then reloads its tools, settings, `AGENTS.md` and trust for the new folder. The earlier conversation stays saved.
   - The earlier project's threads keep running. Its Overview pane closes and the new project's opens in its place.
   - It refuses while Pi is answering, or if the project's folder no longer exists.
@@ -440,7 +444,7 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
 
 | Hook / API | Required Behavior |
 | --- | --- |
-| `session_start` | Handle `event.reason` (`"startup" \| "reload" \| "new" \| "resume" \| "fork"`). Run `runPreflight()`. Look up `ctx.sessionManager.getSessionFile()` in `<agentDir>/projects/index.sqlite`. If bound to a project: acquire coordinator lease, ensure project supervisor is running (passing `PI_BIN`, `PI_HOST_NODE_MODULES`, `REX_BIN`), connect UDS and report the current `REX_BLOCK` in `hello`, restore snapshot from `lastSeq`, update status widget (`ctx.ui.setWidget`), and (if `rexAvailable`) reconcile/open the right-hand Rex **Overview pane** split. |
+| `session_start` | Handle `event.reason` (`"startup" \| "reload" \| "new" \| "resume" \| "fork"`). Run `runPreflight()`. Look up `ctx.sessionManager.getSessionFile()` in `<agentDir>/projects/index.sqlite`. If bound to a project, or if `/new`, `/fork` or `/resume` carries one over from `previousSessionFile`: acquire coordinator lease, ensure project supervisor is running (passing `PI_BIN`, `PI_HOST_NODE_MODULES`, `REX_BIN`), connect UDS and report the current `REX_BLOCK` in `hello`, restore snapshot from `lastSeq`, update status widget (`ctx.ui.setWidget`), and (if `rexAvailable`) reconcile/open the right-hand Rex **Overview pane** split. |
 | `session_before_switch` / `session_shutdown` | Unsubscribe from UDS, release coordinator lease in `index.sqlite`, clear all timers/widgets/listeners, and close the UDS socket cleanly. **Never** kill the supervisor or running workers when the coordinator exits—authorized runs finish and queue reports/decisions until reattachment. |
 | `input` | Ignore when `event.source === "extension"` or the project is unbound. Records every message typed in project chat (Section 4.2). Do not record them in `before_agent_start`, which misses messages sent mid-run. Supports the fast prefix `@T12 <msg>` (same as `/to T12 <msg>`, no coordinator LLM turn; return `{ action: "handled" }`). Never swallow normal project conversation. |
 | `before_agent_start` | Refresh prompt sections only, for both `messageType` values (`"user"` and `"custom"`). Mutate `event.systemPromptOptions.sections`; never return a replaced `systemPrompt`. Use separate sections so an unchanged one is not resent: `pi-projects-policy` (static rules from Sections 4.2–4.6), `project-instructions`, `project-memory` (`memory/INDEX.md`), and `pi-projects-state` (goal, `workspaceRoot` + `allowedRoots`, thread index with `id`, `title`, `state`, `model`, `thinkingLevel`, `cwd`, subtitle, running jobs, numbered pending decisions, pinned artifacts). |
@@ -997,7 +1001,21 @@ CREATE TABLE IF NOT EXISTS projects_index (
 );
 CREATE INDEX IF NOT EXISTS idx_projects_session ON projects_index(coordinator_session_file);
 CREATE INDEX IF NOT EXISTS idx_projects_workspace ON projects_index(workspace_root);
+
+CREATE TABLE IF NOT EXISTS conversations (      -- Every conversation that has held a project
+  project_id TEXT NOT NULL,
+  session_file TEXT NOT NULL,
+  used_at INTEGER NOT NULL,
+  PRIMARY KEY (project_id, session_file)
+);
+CREATE TABLE IF NOT EXISTS open_conversations ( -- The conversation each running Pi is in, with or without a project
+  pid INTEGER NOT NULL,
+  session_file TEXT NOT NULL,
+  PRIMARY KEY (pid, session_file)
+);
 ```
+*(Two links: `coordinator_session_file` means "open now, or when Pi quit", so `session_start` rebinds from it, and closing or archiving clears it. `conversations` is kept, and its newest row is the last conversation. An index from an earlier version has only the first link, which is used and then recorded. `open_conversations` matters after `/project close`: that Pi has no lease any more but is still in the conversation. `IndexDb.open()` checks the lease and this table and makes the change in one transaction.)*
+
 *(Coordinator lease rule: if `active_coordinator_pid` is set and `process.kill(pid, 0)` succeeds on another live Pi process, `/project open` prompts `Another Pi session (PID <pid>) owns this project. Take over coordinator lease?` before rebinding.)*
 
 *(One project per folder: `workspace_root` has no unique index, because older data may hold several projects for one folder. Creating and restoring a project each check for an active one in the same `BEGIN IMMEDIATE` transaction. `archived_at` is added to older databases when they are opened. SQLite does not wait when several processes switch a new file to WAL at once, so opening the index retries for a few seconds.)*
@@ -1351,6 +1369,7 @@ On a startup failure, the viewer must print the reason and wait for a key press,
   - Send `"Sorry - building == coding"`; verify `T01` receives `<relay>` with verbatim `<cited>` messages + `<note>`, `T01` calls `react_to_message("+1")`, and Coordinator shows TUI-only receipt `↳ M002 → T01 · applied 👍` without adding receipt bloat to LLM context.
   - Verify `T01` and `T02` exchange `send_peer_message` and trip `PEER_LOOP_LIMIT` on message 7 within 10 minutes.
   - **One project per folder:** two Pi sessions running `/project init` in one folder at the same moment create one project. A second `init` opens it. Archiving frees the folder, and an archived project comes back only while the folder is free. `/project open` works from a subfolder. Data from before `archived_at`, and data with two projects for one folder, still opens.
+  - **Resuming:** `src/test/resume.test.ts` covers quit, close and archive, `/new`, `/fork` and `/resume`, unusable conversations, several Pi processes, cancelled and failed switches, and single delivery of what arrived while Pi was closed.
   - **Switching folders:** after `/project open` on another folder's project, the coordinator's own `bash` runs `pwd` in that folder and its `AGENTS.md` is loaded. Switching back returns to the earlier conversation.
   - **Data folder:** `git status` is empty when the data folder is inside a repository.
   - **Model change:** `set_thread_model` applies to a running worker's next model call and to a retried thread, and refuses a message the user did not write.

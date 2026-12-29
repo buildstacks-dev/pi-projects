@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, getMarkdownTheme, getPackageDir, SessionManager,
@@ -34,6 +34,23 @@ const reportText = (r: Report) => {
   const label = { update: "", decision: " needs the user's answer", failed: " failed", interrupted: " was interrupted", resolved: " is resolved", reply: "" }[r.kind];
   return `[${r.threadId} · ${r.title}]${label}${r.decisionId ? ` (${r.decisionId})` : ""}\n${r.body}`;
 };
+/** Handed from one conversation to the next in this Pi, when /new, /fork or /resume takes the project along. */
+interface Carried { projectId: string; from: string; triggers: Report[] }
+const CARRIED = Symbol.for("pi-projects.carried");
+const carrier = globalThis as { [CARRIED]?: Carried };
+/** Why the project in `root` cannot go back to this conversation, or undefined if it can. Reads the file without repairing it. */
+function whyNotResume(file: string, root: string): string | undefined {
+  if (!existsSync(file)) return "was never saved or is gone";
+  try {
+    const fd = openSync(file, "r");
+    try {
+      const chunk = Buffer.alloc(65_536);
+      const header = JSON.parse(chunk.toString("utf8", 0, readSync(fd, chunk, 0, chunk.length, 0)).split("\n")[0]!);
+      if (header.type !== "session" || typeof header.id !== "string") return "cannot be read";
+      return realOrSelf(String(header.cwd)) === root ? undefined : "belongs to another folder";
+    } finally { closeSync(fd); }
+  } catch { return "cannot be read"; }
+}
 const STALE = " pi-projects-state could not be updated just now, so check with inspect_task first.";
 
 export default function piProjectsExtension(pi: ExtensionAPI): void {
@@ -226,17 +243,35 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     if (!rex.available) notify(ctx, rex.problem ?? "Pi Projects needs Rex: install and start Rex, then open Pi in a Rex pane.", "error");
     return rex;
   }
-  async function bind(ctx: ExtensionContext, projectId: string, rex?: RexCheck): Promise<boolean> {
+  const askTakeover = async (ctx: ExtensionContext, holder: number) => ctx.hasUI
+    && ctx.ui.confirm("Take over this project?", `Another Pi session (PID ${holder}) owns this project. Take over coordinator lease?`);
+  const openedElsewhere = (name: string, pid: number) => `${name} was not opened, because another Pi (PID ${pid}) has it or this conversation open. Try /project open again.`;
+  const archivedBehind = (name: string, taken: IndexRow) => `${name} is archived, and its folder now has another project, ${taken.name} (${taken.project_id}). Open that one and use /project archive first.`;
+  /** Opens the project in the current conversation. `over` is the Pi the user already agreed to take it over from. */
+  async function bind(ctx: ExtensionContext, projectId: string, rex?: RexCheck, over?: number): Promise<boolean> {
     const { IndexDb } = await load();
     const check = rex ?? await requireRex(ctx);
     if (!check.available) return false;
     const file = ctx.sessionManager.getSessionFile();
     if (!file) { notify(ctx, "This conversation is not saved, so it cannot hold a project. Start Pi without --no-session.", "error"); return false; }
-    const holder = IndexDb.use(projectsRoot, (db) => db.leaseHolder(projectId));
-    if (holder && !(ctx.hasUI && await ctx.ui.confirm("Take over this project?", `Another Pi session (PID ${holder}) owns this project. Take over coordinator lease?`))) return false;
+    const { holder, same } = IndexDb.use(projectsRoot, (db) => ({ holder: db.leaseHolder(projectId), same: db.openIn(file) }));
+    if (holder && holder === same) {
+      notify(ctx, `This conversation and its project are open in another Pi (PID ${holder}). Two must not write to one conversation, so the project is not open here. Quit one of them, or use /project open to take the project over in a new conversation.`, "warning");
+      return false;
+    }
+    if (holder && holder !== over && !await askTakeover(ctx, holder)) return false;
+    const opened = IndexDb.use(projectsRoot, (db) => db.open(projectId, file, holder));
+    const name = IndexDb.use(projectsRoot, (db) => db.get(projectId)!.name);
+    if (opened.taken) throw new Error(archivedBehind(name, opened.taken));
+    if (opened.blocker) { notify(ctx, openedElsewhere(name, opened.blocker), "warning"); return false; }
+    const old = bound;
+    if (old && old.projectId !== projectId) {
+      // The pane beside this chat shows one project. The old project's work goes on without it.
+      await old.client?.request("close_overview", {}, 2000).catch(() => {});
+      IndexDb.use(projectsRoot, (db) => db.release(old.projectId));
+    }
     unbind(false);
     const b = bound = new Binding(projectId, ctx);
-    IndexDb.use(projectsRoot, (db) => db.acquire(projectId, file));
     b.rex = check;
     b.themePoll = setInterval(() => shareTheme(b), THEME_POLL_MS);
     if (b.disposed) return false;
@@ -456,26 +491,50 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
   });
 
   // Session lifecycle ------------------------------------------------------------------------------------------------------------------------
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
     unbind(true);
+    const carried = carrier[CARRIED];
+    delete carrier[CARRIED];
     const file = ctx.sessionManager.getSessionFile();
     if (!file || !existsSync(path.join(projectsRoot, "index.sqlite"))) return;
     const { IndexDb } = await load();
-    const row = IndexDb.use(projectsRoot, (db) => db.bySession(file));
-    if (!row || !await bind(ctx, row.project_id)) return;
+    const along = carried && carried.from === event.previousSessionFile ? carried : undefined;
+    const row = IndexDb.use(projectsRoot, (db) => { db.enter(file); return db.bySession(file) ?? (along && db.get(along.projectId)); });
+    if (!row) return;
+    if (along?.projectId === row.project_id) {
+      // Their turn never came in the last conversation, so it comes in this one. bind() finds them through their cards.
+      const here = new Set(ctx.sessionManager.getEntries().flatMap((e) => (e.type === "custom" && e.customType === REPORT ? [(e.data as Report).trigger] : [])));
+      for (const card of along.triggers) if (!here.has(card.trigger)) pi.appendEntry<Report>(REPORT, card);
+    }
+    if (!await bind(ctx, row.project_id)) return;
     // Conversations from before Pi moved to the project's folder. Only a command may move Pi.
     if (realOrSelf(ctx.cwd) !== row.workspace_root) notify(ctx, `Pi is in ${ctx.cwd}, but ${row.name} works in ${row.workspace_root}. Use /project open ${row.project_id} to move there.`, "warning");
+    else if (along) notify(ctx, `Project ${row.name} is open in this conversation now. To go back to the previous one, use /resume.`);
   });
-  pi.on("session_shutdown", async (event) => {
-    const b = bound;
-    if (!b) return;
+  pi.on("session_shutdown", async (event, ctx) => {
+    const b = bound, file = ctx.sessionManager.getSessionFile();
+    if (!b && (!file || !existsSync(path.join(projectsRoot, "index.sqlite")))) return;
     const { IndexDb } = await load();
-    // Another session may have taken over the project's lease, so this old Pi must not close the new coordinator's panes.
-    const owner = IndexDb.use(projectsRoot, (db) => db.get(b.projectId)?.active_coordinator_pid);
-    // A reload or a session switch keeps the project's panes; only quitting Pi closes them. The supervisor stays up.
-    if (event.reason === "quit" && owner === process.pid) await b.client?.request("close_viewers", {}, 1000).catch(() => {});
-    unbind(false, true);
-    IndexDb.use(projectsRoot, (db) => db.release(b.projectId));
+    if (b) {
+      // Another session may have taken over the project's lease, so this old Pi must not close the new coordinator's panes.
+      const owner = IndexDb.use(projectsRoot, (db) => db.get(b.projectId)?.active_coordinator_pid);
+      // A reload or a session switch keeps the project's panes; only quitting Pi closes them. The supervisor stays up.
+      if (event.reason === "quit" && owner === process.pid) await b.client?.request("close_viewers", {}, 1000).catch(() => {});
+      const target = event.targetSessionFile;
+      // A new or forked conversation takes the project along, and so does going back to one that held it before. Any other leaves it.
+      if (file && target && owner === process.pid && IndexDb.use(projectsRoot, (db) => !db.bySession(target)
+        && (event.reason === "new" || event.reason === "fork" || (event.reason === "resume" && db.hasHeld(b.projectId, target))))) {
+        const triggers = b.triggers.map((t) => t.report);
+        carrier[CARRIED] = { projectId: b.projectId, from: file, triggers };
+        // Marks them as handled here, or they would come again if this conversation is resumed.
+        for (const card of triggers) pi.sendMessage<Report>({ customType: TRIGGER, content: reportText(card), display: false, details: card }, { triggerTurn: false });
+      }
+      unbind(false, true);
+    }
+    IndexDb.use(projectsRoot, (db) => {
+      if (b) db.release(b.projectId);
+      if (file && event.reason !== "reload") db.leave(file);
+    });
   });
 
   // Ledger --------------------------------------------------------------------------------------------------------------------------------------
@@ -850,67 +909,90 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     const near = rows.filter((p) => !p.archived_at && p.project_id !== id && (isInside(root, p.workspace_root) || isInside(p.workspace_root, root)));
     if (near.length) notify(ctx, `This folder overlaps with ${near.slice(0, 3).map((p) => `${p.name} (${p.workspace_root})`).join(", ")}${near.length > 3 ? ` and ${near.length - 3} more` : ""}. Threads in both can change the same files.`, "warning");
   }
+  /**
+   * Opens the project in its last conversation, so that the coordinator goes on where it left off. If that one cannot be used,
+   * the current conversation takes the project, or a new one if this one cannot. Pi ties a conversation to one folder, so
+   * switching also moves Pi to the project's folder, with its tools, settings and instructions.
+   */
   async function finishOpen(ctx: ExtensionCommandContext, row: IndexRow, rex?: RexCheck): Promise<void> {
     const { IndexDb } = await load();
     const check = rex ?? await requireRex(ctx);
     if (!check.available) return;
-    const elsewhere = row.workspace_root !== realOrSelf(ctx.cwd);
-    if (elsewhere) { // Check what can be checked before anything changes.
-      if (!existsSync(row.workspace_root)) throw new Error(`${row.name} works in ${row.workspace_root}, which does not exist now.`);
-      if (!ctx.isIdle()) throw new Error("Pi is still answering. Open the project when it is done, or press Esc first.");
-      if (!ctx.sessionManager.getSessionFile()) throw new Error("This conversation is not saved, so it cannot hold a project. Start Pi without --no-session.");
+    const id = row.project_id, root = row.workspace_root, here = root === realOrSelf(ctx.cwd);
+    // Check what can be checked before anything changes.
+    if (!existsSync(root)) throw new Error(`${row.name} works in ${root}, which does not exist now.`);
+    const current = ctx.sessionManager.getSessionFile();
+    if (!current) throw new Error("This conversation is not saved, so it cannot hold a project. Start Pi without --no-session.");
+    const { last, holder, inLast, inCurrent } = IndexDb.use(projectsRoot, (db) => {
+      const last = db.lastConversation(id);
+      return { last, holder: db.leaseHolder(id), inLast: last && db.openIn(last), inCurrent: db.openIn(current) };
+    });
+    if (holder && !await askTakeover(ctx, holder)) return;
+    // Another Pi may still be writing to the conversation that the project is taken over from.
+    const other = holder ?? inLast;
+    const problem = last && last !== current ? (other ? `may still be in use by another Pi (PID ${other})` : whyNotResume(last, root)) : undefined;
+    const resume = last && last !== current && !problem ? last : undefined;
+    const stay = here && !resume && !inCurrent;
+    const note = problem ? ` Its last conversation ${problem}, so the project is in ${stay ? "this" : "a new"} one. That conversation: ${last}` : "";
+    if (stay) {
+      if (await bind(ctx, id, check, holder)) announce(ctx, row, !!bound?.client, note);
+      return;
     }
-    if (row.archived_at) {
-      const taken = IndexDb.use(projectsRoot, (db) => db.restore(row.project_id));
-      if (taken) throw new Error(`${row.name} is archived, and its folder now has another project, ${taken.name} (${taken.project_id}). Open that one and use /project archive first.`);
-    }
-    // The pane beside this chat shows one project. The old project's work goes on without it.
-    if (bound && bound.projectId !== row.project_id) await bound.client?.request("close_overview", {}, 2000).catch(() => {});
-    if (elsewhere) return moveTo(ctx, row);
-    if (bound) { const old = bound.projectId; unbind(false); IndexDb.use(projectsRoot, (db) => db.release(old)); }
-    if (await bind(ctx, row.project_id, check)) announce(ctx, row, !!bound?.client);
+    if (!ctx.isIdle()) throw new Error("Pi is still answering. Open the project when it is done, or press Esc first.");
+    const said = !here ? ` Pi moved to ${root}${resume ? " and is back in the project's conversation" : ""}.`
+      : resume ? " Pi is back in the project's last conversation."
+      : problem ? "" : " This is a new conversation, because the other one is open in another Pi.";
+    await switchTo(ctx, row, resume, holder, said + note);
   }
-  function announce(ctx: ExtensionContext, row: IndexRow, running: boolean, moved = ""): void {
-    if (!running) notify(ctx, `Project ${row.name} is saved, but its supervisor is not running yet. Pi keeps trying in the background.${moved}`, "warning");
+  function announce(ctx: ExtensionContext, row: IndexRow, running: boolean, more = ""): void {
+    if (!running) notify(ctx, `Project ${row.name} is saved, but its supervisor is not running yet. Pi keeps trying in the background.${more}`, "warning");
     else {
       const model = bound?.snapshot?.project.defaultModel;
-      notify(ctx, `Project ${row.name} is ${row.archived_at ? "back from the archive and " : ""}open.${moved} Threads use ${model ?? "Pi's default model"}; change that with /project model. Say what you want done, or type /project help.`);
+      notify(ctx, `Project ${row.name} is ${row.archived_at ? "back from the archive and " : ""}open.${more} Threads use ${model ?? "Pi's default model"}; change that with /project model. Say what you want done, or type /project help.`);
     }
   }
-  /**
-   * Opens a project of another folder by moving Pi there. Pi ties a conversation to one folder, so this switches to the
-   * project's last conversation, or to a new one. Pi then reloads its tools, settings and instructions for that folder.
-   */
-  async function moveTo(ctx: ExtensionCommandContext, row: IndexRow): Promise<void> {
+  /** Switches Pi to the project's conversation, or to a new one in its folder. Cancelling or failing changes nothing. */
+  async function switchTo(ctx: ExtensionCommandContext, row: IndexRow, resume: string | undefined, over: number | undefined, said: string): Promise<void> {
     const { IndexDb, readLock } = await load();
-    const id = row.project_id, root = row.workspace_root;
-    const { holder, last } = IndexDb.use(projectsRoot, (db) => ({ holder: db.leaseHolder(id), last: db.get(id)!.coordinator_session_file }));
-    if (holder && !(ctx.hasUI && await ctx.ui.confirm("Take over this project?", `Another Pi session (PID ${holder}) owns this project. Take over coordinator lease?`))) return;
-    let file: string | undefined;
-    // Another Pi may still be writing to the conversation it is taken over from.
-    if (last && !holder && existsSync(last)) try { if (realOrSelf(SessionManager.open(last).getCwd()) === root) file = last; } catch {}
-    const resumed = !!file;
+    const id = row.project_id, manager = ctx.sessionManager as SessionManager, left = manager.getSessionFile()!;
+    // Pi itself saves a conversation only after its first message to the model, so one with just shell commands has no file yet.
+    const transcript = [manager.getHeader(), ...manager.getEntries()];
+    const hasMessages = transcript.some((e) => e?.type === "message" && (e.message.role as string) !== "system");
+    let file = resume;
     if (!file) {
-      const fresh = SessionManager.create(root, (ctx.sessionManager as SessionManager).getCustomSessionDir?.());
+      const fresh = SessionManager.create(row.workspace_root, manager.getCustomSessionDir?.());
       file = fresh.getSessionFile()!;
       mkdirSync(path.dirname(file), { recursive: true });
       // Pi reads the folder from the first line of the file, and would not write that line until the first answer.
       writeFileSync(file, `${JSON.stringify(fresh.getHeader())}\n`, { mode: 0o600, flag: "wx" });
     }
-    // The new conversation's session_start finds its project through this entry.
-    IndexDb.use(projectsRoot, (db) => db.acquire(id, file));
+    const target = file;
+    const dropFresh = () => { if (!resume) rmSync(target, { force: true }); };
+    // The next conversation's session_start finds its project through this entry.
+    const { taken, blocker, before } = IndexDb.use(projectsRoot, (db) => db.open(id, target, over));
+    if (!before) { dropFresh(); throw new Error(taken ? archivedBehind(row.name, taken) : openedElsewhere(row.name, blocker!)); }
+    const old = bound && bound.projectId !== id ? bound : undefined;
     const undo = () => {
-      IndexDb.use(projectsRoot, (db) => { if (last) db.acquire(id, last); else db.unbind(id); db.release(id); });
-      if (!resumed) rmSync(file, { force: true });
+      IndexDb.use(projectsRoot, (db) => db.undoOpen(id, target, before));
+      dropFresh();
+      if (old && !old.disposed) void old.client?.request("open_rex_view", { scope: "overview", focus: false }, 30_000).catch(() => {});
     };
+    const tell = hasMessages && !old ? " The conversation you were in stays saved; /resume goes back to it." : "";
+    // The pane beside this chat shows one project. The old project's work goes on without it.
+    await old?.client?.request("close_overview", {}, 2000).catch(() => {});
     let next: ExtensionContext | undefined;
     try {
       // From here on this extension instance is replaced, so the callback uses only plain values and its own ctx.
-      const { cancelled } = await ctx.switchSession(file, { withSession: async (now) => { next = now; } });
-      if (cancelled) return undo();
+      const { cancelled } = await ctx.switchSession(target, { withSession: async (now) => { next = now; } });
+      if (cancelled) {
+        undo();
+        notify(ctx, `${row.name} was not opened, because the switch to its conversation was cancelled.`, "warning");
+        return;
+      }
     } catch (error) { if (!next) undo(); throw error; }
+    if (hasMessages && !existsSync(left)) writeFileSync(left, transcript.map((e) => `${JSON.stringify(e)}\n`).join(""), { mode: 0o600, flag: "wx" });
     // Said last, because Pi's own "Resumed session" line replaces whatever was there.
-    if (next) announce(next, row, !!readLock(projectsRoot, id), ` Pi moved to ${root}${resumed ? " and is back in the project's conversation" : ""}.`);
+    if (next) announce(next, row, !!readLock(projectsRoot, id), said + tell);
   }
   async function list(ctx: ExtensionCommandContext): Promise<void> {
     const { IndexDb } = await load();

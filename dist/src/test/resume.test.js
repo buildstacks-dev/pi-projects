@@ -1,0 +1,340 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { describe, test } from "node:test";
+import { IndexDb } from "../db/index-db.js";
+import { coordinator, register, sleep, until, world } from "./helpers.js";
+const done = { text: "ok" };
+const worker = (ask) => (ask.turn === 0 ? { tools: [{ name: "post_update", args: { text: `Report from ${ask.thread}` } }] } : done);
+const respond = (ask) => (ask.thread === "coordinator" ? done : worker(ask));
+const file = async (h) => (await h.pi.send({ type: "get_state" })).sessionFile;
+const index = (w, fn) => IndexDb.use(w.projectsRoot, fn);
+const last = (w) => index(w, (db) => db.lastConversation(w.projectId));
+const lastAsk = (w) => w.asks.filter((a) => a.thread === "coordinator").at(-1);
+/** Everything the index says, to show that nothing changed. */
+const contents = (w) => {
+    const db = new DatabaseSync(path.join(w.projectsRoot, "index.sqlite"));
+    try {
+        return ["projects_index", "conversations"].map((t) => db.prepare(`SELECT * FROM ${t} ORDER BY 1, 2`).all());
+    }
+    finally {
+        db.close();
+    }
+};
+/** Lets a test run Pi's own session commands over RPC, and stop or break a switch. */
+const extra = (w) => {
+    const target = path.join(w.dir, "session-commands.js");
+    writeFileSync(target, `import { existsSync, writeFileSync } from "node:fs";
+export default (pi) => {
+  pi.on("session_before_switch", (e) => {
+    if (existsSync(${JSON.stringify(path.join(w.dir, "cancel"))})) return { cancel: true };
+    if (existsSync(${JSON.stringify(path.join(w.dir, "break"))})) writeFileSync(e.targetSessionFile, "broken\\n");
+  });
+  pi.registerCommand("go", { description: "test", handler: (a, ctx) => ctx.switchSession(a.trim()) });
+  pi.registerCommand("reload-now", { description: "test", handler: (_a, ctx) => ctx.reload() });
+};`);
+    return [target];
+};
+async function setup(run, answer = respond) {
+    const w = await world(answer), hosts = [];
+    register(w);
+    try {
+        await run(w, async (options) => { const h = await coordinator(w, { extensions: extra(w), ...options }); hosts.push(h); return h; });
+    }
+    finally {
+        await Promise.all(hosts.map((h) => h.close()));
+        await w.close();
+    }
+}
+describe("resuming the last conversation", { concurrency: 4 }, () => {
+    test("open goes back to the last conversation, also after close and after archive", () => setup(async (w, start) => {
+        let host = await start();
+        await host.send("/project open");
+        await host.say("Remember the blue door");
+        const first = host.sessionFile;
+        for (const leave of [undefined, "/project close", "/project archive"]) {
+            if (leave)
+                await host.send(leave);
+            await host.close();
+            host = await start();
+            assert.notEqual(await file(host), first);
+            await host.send(leave === "/project archive" ? "/project open Test" : "/project open");
+            assert.equal(await file(host), first, `after ${leave ?? "quitting"}`);
+            assert.match(host.notices.at(-1), /open\. Pi is back in the project's last conversation\./);
+            assert.doesNotMatch(host.notices.at(-1), /The conversation you were in/, "an empty conversation is not worth a mention");
+            assert.equal(host.dialogs.length, 0, "resuming is not a question");
+            await host.say("Go on");
+            assert.match(lastAsk(w).all, /Remember the blue door/);
+            assert.match(lastAsk(w).last, /^Go on\n\[M\d+/);
+        }
+    }));
+    test("a closed project stays closed when its conversation is resumed", () => setup(async (w, start) => {
+        const host = await start();
+        await host.send("/project open");
+        await host.say("hello");
+        await host.send("/project close");
+        await host.close();
+        const again = await start({ session: host.sessionFile });
+        await again.say("just talking");
+        assert.doesNotMatch(lastAsk(w).last, /\[M\d+/);
+        assert.equal(index(w, (db) => db.get(w.projectId).coordinator_session_file), null);
+        await again.send("/project open");
+        assert.equal(await file(again), host.sessionFile);
+        assert.match(again.notices.at(-1), /Project Test is open\. Threads use/);
+    }));
+    test("/new keeps the project in an empty conversation, and later opens resume that one", () => setup(async (w, start) => {
+        let host = await start();
+        await host.send("/project open");
+        await host.say("Old talk");
+        const first = host.sessionFile;
+        await host.pi.send({ type: "new_session" });
+        const second = await file(host);
+        assert.notEqual(second, first);
+        await until("the notice", () => host.notices.some((n) => /open in this conversation now/.test(n)));
+        await host.send("/project open");
+        assert.match(host.notices.at(-1), /already open here/);
+        assert.equal(await file(host), second);
+        await host.say("New talk");
+        assert.doesNotMatch(lastAsk(w).all, /Old talk/);
+        assert.match(lastAsk(w).last, /\[M\d+/);
+        await host.close();
+        host = await start();
+        await host.send("/project open");
+        assert.equal(await file(host), second);
+        // Going back to an earlier conversation of the project takes it along. A conversation it was never in does not get it.
+        await host.send(`/go ${first}`);
+        await host.say("Back again");
+        assert.match(lastAsk(w).all, /Old talk/);
+        assert.match(lastAsk(w).last, /\[M\d+/);
+        assert.equal(last(w), first);
+        const other = await start();
+        await other.say("Unrelated");
+        await other.close();
+        await host.send(`/go ${other.sessionFile}`);
+        await host.say("Hm");
+        assert.doesNotMatch(lastAsk(w).last, /\[M\d+/);
+        assert.equal(last(w), first);
+        // After closing, /new is an ordinary conversation.
+        await host.send("/project open");
+        assert.equal(await file(host), first);
+        await host.send("/project close");
+        await host.pi.send({ type: "new_session" });
+        await host.say("Alone");
+        assert.doesNotMatch(lastAsk(w).last, /\[M\d+/);
+    }));
+    test("a fork of the conversation keeps the project", () => setup(async (w, start) => {
+        const host = await start();
+        await host.send("/project open");
+        await host.say("One");
+        await host.say("Two");
+        const messages = (await host.pi.send({ type: "get_fork_messages" })).messages;
+        await host.pi.send({ type: "fork", entryId: messages.at(-1).entryId });
+        const forked = await file(host);
+        assert.notEqual(forked, host.sessionFile);
+        await host.say("Three");
+        assert.match(lastAsk(w).all, /One/);
+        assert.match(lastAsk(w).last, /\[M\d+/);
+        assert.equal(last(w), forked);
+    }));
+    test("a conversation with messages stays saved, even one that Pi had not written yet", () => setup(async (w, start) => {
+        const first = await start();
+        await first.send("/project open");
+        await first.say("Project talk");
+        await first.close();
+        const talk = await start();
+        await talk.say("Private talk");
+        await talk.send("/project open");
+        assert.equal(await file(talk), first.sessionFile);
+        assert.match(talk.notices.at(-1), /The conversation you were in stays saved; \/resume goes back to it/);
+        assert.match(readFileSync(talk.sessionFile, "utf8"), /Private talk/);
+        await talk.close();
+        const shell = await start();
+        await shell.pi.send({ type: "bash", command: "echo kept-output" });
+        await shell.send("/project open");
+        assert.equal(await file(shell), first.sessionFile);
+        assert.match(shell.notices.at(-1), /stays saved/);
+        await shell.send(`/go ${shell.sessionFile}`);
+        assert.match(JSON.stringify((await shell.pi.send({ type: "get_messages" })).messages), /kept-output/);
+    }));
+    test("a last conversation that cannot be used is explained, and the current one takes the project", () => setup(async (w, start) => {
+        const elsewhere = path.join(w.dir, "elsewhere");
+        mkdirSync(elsewhere);
+        const header = (cwd) => `${JSON.stringify({ type: "session", version: 3, id: "x", timestamp: new Date().toISOString(), cwd })}\n`;
+        const cases = [
+            ["gone", undefined, /was never saved or is gone/], ["garbage", "not a session\n", /cannot be read/],
+            ["empty", "", /cannot be read/], ["foreign", header(elsewhere), /belongs to another folder/],
+        ];
+        for (const [name, text, why] of cases) {
+            const target = path.join(w.dir, `${name}.jsonl`);
+            if (text !== undefined)
+                writeFileSync(target, text);
+            index(w, (db) => { db.acquire(w.projectId, target); db.unbind(w.projectId); db.leave(target); });
+            const host = await start();
+            await host.send("/project open");
+            assert.equal(await file(host), host.sessionFile, name);
+            assert.match(host.notices.at(-1), why);
+            assert.match(host.notices.at(-1), /so the project is in this one/);
+            assert.equal(last(w), host.sessionFile);
+            if (text !== undefined)
+                assert.equal(readFileSync(target, "utf8"), text, "the file is left alone");
+            await host.close();
+        }
+    }));
+    test("two Pi processes never share the project's conversation", () => setup(async (w, start) => {
+        const one = await start();
+        await one.send("/project open");
+        await one.say("Mine");
+        // Held by another Pi: asked first, and refusing changes nothing.
+        let agree = false;
+        const two = await start({ answer: (r) => (r.method === "confirm" ? agree : undefined) });
+        const before = contents(w);
+        await two.send("/project open");
+        assert.match(two.dialogs[0].title, /Take over/);
+        assert.deepEqual(contents(w), before);
+        assert.equal(await file(two), two.sessionFile);
+        // Closed there, but that Pi is still in the conversation, also after a reload.
+        await one.send("/project close");
+        await one.send("/reload-now");
+        await two.send("/project open");
+        assert.equal(two.dialogs.length, 1);
+        assert.equal(await file(two), two.sessionFile);
+        assert.match(two.notices.at(-1), new RegExp(`may still be in use by another Pi \\(PID ${one.pi.pid}\\)`));
+        await two.say("Now mine");
+        // Started in the conversation that another Pi has open: the project is not opened there, and open uses a new one.
+        const three = await start({ session: two.sessionFile });
+        await until("the warning", () => three.notices.some((n) => /Two must not write to one conversation/.test(n)));
+        assert.equal(three.dialogs.length, 0);
+        await three.send("/project open");
+        assert.match(three.dialogs[0].title, /Take over/);
+        const fresh = await file(three);
+        assert.ok(![one.sessionFile, two.sessionFile].includes(fresh));
+        assert.equal(last(w), fresh);
+        // Once the other Pi has moved on, its conversation is free again.
+        await three.say("Third");
+        await three.send("/project close");
+        await three.pi.send({ type: "new_session" });
+        agree = true;
+        await one.send("/project open");
+        assert.equal(await file(one), fresh);
+    }));
+    test("a switch that is cancelled or fails changes nothing", () => setup(async (w, start) => {
+        const first = await start();
+        await first.send("/project open");
+        await first.say("Keep me");
+        await first.send("/project archive");
+        await first.close();
+        const saved = readFileSync(first.sessionFile, "utf8");
+        const host = await start();
+        const before = contents(w);
+        writeFileSync(path.join(w.dir, "cancel"), "");
+        await host.send("/project open Test");
+        assert.match(host.notices.at(-1), /was not opened, because the switch .* was cancelled/);
+        assert.deepEqual(contents(w), before);
+        assert.equal(await file(host), host.sessionFile);
+        renameSync(path.join(w.dir, "cancel"), path.join(w.dir, "break"));
+        await host.send("/project open Test");
+        assert.match(host.notices.at(-1), /not a valid/);
+        assert.deepEqual(contents(w), before);
+        assert.equal(await file(host), host.sessionFile);
+        rmSync(path.join(w.dir, "break"));
+        writeFileSync(first.sessionFile, saved);
+        await host.send("/project open Test");
+        assert.equal(await file(host), first.sessionFile);
+    }));
+    test("a cancelled takeover from another folder leaves the other Pi's hold in place", () => setup(async (w, start) => {
+        const holder = await start();
+        await holder.send("/project open");
+        await holder.say("Mine");
+        const elsewhere = path.join(w.dir, "elsewhere");
+        mkdirSync(elsewhere);
+        const host = await start({ cwd: elsewhere });
+        const before = contents(w);
+        writeFileSync(path.join(w.dir, "cancel"), "");
+        await host.send("/project open Test");
+        assert.match(host.dialogs[0].title, /Take over/);
+        assert.deepEqual(contents(w), before);
+        assert.equal(index(w, (db) => db.leaseHolder(w.projectId)), holder.pi.pid);
+    }));
+    test("what arrived while Pi was closed comes once, in the resumed conversation", () => setup(async (w, start) => {
+        let host = await start();
+        await host.send("/project open");
+        await host.say("Ready?");
+        const turns = () => w.asks.filter((a) => a.thread === "coordinator").length;
+        await host.close();
+        await w.start("Away work");
+        await w.state("T01", "idle");
+        const before = turns();
+        for (let i = 0; i < 2; i++) {
+            host = await start();
+            await sleep(300);
+            assert.equal((await host.entries("pi-projects-report")).length, 0, "nothing goes to the conversation that is left");
+            await host.send("/project open");
+            await until("the report", async () => (await host.entries("pi-projects-report")).length === 1);
+            await until("the wake", () => turns() > before);
+            await sleep(1800);
+            assert.equal(turns(), before + 1, "one wake");
+            assert.equal((await host.entries("pi-projects-report")).length, 1, "one report");
+            await host.pi.send({ type: "abort" });
+            await host.close();
+        }
+    }));
+    test("a failure whose turn had not come yet moves to the new conversation", async () => {
+        let release = () => { };
+        const held = new Promise((resolve) => { release = resolve; });
+        await setup(async (w, start) => {
+            const host = await start();
+            await host.send("/project open");
+            await host.say("hello");
+            await host.send("hold on");
+            await until("the running turn", () => w.asks.some((a) => /hold on/.test(a.last)));
+            await w.start("Will fail");
+            await w.state("T01", "failed");
+            await until("the card", async () => (await host.entries("pi-projects-report")).length === 1);
+            await host.pi.send({ type: "new_session" });
+            release();
+            const failures = () => w.asks.filter((a) => a.thread === "coordinator" && /T01 · Will fail\] failed/.test(a.last));
+            await until("the failure's turn", () => failures().length === 1);
+            assert.doesNotMatch(failures()[0].all, /hold on/);
+            await until("the turn to end", async () => !(await host.pi.send({ type: "get_state" })).isStreaming);
+            await host.send(`/go ${host.sessionFile}`);
+            await sleep(1500);
+            assert.equal(failures().length, 1, "it does not come again in the earlier conversation");
+        }, async (ask) => {
+            if (ask.thread !== "coordinator")
+                return { status: 400 };
+            if (/hold on/.test(ask.last))
+                await held;
+            return done;
+        });
+    });
+    test("an index from an earlier version keeps its link", () => setup(async (w, start) => {
+        const first = await start();
+        await first.send("/project open");
+        await first.say("From before");
+        await first.close();
+        const db = new DatabaseSync(path.join(w.projectsRoot, "index.sqlite"));
+        db.exec("DROP TABLE conversations; DROP TABLE open_conversations;");
+        db.close();
+        const host = await start();
+        await host.send("/project open");
+        assert.equal(await file(host), first.sessionFile);
+        await host.pi.send({ type: "new_session" });
+        assert.ok(index(w, (x) => x.hasHeld(w.projectId, first.sessionFile)));
+        assert.ok(existsSync(first.sessionFile));
+    }));
+    test("only one of two processes can open a project, and undo respects a later owner", () => setup(async (w) => {
+        const other = process.ppid;
+        index(w, (db) => {
+            const mine = db.open(w.projectId, "/a");
+            assert.ok(mine.before);
+            assert.deepEqual(db.open(w.projectId, "/b", undefined, other), { blocker: process.pid });
+            assert.ok(db.open(w.projectId, "/b", process.pid, other).before);
+            db.undoOpen(w.projectId, "/a", mine.before);
+            assert.equal(db.get(w.projectId).active_coordinator_pid, other);
+            assert.equal(db.lastConversation(w.projectId), "/b");
+            db.unbind(w.projectId);
+            assert.deepEqual(db.open(w.projectId, "/b"), { blocker: other }, "closed, but still in that conversation");
+        });
+    }));
+});

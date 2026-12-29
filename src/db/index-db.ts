@@ -16,6 +16,16 @@ export interface IndexRow {
   archived_at: number | null;
 }
 
+/** The outcome of IndexDb.open(). Only `before` means that the project is open now; the other two changed nothing. */
+export interface Opened {
+  /** The folder's other project, which keeps an archived one from coming back. */
+  taken?: IndexRow;
+  /** Another live Pi that holds the project, or has the conversation open. */
+  blocker?: number;
+  /** What undoOpen() needs to put everything back. */
+  before?: { rows: IndexRow[]; usedAt?: number };
+}
+
 export function pidAlive(pid: number | null | undefined): boolean {
   if (!pid) return false;
   try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
@@ -50,7 +60,20 @@ CREATE TABLE IF NOT EXISTS projects_index (
   archived_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_projects_session ON projects_index(coordinator_session_file);
-CREATE INDEX IF NOT EXISTS idx_projects_workspace ON projects_index(workspace_root);`);
+CREATE INDEX IF NOT EXISTS idx_projects_workspace ON projects_index(workspace_root);
+-- Every conversation that has held a project. Unlike coordinator_session_file, it is kept when the project is closed.
+CREATE TABLE IF NOT EXISTS conversations (
+  project_id TEXT NOT NULL,
+  session_file TEXT NOT NULL,
+  used_at INTEGER NOT NULL,
+  PRIMARY KEY (project_id, session_file)
+);
+-- The conversation each running Pi is in, with or without a project, so that no other Pi opens the same file.
+CREATE TABLE IF NOT EXISTS open_conversations (
+  pid INTEGER NOT NULL,
+  session_file TEXT NOT NULL,
+  PRIMARY KEY (pid, session_file)
+);`);
     // Indexes made before archiving existed lack the column. Another process may add it at the same moment.
     const has = () => this.db.prepare("PRAGMA table_info(projects_index)").all().some((c: any) => c.name === "archived_at");
     if (!has()) try { this.db.exec("ALTER TABLE projects_index ADD COLUMN archived_at INTEGER"); } catch (error) { if (!has()) throw error; }
@@ -79,14 +102,6 @@ CREATE INDEX IF NOT EXISTS idx_projects_workspace ON projects_index(workspace_ro
   archive(id: string): void {
     this.db.prepare("UPDATE projects_index SET archived_at=?, coordinator_session_file=NULL, active_coordinator_pid=NULL WHERE project_id=?").run(Date.now(), id);
   }
-  /** Brings an archived project back, unless its folder has another project by now. Returns that one instead. */
-  restore(id: string): IndexRow | undefined {
-    return this.atomically(() => {
-      const taken = this.byWorkspace(this.get(id)!.workspace_root)[0];
-      if (!taken) this.db.prepare("UPDATE projects_index SET archived_at=NULL WHERE project_id=?").run(id);
-      return taken;
-    });
-  }
   list(): IndexRow[] {
     return this.db.prepare("SELECT * FROM projects_index ORDER BY updated_at DESC").all() as unknown as IndexRow[];
   }
@@ -105,14 +120,83 @@ CREATE INDEX IF NOT EXISTS idx_projects_workspace ON projects_index(workspace_ro
     const pid = this.get(id)?.active_coordinator_pid;
     return pid && pid !== self && pidAlive(pid) ? pid : undefined;
   }
-  acquire(id: string, sessionFile: string, pid = process.pid): void {
-    const now = Date.now();
+  /** The conversation the project is open in, or was open in last. */
+  lastConversation(id: string): string | undefined {
+    const bound = this.get(id)?.coordinator_session_file;
+    if (bound) return bound;
+    return (this.db.prepare("SELECT session_file FROM conversations WHERE project_id=? ORDER BY used_at DESC LIMIT 1").get(id) as { session_file: string } | undefined)?.session_file;
+  }
+  hasHeld(id: string, file: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM conversations WHERE project_id=? AND session_file=?").get(id, file);
+  }
+  /** Another live Pi that has this conversation open. A Pi with an earlier version is only known by the project it holds. */
+  openIn(file: string, self = process.pid): number | undefined {
+    const pids = this.db.prepare(`SELECT pid FROM open_conversations WHERE session_file=?1
+      UNION SELECT active_coordinator_pid FROM projects_index WHERE coordinator_session_file=?1 AND active_coordinator_pid IS NOT NULL`).all(file) as { pid: number }[];
+    return pids.map((row) => row.pid).find((pid) => pid !== self && pidAlive(pid));
+  }
+  /** Records that this Pi is now in this conversation and no other. */
+  enter(file: string, pid = process.pid): void {
     this.atomically(() => {
-      // One session coordinates one project at a time.
-      this.db.prepare("UPDATE projects_index SET coordinator_session_file = NULL WHERE coordinator_session_file = ? AND project_id <> ?").run(sessionFile, id);
-      this.db.prepare("UPDATE projects_index SET coordinator_session_file=?, active_coordinator_pid=?, lease_updated_at=?, updated_at=? WHERE project_id=?")
-        .run(sessionFile, pid, now, now, id);
+      for (const row of this.db.prepare("SELECT DISTINCT pid FROM open_conversations").all() as { pid: number }[])
+        if (!pidAlive(row.pid)) this.db.prepare("DELETE FROM open_conversations WHERE pid=?").run(row.pid);
+      this.db.prepare("DELETE FROM open_conversations WHERE pid=?").run(pid);
+      this.db.prepare("INSERT INTO open_conversations (pid,session_file) VALUES (?,?)").run(pid, file);
     });
+  }
+  leave(file: string, pid = process.pid): void {
+    this.db.prepare("DELETE FROM open_conversations WHERE pid=? AND session_file=?").run(pid, file);
+  }
+  /**
+   * Opens the project in a conversation for this Pi, and brings it back if it was archived. The checks and the change are one
+   * step, so two Pi processes cannot both open it. `over` is the Pi the user agreed to take the project over from.
+   */
+  open(id: string, file: string, over?: number, pid = process.pid): Opened {
+    return this.atomically(() => {
+      const row = this.get(id)!;
+      const taken = row.archived_at ? this.byWorkspace(row.workspace_root)[0] : undefined;
+      if (taken) return { taken };
+      const holder = this.leaseHolder(id, pid);
+      const blocker = holder && holder !== over ? holder : this.openIn(file, pid);
+      if (blocker) return { blocker };
+      const rows = this.db.prepare("SELECT * FROM projects_index WHERE project_id=? OR coordinator_session_file=?").all(id, file) as unknown as IndexRow[];
+      const used = this.db.prepare("SELECT used_at FROM conversations WHERE project_id=? AND session_file=?").get(id, file) as { used_at: number } | undefined;
+      this.db.prepare("UPDATE projects_index SET archived_at=NULL WHERE project_id=?").run(id);
+      this.bindTo(id, file, pid);
+      return { before: { rows, usedAt: used?.used_at } };
+    });
+  }
+  /** Puts back what open() changed, unless another Pi has opened the project since. */
+  undoOpen(id: string, file: string, before: NonNullable<Opened["before"]>, pid = process.pid): void {
+    this.atomically(() => {
+      this.leave(file, pid);
+      const now = this.get(id);
+      if (now?.coordinator_session_file !== file || (now.active_coordinator_pid && now.active_coordinator_pid !== pid)) return;
+      for (const row of before.rows) {
+        if (row.project_id === id) this.db.prepare("UPDATE projects_index SET coordinator_session_file=?, active_coordinator_pid=?, lease_updated_at=?, updated_at=?, archived_at=? WHERE project_id=?")
+          .run(row.coordinator_session_file, row.active_coordinator_pid, row.lease_updated_at, row.updated_at, row.archived_at, id);
+        else this.db.prepare("UPDATE projects_index SET coordinator_session_file=? WHERE project_id=? AND coordinator_session_file IS NULL").run(file, row.project_id);
+      }
+      if (before.usedAt === undefined) this.db.prepare("DELETE FROM conversations WHERE project_id=? AND session_file=?").run(id, file);
+      else this.db.prepare("UPDATE conversations SET used_at=? WHERE project_id=? AND session_file=?").run(before.usedAt, id, file);
+    });
+  }
+  /** Binds without asking whether another Pi holds the project. */
+  acquire(id: string, sessionFile: string, pid = process.pid): void {
+    this.atomically(() => this.bindTo(id, sessionFile, pid));
+  }
+  private bindTo(id: string, file: string, pid: number): void {
+    const now = Date.now();
+    // An earlier version of the plugin did not record the conversation that is replaced here.
+    const previous = this.get(id)?.coordinator_session_file;
+    if (previous) this.db.prepare("INSERT OR IGNORE INTO conversations (project_id,session_file,used_at) VALUES (?,?,?)").run(id, previous, now);
+    this.db.prepare(`INSERT INTO conversations (project_id,session_file,used_at) VALUES (?1,?2,max(?3,(SELECT coalesce(max(used_at),0)+1 FROM conversations WHERE project_id=?1)))
+      ON CONFLICT DO UPDATE SET used_at=excluded.used_at`).run(id, file, now);
+    this.db.prepare("INSERT OR IGNORE INTO open_conversations (pid,session_file) VALUES (?,?)").run(pid, file);
+    // One session coordinates one project at a time.
+    this.db.prepare("UPDATE projects_index SET coordinator_session_file = NULL WHERE coordinator_session_file = ? AND project_id <> ?").run(file, id);
+    this.db.prepare("UPDATE projects_index SET coordinator_session_file=?, active_coordinator_pid=?, lease_updated_at=?, updated_at=? WHERE project_id=?")
+      .run(file, pid, now, now, id);
   }
   release(id: string, pid = process.pid): void {
     this.db.prepare("UPDATE projects_index SET active_coordinator_pid=NULL, lease_updated_at=? WHERE project_id=? AND active_coordinator_pid=?")

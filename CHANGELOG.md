@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `/project open` now resumes the coordinator's last conversation, with its transcript on screen and in context, instead of attaching the project to a new, empty one. This also holds after `/project close` and `/project archive`. `/new` in an open project starts an empty conversation that keeps the project, and later opens resume that one; `/fork`, and `/resume` to an earlier conversation of the project, take it along too. A conversation you leave this way stays saved, and you are told how to return to it.
+- If the last conversation is missing, unreadable, from another folder or still open in another Pi, the project opens in the current conversation or a new one and says why. Two Pi processes no longer get the same conversation, and a cancelled or failed switch leaves the project as it was.
+
 - The Overview and thread tabs use the colors of the theme Pi is showing and follow changes while they are open, including the `system` theme, `light/dark` pairs and edits to the active custom theme. The colors go from the coordinator to the panes only; they are not project events and never reach a model. Without them the panes use the terminal's own colors, as before.
 - New layout for both panes. The selected item has a full-width background and a bar, "Needs you" is the one filled label, headings are quiet, and progress and age line up in columns. Recent files moved below the active threads. Questions and errors wrap instead of being cut to one line, and short panes keep the model, the question and the keys in view.
 - The bottom of each pane is one line with the main keys. `?` shows all keys, what the marks mean, and the project's default model, which is no longer in the Overview header. All shortcuts work as before.

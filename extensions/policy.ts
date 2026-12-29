@@ -147,14 +147,14 @@ export function receiptLines(d: ReceiptModelChoice, width: number): string[] {
 export const HELP = `Pi Projects
 
 /project init [name]          Start this folder's project, or open it if there is one
-/project open [name or id]    Open this folder's project, or move Pi to another one
+/project open [name or id]    Open this folder's project, or another one, in its last conversation
 /project list                 Show every project with its ID and folder
 /project overview             Open or focus the Overview pane
 /project add <path> [--pin]   Add a file, or link a folder
 /project goal <text>          Describe what the project is for
 /project workers <n>          How many threads may run at once (default 2)
 /project status               Summary of threads, questions and jobs
-/project close                Stop workers and leave the project
+/project close                Stop workers and leave the project. Opening it again resumes its conversation
 /project archive              Close the project and set it aside, so this folder can start a new one
 /project model [provider/id|default]  Show or pick the default model for threads that do not name one
 /newtask [--worktree] [--model <provider/id>] <brief>
@@ -170,6 +170,10 @@ In the Overview and a thread's tab
 D resolves after confirmation. R reopens a resolved thread or retries a stopped, failed or interrupted one. Stop with x in Overview or s in a thread's tab.
 Press r to reply; typing /model <provider/id> [thinking level] there, or /model default, changes that thread's model without sending a message. The user can also ask in project chat.
 Enter goes to the thread's tab. l opens its log in your editor, L opens all logs, E changes the editor. The bottom line shows the main keys and ? shows all of them; Esc goes back. The panes follow Pi's theme.
+
+The project's conversation
+/project open goes back to the conversation the project was last open in. /new starts an empty one that keeps the project, and /project open resumes that one from then on. /compact and /tree work as usual, and /resume to an earlier conversation of the project takes the project back there.
+A conversation that is missing, unreadable, in another folder or still open in another Pi is not resumed. You are told why, and the project opens in the current conversation or a new one.
 
 Known limits
 - Enter can only switch tabs while Remote Control is on in Rex's settings.
