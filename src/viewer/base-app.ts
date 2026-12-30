@@ -48,6 +48,8 @@ export function hintLine(hints: Hint[], width: number, last?: Hint): string {
     }
     if (visibleWidth([shown[0], draw(close), ...end].join("   ")) <= width) end.unshift(draw(close));
     else if (visibleWidth([shown[0], bold("q"), ...end].join(" ")) <= width) return [shown[0], bold("q"), ...end].join(" ");
+    else if (visibleWidth([draw(close), ...end].join(" ")) <= width) return [draw(close), ...end].join(" ");
+    else if (visibleWidth([bold("q"), ...end].join(" ")) <= width) return [bold("q"), ...end].join(" ");
   }
   while (shown.length && visibleWidth([...shown, ...end].join("   ")) > width) shown.pop();
   return [...shown, ...end].join("   ");

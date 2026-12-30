@@ -871,10 +871,13 @@ test("thread tab: several comments wait in the reply draft, can be edited, and s
     await v.shows(/comment on selected text/);
     v.terminal.type(ESC);
     await v.shows(/r review 2 comments/);
-    v.terminal.resize(24);
-    await until("the narrow footer", () => /r review 2 comments/.test(v.screen().split("\n").at(-1)!));
-    v.terminal.resize(18);
-    await until("the narrow footer keeps the key and number", () => /r review 2/.test(v.screen().split("\n").at(-1)!));
+    for (const columns of [30, 24, 21, 18, 16]) {
+      v.terminal.resize(columns);
+      await until(`close and review at ${columns} columns`, () => {
+        const footer = v.screen().split("\n").at(-1)!;
+        return footer.length <= columns && /\bq\b/.test(footer) && (columns >= 24 ? /r review 2 comments/ : /r review 2/).test(footer);
+      });
+    }
     v.terminal.resize(70);
     await v.shows(/r review 2 comments/);
     // One Enter sends one message in the order the comments were added.
