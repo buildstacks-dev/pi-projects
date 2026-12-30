@@ -212,8 +212,8 @@ export class ThreadApp extends BaseApp {
     const n = this.waitingComments();
     if (!n) return undefined;
     const full = `review ${n} comment${n === 1 ? "" : "s"}`, short = `review ${n}`;
-    // Keep at least the key and the number when the pane is too narrow for the sentence.
-    return ["r", width >= full.length + 2 ? full : width >= short.length + 2 ? short : `${n}`];
+    // Reserve room for both key prefixes ("q r ") even when the sentence is too wide.
+    return ["r", width >= full.length + 4 ? full : width >= short.length + 4 ? short : `${n}`];
   }
   protected helpGroups(): HelpGroup[] {
     const t = this.thread;
