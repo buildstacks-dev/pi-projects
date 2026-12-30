@@ -329,7 +329,7 @@ export class OverviewApp extends BaseApp {
         if (!thread)
             return [["+", "new thread"], ...browse];
         const asks = this.snapshot.decisions.some((d) => d.threadId === thread.id);
-        return [["Enter", narrow ? "open" : "open tab"], ...(asks ? [["a", "answer"]] : []), ["r", "reply"], ...this.stateKeys(thread, "x"), ...browse, ["+", "new thread"]];
+        return [["Enter", narrow ? "open" : "open tab"], ...(asks ? [["a", "answer"]] : []), ["r", "reply"], ...this.stateKeys(thread, "x"), ...browse, ["+", "new thread"], ["q", "close"]];
     }
     helpGroups() {
         const project = this.snapshot?.project;

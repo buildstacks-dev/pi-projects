@@ -230,6 +230,7 @@ test("overview: every size keeps its lines in bounds, its question, its selectio
       const lines = v.screen().split("\n");
       assert.ok(lines.some((l) => l.startsWith("▌  ! T01")) || rows < 12, at);
       assert.match(lines.at(-1)!, /^ Enter open.*\? help/, at);
+      assert.match(lines.at(-1)!, columns >= 40 ? /q close/ : / q /, at);
       assert.match(lines.at(-2)!, /^ ─+$/, at);
       // The selection covers every line of the item, edge to edge.
       const block = v.raw().filter((l) => stripVTControlCharacters(l).startsWith("▌"));
@@ -257,6 +258,8 @@ test("thread tab: every size keeps its lines in bounds, the model and effort, th
       const shown = `${columns}x${rows} detailed=${detailed}\n${v.screen()}`;
       assert.equal(v.raw().length, rows, shown);
       for (const line of v.raw()) assert.ok(visibleWidth(line) <= columns, shown);
+      assert.match(v.screen().split("\n").at(-1)!, columns >= 40 ? /q close/ : / q /, shown);
+      assert.ok(v.inner.helpGroups().find((g: any) => g.title === "This thread").keys.some(([key]: string[]) => key === "q"));
       if (columns < 40) continue;
       const lines = v.screen().split("\n");
       assert.match(lines.slice(0, 5).join(" ").replace(/\s+/g, " "), /provider\/a-model-with-a-long-name.*· xhigh/, shown);

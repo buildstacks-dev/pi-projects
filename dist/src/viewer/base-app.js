@@ -24,7 +24,28 @@ export class Lines {
 /** One line of keys. The least useful are left out when they do not fit; `last` always stays. */
 export function hintLine(hints, width, last) {
     const draw = ([key, label]) => `${bold(key)} ${muted(label)}`;
-    const shown = hints.map(draw), end = last ? [draw(last)] : [];
+    const shown = hints.filter(([key]) => key !== "q").map(draw), end = last ? [draw(last)] : [];
+    const close = hints.find(([key]) => key === "q");
+    if (close) {
+        // Keep the first two actions (often open and answer) alongside close and help.
+        for (const count of [2, 1]) {
+            const keys = [...shown.slice(0, count), draw(close), ...end];
+            if (visibleWidth(keys.join("   ")) <= width)
+                break;
+            if (visibleWidth(keys.join("  ")) <= width)
+                return keys.join("  ");
+            if (visibleWidth(keys.join(" ")) <= width)
+                return keys.join(" ");
+        }
+        if (visibleWidth([shown[0], draw(close), ...end].join("   ")) <= width)
+            end.unshift(draw(close));
+        else if (visibleWidth([shown[0], bold("q"), ...end].join(" ")) <= width)
+            return [shown[0], bold("q"), ...end].join(" ");
+        else if (visibleWidth([draw(close), ...end].join(" ")) <= width)
+            return [draw(close), ...end].join(" ");
+        else if (visibleWidth([bold("q"), ...end].join(" ")) <= width)
+            return [bold("q"), ...end].join(" ");
+    }
     while (shown.length && visibleWidth([...shown, ...end].join("   ")) > width)
         shown.pop();
     return [...shown, ...end].join("   ");
