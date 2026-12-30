@@ -83,6 +83,43 @@ describe("viewer", { concurrency: 4 }, () => {
             await w.close();
         }
     });
+    test("overview: empty views show close, and a narrow question keeps open, answer and close", async () => {
+        const w = await world((ask) => {
+            if (ask.lastRole === "tool")
+                return done;
+            if (ask.thread !== "coordinator")
+                return call("request_decision", { question: "Run the data migration?", options: [{ id: "a", label: "Run it" }, { id: "b", label: "Skip" }] });
+            return done;
+        });
+        const v = open(w, undefined, 60);
+        try {
+            await v.shows(/No threads yet/);
+            await v.shows(/\+ new thread[\s\S]*q close/);
+            v.terminal.type("c");
+            await v.shows(/All files/);
+            await v.shows(/q close/);
+            v.terminal.type(TAB);
+            await v.shows(/Notes/);
+            await v.shows(/q close/);
+            const id = await w.start("Design workflow");
+            await w.state(id, "waiting_user");
+            v.terminal.type("1");
+            await v.shows(/Needs you/);
+            for (const columns of [30, 24, 21]) {
+                v.terminal.resize(columns);
+                await until(`open, answer, close and help at ${columns} columns`, () => {
+                    const footer = v.screen().split("\n").at(-1);
+                    const open = columns >= 24 ? /Enter open/ : /\bEnter\b/;
+                    const answer = columns >= 30 ? /a answer/ : /\ba\b/;
+                    return footer.length <= columns && open.test(footer) && answer.test(footer) && /\bq\b/.test(footer) && /\? help/.test(footer);
+                });
+            }
+        }
+        finally {
+            v.app.quit();
+            await w.close();
+        }
+    });
     test("both panes say that a restart is pending and which turn it waits for", async () => {
         const w = await world((ask) => (ask.lastRole === "tool" ? done : call("bash", { command: "while [ ! -f go ]; do sleep 0.05; done" })), { plugin: true });
         const id = await w.start("Long"), panes = [open(w), open(w, id)];

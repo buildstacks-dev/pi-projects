@@ -319,7 +319,7 @@ export class OverviewApp extends BaseApp {
     hints(narrow) {
         const item = this.view === "threads" ? this.currentItem() : undefined;
         const thread = item?.threadId ? this.snapshot?.threads.find((t) => t.id === item.threadId) : undefined;
-        const browse = [["/", "find"], ["Tab", "next view"]];
+        const browse = [["/", "find"], ["Tab", "next view"], ["q", "close"]];
         if (item?.artifact)
             return [["Enter", "open"], ["p", item.artifact.pinned ? "unpin" : "pin"], ["c", "all files"], ...browse, ["+", "new thread"]];
         if (this.view === "context")

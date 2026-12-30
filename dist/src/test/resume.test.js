@@ -9,6 +9,7 @@ import { coordinator, register, sleep, until, world } from "./helpers.js";
 const done = { text: "ok" };
 const worker = (ask) => (ask.turn === 0 ? { tools: [{ name: "post_update", args: { text: `Report from ${ask.thread}` } }] } : done);
 const respond = (ask) => (ask.thread === "coordinator" ? done : worker(ask));
+const RESUME_HINT = /This folder has a Pi project\. Type \/project open to resume it\./;
 const file = async (h) => (await h.pi.send({ type: "get_state" })).sessionFile;
 const index = (w, fn) => IndexDb.use(w.projectsRoot, fn);
 const last = (w) => index(w, (db) => db.lastConversation(w.projectId));
@@ -69,6 +70,58 @@ describe("resuming the last conversation", { concurrency: 4 }, () => {
             assert.match(lastAsk(w).all, /Remember the blue door/);
             assert.match(lastAsk(w).last, /^Go on\n\[M\d+/);
         }
+    }));
+    test("a fresh Pi in the project folder is told how to resume, but not again on /new", () => setup(async (w, start) => {
+        let host = await start();
+        await host.send("/project open");
+        await until("the project to open", () => host.notices.some((n) => /Project Test is open/.test(n)));
+        await host.close();
+        host = await start();
+        await until("the resume hint", () => host.notices.some((n) => RESUME_HINT.test(n)));
+        await host.pi.send({ type: "new_session" });
+        await host.say("hello after /new");
+        assert.equal(host.notices.filter((n) => RESUME_HINT.test(n)).length, 1, "a session change is not a fresh start");
+        await host.send("/reload-now");
+        await host.say("hello after reload");
+        assert.equal(host.notices.filter((n) => RESUME_HINT.test(n)).length, 1, "a reload is not a fresh start");
+        await host.send("/project open");
+        await until("the project to open again", () => host.notices.some((n) => /Project Test is open/.test(n)));
+    }));
+    test("the resume hint stays away after close, archive, or with two projects", () => setup(async (w, start) => {
+        const hinted = (h) => h.notices.filter((n) => RESUME_HINT.test(n)).length;
+        let host = await start();
+        await host.send("/project open");
+        await until("the project to open", () => host.notices.some((n) => /Project Test is open/.test(n)));
+        await host.send("/project close");
+        await host.close();
+        host = await start();
+        await host.say("hello after close");
+        assert.equal(hinted(host), 0, "an explicit close is not a project left open");
+        await host.close();
+        // Leave it open, then mark it archived without clearing its conversation.
+        host = await start();
+        await host.send("/project open");
+        await until("the project to open again", () => host.notices.some((n) => /Project Test is open/.test(n)));
+        await host.close();
+        const file = path.join(w.projectsRoot, "index.sqlite");
+        let db = new DatabaseSync(file);
+        db.prepare("UPDATE projects_index SET archived_at=? WHERE project_id=?").run(Date.now(), w.projectId);
+        db.close();
+        host = await start();
+        await host.say("hello with an archived project");
+        assert.equal(hinted(host), 0, "an archived project is not offered");
+        await host.close();
+        // Two active projects in one folder are ambiguous, so no single hint is shown.
+        db = new DatabaseSync(file);
+        db.prepare("UPDATE projects_index SET archived_at=NULL WHERE project_id=?").run(w.projectId);
+        db.close();
+        IndexDb.use(w.projectsRoot, (db) => db.add("P-other", "Other", w.workspace));
+        db = new DatabaseSync(file);
+        db.prepare("UPDATE projects_index SET coordinator_session_file=? WHERE project_id=?").run("/tmp/pi-projects-other-session", "P-other");
+        db.close();
+        host = await start();
+        await host.say("hello with two projects");
+        assert.equal(hinted(host), 0, "two projects in one folder are not guessed at");
     }));
     test("a closed project stays closed when its conversation is resumed", () => setup(async (w, start) => {
         const host = await start();
