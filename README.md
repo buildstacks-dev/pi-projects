@@ -5,17 +5,27 @@
 ![The Overview and a thread's tab](https://raw.githubusercontent.com/buildstacks-dev/pi-projects/main/docs/screenshot.png)
 *Demo data: the Overview on the left, a thread's tab on the right.*
 
-## One conversation, several pieces of work
+## Three things to try
 
-> **You:** Get the release ready. In one thread, review the payment changes for bugs and run the tests. In another, update the refund API docs. Use worktrees.
->
-> **Coordinator:** starts **T01 · Review payment changes** and **T02 · Update refund API docs**, each on its own branch.
->
-> **T01:** reports a retry bug and a failing test.
->
-> **T02:** asks which error format the docs should show.
+With a project open, type any of these in the chat. Change the task to fit your code.
 
-You press `a` in the Overview to answer T02. You tell the coordinator, "Have T01 fix the retry bug." It routes that to the same thread while T02 keeps writing. When they finish, Projects keeps both branches for you to review.
+**1. Plan, build, review**
+
+> Start three threads: one to plan CSV export, one to implement the plan, and one to review it. Have the implementer and reviewer pass the work back and forth for at least three rounds, then tell me the result.
+
+Threads hand work to each other, so you don't have to carry messages between them.
+
+**2. Three approaches, side by side**
+
+> Search is slow. Start three threads, each in its own worktree, and have each fix it a different way without looking at the others. Compare the results and recommend one.
+
+Each works on its own branch and copy of the files, starting from your last commit. Nothing is merged until you choose.
+
+**3. Three reviewers at once**
+
+> Review this branch with three threads: one for bugs, one for security, one for missing tests and docs. Don't change any files. Give me one combined list.
+
+The Overview shows what each thread is doing. Press `Enter` to open one or `a` to answer its question, or just say in chat, "Ask the security reviewer to check the upload path too." Two threads run at once by default, so a third waits; `/project workers 3` runs all three together.
 
 ## What you need
 
