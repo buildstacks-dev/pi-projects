@@ -17,7 +17,7 @@ import type { RexCheck } from "../src/rex/adapter.js";
 import { readMemoryIndex } from "../src/supervisor/memory.js";
 import { isOutsideApi } from "../src/supervisor/outside.js";
 import { whyNotResume } from "./conversation.js";
-import { askForComment, COMMENT_SHORTCUT, commentOnSelection, isRemoteClipboard } from "./chat-comment.js";
+import { askForComment, chatStatus, COMMENT_SHORTCUT, commentOnSelection, isRemoteClipboard } from "./chat-comment.js";
 import { COORDINATOR_POLICY, HELP, receiptLines, stateSection } from "./policy.js";
 import { MEMORY, memorySection, NOTICE, projectUpdates, recordedSection, REPORT, STATE, TRIGGER, WAKE } from "./project-context.js";
 import { artifactIds, memorySchema, RETIRE_MEMORY, retireMemorySchema, StringEnum, thinkingLevels, Type } from "./schemas.js";
@@ -392,7 +392,7 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     pi.setActiveTools([...new Set([...pi.getActiveTools(), ...TOOL_NAMES])]);
     if (ctx.mode === "tui") ctx.ui.setWidget(WIDGET, (tui, theme) => {
       b.tui = tui;
-      return { invalidate() {}, render: (width: number) => [truncateToWidth(theme.fg("dim", statusLine(b)), width)] };
+      return { invalidate() {}, render: (width: number) => [theme.fg("dim", chatStatus(tui, statusLine(b), width))] };
     });
     if (b.client) send("open_rex_view", { scope: "overview", focus: false }, 30_000).catch((error: Error) => {
       if (!b.disposed) notify(ctx, `The Overview pane did not open: ${error.message}`, "warning");

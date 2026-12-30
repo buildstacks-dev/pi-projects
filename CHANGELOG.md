@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fullscreen project chat shows `Ctrl+\` above Pi’s input box for commenting on selected text.
+
 - Thread tabs and Overview now show `q` to close the pane alongside the thread keys.
 
 - The repository now has Dependabot for npm and GitHub Actions, private vulnerability reporting (see `SECURITY.md`), secret scanning with push protection, required SHA pinning for Actions, and a `main` ruleset that blocks force pushes and deletion, requires a pull request and the two Ubuntu checks. CI behavior is unchanged.

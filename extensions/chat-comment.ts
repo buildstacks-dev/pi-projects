@@ -32,6 +32,15 @@ function selectionTui(tui: TUI | undefined): SelectionTui | undefined {
   return candidate as SelectionTui;
 }
 
+export function chatStatus(tui: TUI, status: string, width: number): string {
+  const view = selectionTui(tui);
+  const hint = "Ctrl+\\ comment";
+  const full = `${status} · ${hint} on selection`;
+  if (view && visibleWidth(full) <= width) return full;
+  // On narrow screens keep the project counts until the user selects text.
+  return truncateToWidth(view?.hasActiveSelection() ? `${hint} · ${status}` : status, width);
+}
+
 export interface CommentOnSelectionOptions {
   tui?: TUI;
   clipboard?: NativeClipboard;
