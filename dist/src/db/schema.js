@@ -126,7 +126,7 @@ CREATE TABLE IF NOT EXISTS decisions (
   options_json TEXT,
   allow_freeform INTEGER NOT NULL DEFAULT 1,
   status TEXT NOT NULL,                         -- pending|answered|cancelled
-  outcome TEXT,                                 -- approved|declined|answered|withdrawn
+  outcome TEXT,                                 -- approved|declined|answered|withdrawn|ignored
   answer_json TEXT,
   answer_message_id TEXT REFERENCES chat_messages(id), -- The user's own words; NULL only for a direct key press
   interpreted_by TEXT,                          -- coordinator|worker|user (user = chose an option directly)

@@ -629,20 +629,22 @@ export abstract class BaseApp {
     const head = `${decision.threadId} · ${decision.question}`;
     const send = (outcome: string, answer: string) => async () => {
       await this.request("answer_decision", { decisionId: decision.id, outcome, answer });
-      this.say(`Answered ${decision.id}: ${answer}`);
+      await this.refresh();
+      this.say(outcome === "ignored" ? `Ignored ${decision.id}` : `Answered ${decision.id}: ${answer}`);
     };
     const dialog = decision.source === "rpc_ui";
     const write = () => this.edit(`answer:${decision.id}`, head, async (text) => {
-      if (!dialog) await this.request("reply_thread", { threadId: decision.threadId, text });
-      else if (decision.method === "input" || decision.method === "editor") await send("answered", text)();
+      // Free text about a worktree is a message, never a command to merge or discard it.
+      if (decision.source === "worktree") await this.request("reply_thread", { threadId: decision.threadId, text });
+      else if (!dialog || decision.method === "input" || decision.method === "editor") await send("answered", text)();
       else { await this.request("decision_text", { decisionId: decision.id, text }); this.say("Sent to the coordinator to interpret"); return; }
       this.say(`Sent to ${decision.threadId}`);
     });
     const choices: Choice[] = decision.method === "confirm" ? [{ label: "Yes", run: send("approved", "yes") }, { label: "No", run: send("declined", "no") }]
       : (decision.options ?? []).map((o) => ({ label: o.label, description: o.description, run: send("answered", o.label) }));
-    if (!choices.length) return write();
-    if (dialog || decision.allowFreeform) choices.push({ label: "Answer in your own words…", run: write });
+    if (!choices.length || dialog || decision.allowFreeform) choices.push({ label: decision.source === "worktree" ? "Message the thread instead…" : "Answer in your own words…", run: write });
     if (dialog && decision.method !== "confirm") choices.push({ label: "Cancel this request", run: send("declined", "declined") });
+    choices.push({ label: "Ignore", description: "Dismiss without approving anything", run: send("ignored", "") });
     this.pick(head, choices);
   }
   protected reply(threadId: string, title: string): void {

@@ -203,6 +203,9 @@ export class Daemon {
         this.router.cancelDecision(d.id);
         if (store.threadRow(d.thread_id)!.state === "waiting_user") store.setThreadState(d.thread_id, "interrupted");
       }
+      // Older supervisors could leave an answered question marked as waiting indefinitely.
+      for (const t of store.all("SELECT id FROM threads WHERE state='waiting_user'"))
+        if (!store.pendingDecisions(t.id).length) store.setThreadState(t.id, "idle");
       store.run("UPDATE deliveries SET status='queued' WHERE status='accepted'");
     });
     this.jobs.adopt();

@@ -61,6 +61,8 @@ The coordinator can keep a short top-level list (pending, in progress, done) for
 
 ## Manage a thread
 
+Press `a` in Overview or a thread tab to answer a question. **Ignore** dismisses just that question without granting permission or changing a worktree. `Esc` leaves it open. **Needs you** clears when the last answer is recorded. For a follow-up that should leave the question open, use `r` instead.
+
 | Action | Chat | Overview | Thread tab |
 | --- | --- | --- | --- |
 | Resolve a resting thread | `/resolve T12` | `D`, then confirm | `D`, then confirm |
