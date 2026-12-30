@@ -1,6 +1,6 @@
 {
   "name": "@buildstacks-dev/pi-projects",
-  "version": "0.8.0-beta.1",
+  "version": "0.1.0-beta",
   "description": "Run several Pi agents from one conversation: a coordinator, worker threads, worktrees and background jobs",
   "type": "module",
   "license": "MIT",
@@ -31,10 +31,10 @@
     "worktree"
   ],
   "files": [
-    "dist/**/*",
+    "dist/**/*.js",
     "!dist/src/test/**",
-    "skills/**/*",
-    "scripts/**/*",
+    "skills/rex/SKILL.md",
+    "scripts/check-platform.mjs",
     "CHANGELOG.md"
   ],
   "scripts": {

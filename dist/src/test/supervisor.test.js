@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { checkRuntime, hostModulesDir } from "../config/preflight.js";
 import { RexAdapter, rexCandidates, safeLabel } from "../rex/adapter.js";
 import { connectSupervisor } from "../protocol/launch.js";
+import { VERSION } from "../protocol/wire.js";
 import { until, world } from "./helpers.js";
 const done = { text: "ok" };
 const call = (name, args = {}) => ({ tools: [{ name, args }] });
@@ -152,8 +154,21 @@ describe("supervisor", { concurrency: 5 }, () => {
     test("package contents", () => {
         const root = new URL("../../../", import.meta.url);
         const pkg = JSON.parse(readFileSync(new URL("package.json", root), "utf8"));
+        const lock = JSON.parse(readFileSync(new URL("package-lock.json", root), "utf8"));
+        for (const manifest of [pkg, lock, lock.packages[""]])
+            assert.equal(manifest.version, VERSION);
         assert.deepEqual(pkg.dependencies, {});
-        for (const file of [...pkg.pi.extensions, ...Object.values(pkg.bin), "./skills/rex/SKILL.md"])
-            assert.ok(existsSync(new URL(file, root)), file);
+        const dir = mkdtempSync(path.join(tmpdir(), "pi-projects-pack-"));
+        try {
+            const [pack] = JSON.parse(execFileSync("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", dir], { cwd: root, encoding: "utf8" }));
+            const files = pack.files.map((f) => f.path);
+            for (const file of [...pkg.pi.extensions, ...Object.values(pkg.bin), "./skills/rex/SKILL.md"])
+                assert.ok(files.includes(file.replace(/^\.\//, "")), file);
+            const runtime = readdirSync(new URL("dist/", root), { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".js") && !f.startsWith("src/test/"));
+            assert.deepEqual(files.sort(), ["package.json", "README.md", "CHANGELOG.md", "LICENSE", "scripts/check-platform.mjs", "skills/rex/SKILL.md", ...runtime.map((f) => `dist/${f}`)].sort());
+        }
+        finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
     });
 });

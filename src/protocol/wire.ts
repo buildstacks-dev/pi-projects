@@ -2,7 +2,7 @@
 // (Tool parameter schemas use TypeBox and live beside the tools in extensions/.)
 
 export const PROTOCOL = 1;
-export const VERSION = "0.8.0-beta.1";
+export const VERSION = "0.1.0-beta";
 
 export type ErrorCode =
   | "BAD_REQUEST" | "NOT_FOUND" | "STALE_REVISION" | "IDEMPOTENCY_CONFLICT" | "CYCLE_DETECTED"
