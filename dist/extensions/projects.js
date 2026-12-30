@@ -32,6 +32,8 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const CARRIED = Symbol.for("pi-projects.carried");
 const carrier = globalThis;
 const STALE = " pi-projects-state could not be updated just now, so check with inspect_task first.";
+/** One static line for a fresh Pi in a folder whose project was left open. The project name is user text, so it stays out. */
+const RESUME_HINT = "This folder has a Pi project. Type /project open to resume it.";
 export default function piProjectsExtension(pi) {
     // Workers load this package too, through the user's own settings.
     if (process.env.PI_PROJECT_ROLE === "worker")
@@ -756,9 +758,19 @@ export default function piProjectsExtension(pi) {
             return;
         const { IndexDb } = await load();
         const along = carried && carried.from === event.previousSessionFile ? carried : undefined;
-        const row = IndexDb.use(projectsRoot, (db) => { db.enter(file); return db.bySession(file) ?? (along && db.get(along.projectId)); });
-        if (!row)
+        const root = realOrSelf(ctx.cwd);
+        const { row, resume } = IndexDb.use(projectsRoot, (db) => {
+            db.enter(file);
+            const row = db.bySession(file) ?? (along && db.get(along.projectId));
+            // A fresh start only: not /new, a reload, or a project the user closed, archived or has twice.
+            const projects = !row && event.reason === "startup" ? db.byWorkspace(root) : [];
+            return { row, resume: projects.length === 1 && projects[0].coordinator_session_file !== null };
+        });
+        if (!row) {
+            if (resume)
+                notify(ctx, RESUME_HINT);
             return;
+        }
         if (along?.projectId === row.project_id) {
             // Their turn never came in the last conversation, so it comes in this one. bind() finds them through their cards.
             const here = new Set(ctx.sessionManager.getEntries().flatMap((e) => (e.type === "custom" && e.customType === REPORT ? [e.data.trigger] : [])));

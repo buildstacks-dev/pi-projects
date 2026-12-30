@@ -302,7 +302,7 @@ export class OverviewApp extends BaseApp {
   protected hints(narrow: boolean): Hint[] {
     const item = this.view === "threads" ? this.currentItem() : undefined;
     const thread = item?.threadId ? this.snapshot?.threads.find((t) => t.id === item.threadId) : undefined;
-    const browse: Hint[] = [["/", "find"], ["Tab", "next view"]];
+    const browse: Hint[] = [["/", "find"], ["Tab", "next view"], ["q", "close"]];
     if (item?.artifact) return [["Enter", "open"], ["p", item.artifact.pinned ? "unpin" : "pin"], ["c", "all files"], ...browse, ["+", "new thread"]];
     if (this.view === "context") return [["Enter", "open"], ["p", "pin"], ["+", "add"], ...browse];
     if (this.view === "memory") return [["Enter", "open"], ...browse];

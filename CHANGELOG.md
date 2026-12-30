@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## [0.1.0-beta]
+
+First npm beta candidate. The earlier `0.8.0-beta.1` was a development build. If you used that build, select `0.1.0-beta` explicitly: Pi may skip the changelog because the version number is lower.
+
+- Starting Pi in a folder whose project was left open now says to type `/project open`. Overview shows `q` to close in every view, and a narrow pane keeps the keys to open and answer a question.
+
+- Late job output no longer reopens a job after you press `Esc`, start a reply, or switch to another job.
+
 - Completed threads keep committed worktrees without a “Needs you” question. The report shows the branch and folder. Use `/worktree T12` to merge or discard later. Safe, unchanged cleanup questions from older projects are retired without recording an answer.
 
 - Answering with `a` clears Needs you when the last question closes. Ignore dismisses a question without approval, including permission and worktree prompts. Restarting also clears stale waiting states from earlier versions.
@@ -51,9 +59,7 @@
 
 - Long AGY and other ACP runs no longer get a progress reminder that could replace their report. The coordinator sees when an idle thread sent a report, without marking it resolved.
 
-## [0.8.0-beta.1] - 2026-12-27
-
-First public beta.
+### Earlier development build (2026-12-27)
 
 - A coordinator in your Pi conversation starts worker threads, passes on your messages and brings back reports and questions.
 - Threads can work in the project folder, in their own git worktree, or in a private scratch folder.

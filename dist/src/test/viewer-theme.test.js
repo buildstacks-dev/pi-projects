@@ -566,6 +566,50 @@ export default (pi) => pi.registerCommand("recolor", { handler: async (args) => 
             v.app.quit();
         }
     });
+    for (const action of ["back", "reply", "switch"])
+        test(`late job output cannot undo ${action}`, async () => {
+            const t = thread(1);
+            const jobs = ["first", "second"].map((name, i) => ({ id: `J${i + 1}`, description: name, command: `echo ${name}`, status: "running", exitCode: null, output: name }));
+            const v = offline(70, 40, { threads: [t] }, "T01", { thread: t, decisions: [], artifacts: [], jobs, timeline: [] });
+            const pending = [];
+            v.inner.request = (op, { jobId }) => {
+                assert.equal(op, "job_output");
+                return new Promise((resolve) => pending.push(() => resolve(jobs.find((j) => j.id === jobId))));
+            };
+            try {
+                await v.shows(/r reply/);
+                v.terminal.type("J", "1");
+                pending.shift()();
+                await v.shows(/\$ echo first/);
+                v.inner.event({ type: "job_finished" });
+                const late = pending.shift();
+                if (action === "switch") {
+                    v.terminal.type("J", "2");
+                    const opening = pending.shift();
+                    v.inner.event({ type: "job_finished" });
+                    pending.shift()();
+                    await v.shows(/\$ echo second/);
+                    opening();
+                    const row = v.screen().split("\n").findIndex((line) => line.includes("$ echo second")) + 1;
+                    v.terminal.type(`\u001b[<0;4;${row}M`, `\u001b[<32;14;${row}M`, `\u001b[<0;14;${row}m`);
+                    await v.shows(/c comment/);
+                }
+                else {
+                    v.terminal.type(action === "reply" ? "r" : ESC);
+                    await v.shows(action === "reply" ? /Reply directly to T01/ : /r reply/);
+                }
+                late();
+                await new Promise((resolve) => setImmediate(resolve));
+                if (action === "reply")
+                    v.terminal.type(ESC);
+                v.app.tui.renderNow();
+                assert.doesNotMatch(v.screen(), /\$ echo first/);
+                assert.match(v.screen(), action === "switch" ? /\$ echo second[\s\S]*c comment/ : /r reply/);
+            }
+            finally {
+                v.app.quit();
+            }
+        });
     function streamingSelection() {
         const t = thread(1, { state: "running" });
         const v = offline(60, 40, { threads: [t] }, "T01", { thread: t, decisions: [], artifacts: [], jobs: [], timeline: [] });

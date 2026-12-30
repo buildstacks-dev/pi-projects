@@ -1,7 +1,7 @@
 // Shared wire types. This file is imported by the supervisor, so it must stay free of non-Node imports.
 // (Tool parameter schemas use TypeBox and live beside the tools in extensions/.)
 export const PROTOCOL = 1;
-export const VERSION = "0.8.0-beta.1";
+export const VERSION = "0.1.0-beta";
 export class WireError extends Error {
     code;
     data;

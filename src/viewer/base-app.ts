@@ -33,11 +33,16 @@ export class Lines implements Component {
   invalidate(): void {}
 }
 
-/** One line of keys. The least useful are left out when they do not fit; `last` always stays. */
-export function hintLine(hints: Hint[], width: number, last?: Hint): string {
+/**
+ * One line of keys. The least useful are left out when they do not fit; `last` always stays.
+ * `keepQuestionKeys` keeps a selected question's open and answer keys, shortening their labels rather than dropping either.
+ */
+export function hintLine(hints: Hint[], width: number, last?: Hint, keepQuestionKeys = false): string {
   const draw = ([key, label]: Hint) => `${bold(key)} ${muted(label)}`;
-  const shown = hints.filter(([key]) => key !== "q").map(draw), end = last ? [draw(last)] : [];
+  const actions = hints.filter(([key]) => key !== "q");
+  const shown = actions.map(draw), end = last ? [draw(last)] : [];
   const close = hints.find(([key]) => key === "q");
+  const opensAndAnswers = actions.slice(0, 2).some(([key]) => key === "Enter") && actions.slice(0, 2).some(([key]) => key === "a");
   if (close) {
     // Keep the first two actions (often open and answer) alongside close and help.
     for (const count of [2, 1]) {
@@ -45,6 +50,15 @@ export function hintLine(hints: Hint[], width: number, last?: Hint): string {
       if (visibleWidth(keys.join("   ")) <= width) break;
       if (visibleWidth(keys.join("  ")) <= width) return keys.join("  ");
       if (visibleWidth(keys.join(" ")) <= width) return keys.join(" ");
+      if (count === 2 && keepQuestionKeys && opensAndAnswers) {
+        // Keep open and answer together. q can lose its label; if it is still too wide, answer can too.
+        const pair = shown.slice(0, 2);
+        const compact = [pair[0]!, bold(actions[1]![0]), bold("q"), ...end];
+        const keys = [...actions.slice(0, 2).map(([key]) => bold(key)), bold("q"), ...end];
+        for (const together of [[...pair, bold("q"), ...end], compact, keys]) {
+          for (const gap of ["   ", "  ", " "]) if (visibleWidth(together.join(gap)) <= width) return together.join(gap);
+        }
+      }
     }
     if (visibleWidth([shown[0], draw(close), ...end].join("   ")) <= width) end.unshift(draw(close));
     else if (visibleWidth([shown[0], bold("q"), ...end].join(" ")) <= width) return [shown[0], bold("q"), ...end].join(" ");
@@ -537,7 +551,7 @@ export abstract class BaseApp {
       const last = this.footerLast(width);
       const hints = this.hints(width < 62);
       if (last) hints.push(["?", "help"]);
-      lines.push(hintLine(hints, width, last ?? ["?", "help"]));
+      lines.push(hintLine(hints, width, last ?? ["?", "help"], !last));
     }
     return [rule("─".repeat(width)), ...lines].map((line) => ` ${line}`);
   }

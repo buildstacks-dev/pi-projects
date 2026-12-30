@@ -165,4 +165,27 @@ For panes, check a normal, a narrow and a very short size, and both a dark and a
 
 People who load the plugin from a checkout get the change with `git pull`. The supervisor picks it up between turns; Pi needs a restart.
 
-Releases are made by the maintainer. The version is in both `package.json` and `src/protocol/wire.ts`, and they must match.
+## Release checklist (maintainer)
+
+1. Start from the reviewed commit in a clean worktree. Match `package.json`, both versions in `package-lock.json`, `VERSION` in `src/protocol/wire.ts` and the changelog heading. Do not bump `PROTOCOL` for a release. Run `npm ci --ignore-scripts`, `npm run build`, `npm test` and `git diff --exit-code`. Check CI on the release commit.
+2. Run `out=$(mktemp -d)` and `npm pack --pack-destination "$out"`. Inspect `tar -tzf "$out"/*.tgz`: runtime JavaScript, Rex skill, platform check, manifest, README, changelog and license only. The package test checks this list against the build.
+3. Try the tarball without a registry. Use the actual Pi executable, not a wrapper that depends on your normal home. In a clean shell outside a project thread:
+
+   ```bash
+   (
+     export HOME="$out/home" PI_CODING_AGENT_DIR="$out/agent" PI_OFFLINE=1
+     mkdir -p "$HOME" "$out/trial" && cd "$out/trial" || exit 1
+     npm install --offline --legacy-peer-deps --no-audit "$out"/*.tgz || exit 1
+     pkg="$PWD/node_modules/@buildstacks-dev/pi-projects"
+     pi install "$pkg" && pi list || exit 1
+     # Configure the test model in this agent directory before starting Pi.
+     pi
+     # After /project stop and quitting Pi:
+     pi remove "$pkg" && pi list
+   )
+   ```
+
+   Pi supplies the peers. Use a test model and a separate Rex session or the test stand-in. Check `/project init Trial`, `/project close`, restart Pi and `/project open Trial`. Repeat starting with the previous build: leave one question pending and one resolved thread with a committed worktree. Install the candidate at the same path, check that the supervisor picks it up between turns, then restart Pi. Verify the conversation, unanswered question, branch and files. Run `/project stop`, remove the package, reinstall and reopen. Removing a local source unregisters it; it does not delete the project or the package directory.
+4. Before publishing, verify `npm whoami`, membership and publish rights for `@buildstacks-dev`, the registry, 2FA and `npm view @buildstacks-dev/pi-projects versions dist-tags`. A 404 does not prove you control the name. Confirm the exact version is unused and public access and the `beta` tag are intended, not `latest`. Only the maintainer publishes. Afterwards verify the registry tarball integrity against the reviewed pack and try `pi install npm:@buildstacks-dev/pi-projects@0.1.0-beta` in a fresh home.
+
+`0.1.0-beta` sorts below the development build `0.8.0-beta.1` and earlier Git tags. Select the exact version, not the highest tag. Pi pins versioned npm sources; install the new spec explicitly. Pi may skip the update changelog on a downgrade, so include the migration note in the release announcement. The supervisor checks built file contents, not version order.

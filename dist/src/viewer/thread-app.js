@@ -14,6 +14,7 @@ export class ThreadApp extends BaseApp {
     stream = [];
     stats;
     job;
+    pendingJob;
     /** Markdown is parsed once per item and width, so live updates stay cheap in long threads. */
     cache = new Map();
     lastWidth = 0;
@@ -343,17 +344,33 @@ export class ThreadApp extends BaseApp {
         return this.job ? `job:${this.job.id}` : this.detailed ? "live" : "timeline";
     }
     setJob(job) {
+        this.pendingJob = undefined;
         if (this.job?.id !== job?.id)
             this.clearSelection();
         this.job = job;
     }
     back() { this.setJob(); }
     event(event) {
-        if (this.job && event.type.startsWith("job_"))
-            this.showJob(this.job.id);
+        // During a switch the old job is still on screen. Refresh the requested job instead.
+        const id = this.pendingJob?.id ?? this.job?.id;
+        if (id && event.type.startsWith("job_"))
+            this.showJob(id);
     }
     showJob(id) {
-        this.act(async () => { this.setJob(await this.request("job_output", { jobId: id, tailLines: 500 })); this.render(); });
+        const pending = this.pendingJob = { id };
+        this.act(async () => {
+            try {
+                const job = await this.request("job_output", { jobId: id, tailLines: 500 });
+                if (this.pendingJob !== pending)
+                    return;
+                this.setJob(job);
+                this.render();
+            }
+            finally {
+                if (this.pendingJob === pending)
+                    this.pendingJob = undefined;
+            }
+        });
     }
     stopJob(job) {
         this.confirm(`Stop ${job.id} · ${job.description}?`, async () => { await this.request("stop_job", { jobId: job.id }); this.say(`Stopping ${job.id}`); });
