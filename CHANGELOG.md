@@ -6,6 +6,8 @@
 
 First npm beta candidate. The earlier `0.8.0-beta.1` was a development build. If you used that build, select `0.1.0-beta` explicitly: Pi may skip the changelog because the version number is lower.
 
+- Starting Pi in a folder whose project was left open now says to type `/project open`. Overview shows `q` to close in every view, and a narrow pane keeps the keys to open and answer a question.
+
 - Late job output no longer reopens a job after you press `Esc`, start a reply, or switch to another job.
 
 - Completed threads keep committed worktrees without a “Needs you” question. The report shows the branch and folder. Use `/worktree T12` to merge or discard later. Safe, unchanged cleanup questions from older projects are retired without recording an answer.
