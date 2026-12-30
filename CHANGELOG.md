@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Late job output no longer reopens a job after you press `Esc`, start a reply, or switch to another job.
+
 - Completed threads keep committed worktrees without a “Needs you” question. The report shows the branch and folder. Use `/worktree T12` to merge or discard later. Safe, unchanged cleanup questions from older projects are retired without recording an answer.
 
 - Answering with `a` clears Needs you when the last question closes. Ignore dismisses a question without approval, including permission and worktree prompts. Restarting also clears stale waiting states from earlier versions.

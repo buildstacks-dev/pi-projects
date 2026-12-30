@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -95,7 +95,7 @@ export default (pi) => pi.registerProvider(${JSON.stringify(provider)}, { name: 
 }
 
 export interface World {
-  dir: string; agentDir: string; projectsRoot: string; workspace: string; projectId: string; client: WireClient; events: DurableEvent[];
+  dir: string; agentDir: string; projectsRoot: string; projectRoots: Set<string>; workspace: string; projectId: string; client: WireClient; events: DurableEvent[];
   asks: Ask[]; launch: LaunchOptions;
   /** The copy of the plugin this world runs, if it asked for one. */
   plugin?: string;
@@ -148,7 +148,7 @@ export async function world(respond: (ask: Ask) => Say | Promise<Say>, options: 
   const events: DurableEvent[] = [];
 
   const self: World = {
-    dir, agentDir, projectsRoot, workspace, projectId, events, asks: model.asks, launch, plugin, client: undefined as any,
+    dir, agentDir, projectsRoot, projectRoots: new Set([projectsRoot]), workspace, projectId, events, asks: model.asks, launch, plugin, client: undefined as any,
     async reconnect(extra = {}) {
       self.client?.close();
       const client = await connect(launch);
@@ -178,8 +178,16 @@ export async function world(respond: (ask: Ask) => Say | Promise<Say>, options: 
       await until("supervisor exit", () => !readLock(projectsRoot, projectId), 8000).catch(() => { if (pid) try { process.kill(pid, "SIGKILL"); } catch {} });
       model.close();
       // Projects the test made itself. Closing a project leaves its supervisor running.
-      const locks = readdirSync(dir, { recursive: true, encoding: "utf8" }).filter((f) => path.basename(f) === "supervisor.lock");
-      const others = locks.flatMap((f) => { try { return [JSON.parse(readFileSync(path.join(dir, f), "utf8")).pid as number]; } catch { return []; } });
+      // Never walk the whole world: Rex can remove its lock directory during traversal.
+      const others: number[] = [];
+      for (const root of self.projectRoots) {
+        if (!existsSync(root)) continue;
+        for (const entry of readdirSync(root, { withFileTypes: true })) {
+          if (!entry.isDirectory() || !entry.name.startsWith("P-")) continue;
+          const lock = readLock(root, entry.name);
+          if (lock) others.push(lock.pid);
+        }
+      }
       for (const other of others) try { process.kill(other, "SIGTERM"); } catch {}
       await until("the other supervisors to exit", () => !others.some(alive), 8000).catch(() => {});
       // Processes the test started may still be writing their last files on a slow machine.
@@ -257,6 +265,11 @@ export async function coordinator(w: World, options: { answer?: (request: any) =
   // CI has no Rex. Unless a test asks for none or supplies its own, use a stand-in that passes verification.
   if (options.rex !== false) { const { bin } = fakeRex(w.dir); env.REX_BIN = bin; env.REX_BLOCK = "chat"; }
   Object.assign(env, options.env);
+  if (env.PI_PROJECTS_ROOT) {
+    const root = path.resolve(options.cwd ?? w.workspace, env.PI_PROJECTS_ROOT);
+    if (!root.startsWith(w.dir + path.sep)) throw new Error(`Test project root outside world: ${root}`);
+    w.projectRoots.add(root);
+  }
   const events: any[] = [], notices: string[] = [], dialogs: any[] = [];
   const extension = w.plugin ? path.join(w.plugin, "dist/extensions/projects.js") : fileURLToPath(new URL("../../extensions/projects.js", import.meta.url));
   let settled = 0;
