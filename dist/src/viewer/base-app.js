@@ -41,6 +41,10 @@ export function hintLine(hints, width, last) {
             end.unshift(draw(close));
         else if (visibleWidth([shown[0], bold("q"), ...end].join(" ")) <= width)
             return [shown[0], bold("q"), ...end].join(" ");
+        else if (visibleWidth([draw(close), ...end].join(" ")) <= width)
+            return [draw(close), ...end].join(" ");
+        else if (visibleWidth([bold("q"), ...end].join(" ")) <= width)
+            return [bold("q"), ...end].join(" ");
     }
     while (shown.length && visibleWidth([...shown, ...end].join("   ")) > width)
         shown.pop();
