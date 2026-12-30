@@ -1,8 +1,6 @@
 # Pi Projects
 
-**0.1.0-beta** · Run several Pi agents from one conversation.
-
-You talk to a coordinator. It starts worker threads for independent pieces of work, passes your messages and answers on, and brings back reports and questions. In [Rex](https://www.superlogical.com/rex), an Overview pane and a tab per thread show the work as it happens.
+**Run several Pi agents from one conversation.** Ask one to investigate a failing test while another updates the docs. See their progress side by side in [Rex](https://www.superlogical.com/rex), answer questions, and get both reports back in the same chat.
 
 ![The Overview and a thread's tab](https://raw.githubusercontent.com/buildstacks-dev/pi-projects/main/docs/screenshot.png)
 *Demo data: the Overview on the left, a thread's tab on the right.*
@@ -17,11 +15,11 @@ You talk to a coordinator. It starts worker threads for independent pieces of wo
 >
 > **T02:** asks which error format the docs should show.
 
-You press `a` in the Overview to answer T02. You tell the coordinator, "Have T01 fix the retry bug." It routes that to the same thread while T02 keeps writing. Both report back in the same conversation. Nothing is merged or pushed without your choice.
+You press `a` in the Overview to answer T02. You tell the coordinator, "Have T01 fix the retry bug." It routes that to the same thread while T02 keeps writing. When they finish, Projects keeps both branches for you to review.
 
 ## What you need
 
-- **macOS or Linux.** Windows is refused. On Linux, everything except Rex itself has been tested.
+- **macOS or Linux.** Linux CI uses a stand-in for Rex, not a live Rex session.
 - **Pi 1.11 or later**, with a working model login or API key.
 - **Node 22.19 or later.**
 - **[Rex](https://www.superlogical.com/rex), installed and running**, with Pi started inside a Rex pane. `/project init` and `/project open` need this; without it they explain what is missing and leave project data untouched.
@@ -31,25 +29,30 @@ You press `a` in the Overview to answer T02. You tell the coordinator, "Have T01
 
 > **Beta safety:** workers run as you, **without a sandbox**, and can change files and run commands. Pi does not ask before each action unless an extension makes it ask. Use Projects only where you are comfortable with that. [Permissions and other limits](#safety-cost-and-limits).
 
-**0.1.0-beta is not published on npm yet.** The available install is from Git:
+Install from Git:
 
 ```bash
 pi install git:github.com/buildstacks-dev/pi-projects
 ```
 
-Quit Pi and start it again inside a Rex pane. Then open your project folder and type `/project init`.
+For the npm release, use `pi install npm:@buildstacks-dev/pi-projects@0.1.0-beta` instead once that version is available. Choose one source, not both.
 
-To try it once without adding it to Pi's settings, run this inside a Rex pane:
+<details>
+<summary>Try it once without changing Pi's settings</summary>
+
+Run this from your project folder inside a Rex pane:
 
 ```bash
 trial=$(mktemp -d) && PI_PROJECTS_ROOT="$trial" pi -e git:github.com/buildstacks-dev/pi-projects
 ```
 
-`mktemp -d` makes a private folder for this trial's project data, separate from your normal Pi project data. The folder is not removed for you.
+`mktemp -d` makes a private folder for this trial's project data, separate from your normal Pi project data. The folder is not removed for you. Continue at step 1 below in the Pi session you just started.
 
-## Your first successful task
+</details>
 
-In a Rex pane:
+## Run your first thread
+
+After installing, quit Pi if it’s open. In a Rex pane:
 
 ```bash
 cd /path/to/your/project
