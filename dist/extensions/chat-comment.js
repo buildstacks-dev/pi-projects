@@ -20,6 +20,15 @@ function selectionTui(tui) {
         return undefined;
     return candidate;
 }
+export function chatStatus(tui, status, width) {
+    const view = selectionTui(tui);
+    const hint = "Ctrl+\\ comment";
+    const full = `${status} · ${hint} on selection`;
+    if (view && visibleWidth(full) <= width)
+        return full;
+    // On narrow screens keep the project counts until the user selects text.
+    return truncateToWidth(view?.hasActiveSelection() ? `${hint} · ${status}` : status, width);
+}
 /** Takes the current fullscreen selection through the clipboard, asks for a comment and appends the quote to Pi's input box. */
 export async function commentOnSelection(options) {
     const view = selectionTui(options.tui);

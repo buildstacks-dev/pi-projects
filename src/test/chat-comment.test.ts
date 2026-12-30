@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import type { NativeClipboard, TUI } from "@earendil-works/pi-tui";
+import { matchesKey, type NativeClipboard, type TUI } from "@earendil-works/pi-tui";
 import {
-  COMMENT_SHORTCUT, commentOnSelection, COPY_FAILED, isRemoteClipboard, makeCommentBox, NO_CLIPBOARD, NOT_FULLSCREEN, READ_FAILED, SELECTION_FIRST,
+  chatStatus, COMMENT_SHORTCUT, commentOnSelection, COPY_FAILED, isRemoteClipboard, makeCommentBox, NO_CLIPBOARD, NOT_FULLSCREEN, READ_FAILED, SELECTION_FIRST,
 } from "../../extensions/chat-comment.js";
 import { appendSelectionComment, formatSelectionComment } from "../viewer/comment.js";
 
@@ -191,6 +191,17 @@ test("main chat comment: not fullscreen and remote sessions are refused in one l
   assert.equal(await commentOnSelection(remote), "refused");
   assert.deepEqual(h.notes, [NO_CLIPBOARD]);
   assert.ok(h.notes.every((n) => !n.includes("\n")));
+});
+
+test("project widget advertises the fullscreen shortcut even in a narrow selection", () => {
+  const h = setup();
+  const status = "◆ Example · 1 working";
+  assert.equal(chatStatus(h.fake.tui, status, 80), `${status} · Ctrl+\\ comment on selection`);
+  assert.match(chatStatus(h.fake.tui, status, 24), /^Ctrl\+\\ comment/);
+  assert.equal(chatStatus(fakeTUI("regular").tui, status, 80), status);
+  assert.ok(matchesKey("\x1c", COMMENT_SHORTCUT));
+  assert.ok(matchesKey("\x1b[92;5u", COMMENT_SHORTCUT));
+  assert.ok(!matchesKey("c", COMMENT_SHORTCUT));
 });
 
 test("main chat comment: remote clipboard detection and shortcut choice", () => {
