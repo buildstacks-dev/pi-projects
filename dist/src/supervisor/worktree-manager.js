@@ -171,9 +171,22 @@ export class WorktreeManager {
     }
     /** Choices that a crash or restart cut short. The user already made them, and every step can be repeated. */
     resume() {
-        for (const t of this.store.all("SELECT * FROM threads WHERE worktree_json IS NOT NULL"))
-            if (worktreeOf(t).finishing)
+        for (const t of this.store.all("SELECT * FROM threads WHERE worktree_json IS NOT NULL")) {
+            const w = worktreeOf(t);
+            if (w.finishing) {
                 this.carryOut(t.id);
+                continue;
+            }
+            // Before retryMerge, the repair delivery was the only durable record of the promised follow-up.
+            if (!present(w) || w.retryMerge || w.asked || t.state === "resolved")
+                continue;
+            const repair = this.store.get(`SELECT created_at FROM deliveries WHERE thread_id=? AND origin='system' AND routing_reason='merge needs work'
+        AND status IN ('queued','accepted','applied') ORDER BY created_at DESC LIMIT 1`, t.id);
+            if (!repair || this.store.get("SELECT 1 FROM decisions WHERE thread_id=? AND source='worktree' AND created_at>=?", t.id, repair.created_at) ||
+                this.store.get("SELECT 1 FROM events WHERE thread_id=? AND type IN ('worktree_finished','thread_resolved') AND created_at>=?", t.id, repair.created_at))
+                continue;
+            this.store.tx(() => this.save(t.id, { ...w, retryMerge: true }));
+        }
     }
     carryOut(threadId) {
         this.working++;

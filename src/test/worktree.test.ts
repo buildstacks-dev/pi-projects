@@ -246,6 +246,39 @@ test("restart cancels only unchanged legacy housekeeping without recording an an
   } finally { await w.close(); }
 });
 
+test("an upgrade during a legacy merge repair still asks before merging, but only once", async () => {
+  const w = await world((ask) => {
+    if (ask.last.includes("merge-needs-work")) return call("bash", { command: "git merge main; echo both > a.txt; git add -A; git commit -qm resolved" });
+    if (ask.all.includes("merge-needs-work")) return done;
+    return works("echo theirs > a.txt; git commit -qam theirs")(ask);
+  }, { setup: ({ workspace }) => repo(workspace) });
+  try {
+    const id = await w.start("Upgrade", { worktree: true });
+    await w.state(id, "resolved");
+    await until("rest", async () => !(await w.thread(id)).thread.runStartedAt);
+    put(path.join(w.workspace, "a.txt"), "ours\n"); git(w.workspace, "commit", "-qam", "ours");
+    await choose(w, id, "merge");
+    await until("repair", async () => read((await view(w, id)).path, "a.txt") === "both\n");
+    await w.state(id, "idle");
+    await w.client.request("shutdown", {});
+    await until("shutdown", () => !w.supervisorPid());
+    w.store((s) => s.tx(() => s.run("UPDATE threads SET worktree_json=json_remove(worktree_json,'$.retryMerge') WHERE id=?", id)));
+    await w.reconnect();
+    await w.client.request("resolve_task", { threadId: id });
+    assert.match((await question(w, id)).question, /Merge needs confirmation/);
+    assert.equal(read(w.workspace, "a.txt"), "ours\n");
+    await choose(w, id, "keep");
+    await w.state(id, "resolved");
+    await w.client.request("resolve_task", { threadId: id, resolved: false });
+    await w.client.request("shutdown", {});
+    await until("shutdown", () => !w.supervisorPid());
+    await w.reconnect();
+    await w.client.request("resolve_task", { threadId: id });
+    await w.state(id, "resolved");
+    assert.deepEqual((await w.snapshot()).decisions, []);
+  } finally { await w.close(); }
+});
+
 test("a restart finishes a merge the user already chose", async () => {
   const w = await world(works("echo two > a.txt; git commit -qam two"), { setup: ({ workspace }) => repo(workspace) });
   try {
