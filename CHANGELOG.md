@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Answering with `a` clears Needs you when the last question closes. Ignore dismisses a question without approval, including permission and worktree prompts. Restarting also clears stale waiting states from earlier versions.
+
 - Fullscreen project chat shows `Ctrl+\` above Pi’s input box for commenting on selected text.
 
 - Thread tabs and Overview now show `q` to close the pane alongside the thread keys.

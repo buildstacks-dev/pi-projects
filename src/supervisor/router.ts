@@ -568,7 +568,13 @@ export class Router {
   settleDecision(decision: Row, outcome: string, answer: string, by: string, messageId: string | null): void {
     this.store.run("UPDATE decisions SET status='answered', outcome=?, answer_json=?, interpreted_by=?, answer_message_id=?, answered_at=? WHERE id=?",
       outcome, JSON.stringify(answer), by, messageId, Date.now(), decision.id);
-    this.store.emit("decision_answered", decision.thread_id, { id: decision.id, outcome, answer, by });
+    const id = decision.thread_id;
+    if (this.store.threadRow(id)!.state === "waiting_user" && !this.store.pendingDecisions(id).length) {
+      // An answer can arrive before the asking turn settles, or without starting another turn at all.
+      const live = decision.source === "rpc_ui" || this.store.get("SELECT 1 FROM runs WHERE thread_id=? AND status IN ('starting','running')", id);
+      this.store.setThreadState(id, live ? "running" : "idle");
+    }
+    this.store.emit("decision_answered", id, { id: decision.id, outcome, answer, by });
   }
   cancelDecision(id: string): void {
     if (this.store.run("UPDATE decisions SET status='cancelled', answered_at=? WHERE id=? AND status='pending'", Date.now(), id))
@@ -582,9 +588,17 @@ export class Router {
   answerDecision(b: Row, role: "coordinator" | "viewer", answerDialog: (decision: Row, response: Row) => void): Row {
     const decision = this.pending(b.decisionId);
     const outcome = b.outcome;
+    if (role === "viewer" && outcome === "ignored") {
+      // Never interpret a label or user-supplied answer as a worktree action or permission.
+      this.settleDecision(decision, outcome, "The user ignored this question. No permission was granted.", "user", null);
+      if (decision.source === "rpc_ui") this.store.after(() => answerDialog(decision, dialogResponse(decision, "declined", "")));
+      // A finished worktree must not start another run just to repeat the question.
+      const deliveryId = this.createDelivery({ threadId: decision.thread_id, origin: "decision_answer", sourceRef: decision.id, reason: "ignored", wakes: decision.source !== "worktree" });
+      return { decisionId: decision.id, threadId: decision.thread_id, outcome, deliveryId };
+    }
     if (!["approved", "declined", "answered"].includes(outcome))
       throw new WireError("BAD_REQUEST", "outcome must be approved, declined or answered");
-    let answer = text(b.answer, "answer", decision.source === "rpc_ui" ? 100_000 : 1000);
+    let answer = text(b.answer, "answer", decision.source === "rpc_ui" || role === "viewer" ? 100_000 : 1000);
     const direct = role === "viewer";
     const message = direct ? null : this.userReplyAfter(decision, b.userMessageId);
     const by = direct || b.confirmed === true ? "user" : "coordinator";
@@ -612,7 +626,6 @@ export class Router {
     if (decision.source === "rpc_ui") {
       const response = dialogResponse(decision, outcome, answer);
       this.settleDecision(decision, outcome, answer, by, message?.id ?? null);
-      this.store.setThreadState(decision.thread_id, "running");
       this.store.after(() => answerDialog(decision, response));
       return { decisionId: decision.id, threadId: decision.thread_id, outcome };
     }

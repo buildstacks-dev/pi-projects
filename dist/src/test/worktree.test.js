@@ -33,6 +33,27 @@ const view = async (w, id) => (await w.thread(id)).thread.worktree;
 const question = async (w, id) => { await w.state(id, "waiting_user"); return until("the question", async () => (await w.snapshot()).decisions.find((d) => d.threadId === id)); };
 const choose = async (w, id, action) => w.client.request("finish_worktree", { threadId: id, action, userMessageId: await w.ask(`${action} ${id}`) });
 describe("worktrees", { concurrency: 5 }, () => {
+    test("ignoring a finished worktree question leaves the branch untouched and clears waiting", async () => {
+        const w = await world(works("echo two > a.txt && git commit -qam change"), { setup: ({ workspace }) => repo(workspace) });
+        try {
+            const id = await w.start("Finished", { worktree: true });
+            const q = await question(w, id);
+            const tree = await view(w, id);
+            await until("asking turn finished", () => !w.store((s) => s.get("SELECT 1 FROM runs WHERE status IN ('starting','running')")));
+            const viewer = await w.reconnect({ role: "viewer" });
+            const result = await viewer.request("answer_decision", { decisionId: q.id, outcome: "ignored", answer: "Merge into main" });
+            assert.equal(result.outcome, "ignored");
+            assert.equal((await w.thread(id)).thread.state, "idle");
+            assert.deepEqual((await w.snapshot()).decisions, []);
+            assert.deepEqual(await view(w, id), tree);
+            assert.equal(read(w.workspace, "a.txt"), "one\n");
+            assert.equal(read(tree.path, "a.txt"), "two\n");
+            await w.reconnect();
+        }
+        finally {
+            await w.close();
+        }
+    });
     test("user resolution checks worktree edits and waits for an explicit choice", async () => {
         const w = await world((ask) => ask.lastRole === "user" ? call("post_update", { text: "Ready" }) : done, { setup: ({ workspace }) => repo(workspace) });
         try {

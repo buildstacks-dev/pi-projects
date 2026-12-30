@@ -34,6 +34,11 @@ interface Report { threadId: string; title: string; kind: "update" | "decision" 
   /** The event a card was made from, so that an event that is sent again does not make a second one. */
   seq?: number }
 
+// Report entries are historical. Only the current project's live questions need an answer.
+export function pendingCard(card: Pick<Report, "projectId" | "decisionId">, snapshot?: Snapshot): boolean {
+  return !!snapshot && snapshot.project.id === card.projectId && snapshot.decisions.some((d) => d.id === card.decisionId);
+}
+
 type Hidden = Parameters<ExtensionAPI["sendMessage"]>[0];
 interface Trigger { report: Report; /** Found again after a reload or restart, so it may be out of date. */ recovered?: boolean }
 const reportText = (r: Report) => {
@@ -593,7 +598,15 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     const suffix = { update: "", decision: "  needs you", failed: "  failed", interrupted: "  interrupted", resolved: "  resolved", reply: "  reply" }[d.kind];
     const box = new Box(1, 1, (line) => theme.bg("customMessageBg", line));
     const inner = new Container();
-    inner.addChild(new Text(theme.fg(color, theme.bold(`↩ ${d.threadId} · ${d.title}${suffix}`)), 0, 0));
+    const title = `↩ ${d.threadId} · ${d.title}`;
+    const header = new Text(theme.fg(color, theme.bold(title + suffix)), 0, 0);
+    if (d.kind === "decision") {
+      const closed = new Text(theme.fg("dim", theme.bold(`${title}  question`)), 0, 0);
+      inner.addChild({
+        invalidate() { header.invalidate(); closed.invalidate(); },
+        render: (width) => (pendingCard(d, bound?.snapshot) ? header : closed).render(width),
+      });
+    } else inner.addChild(header);
     inner.addChild(new Markdown(d.body, 0, 0, getMarkdownTheme()));
     box.addChild(inner);
     return box;
