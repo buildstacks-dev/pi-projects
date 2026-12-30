@@ -21,7 +21,7 @@ import { UpdateWatch } from "./update-watch.js";
 import { killGroup, Logger, pidStartedAt, sameProcess } from "./util.js";
 import { WorkerRunner } from "./worker-runner.js";
 import { LogWriter } from "./log-writer.js";
-import { parseAction, WorktreeManager } from "./worktree-manager.js";
+import { parseAction, WorktreeManager, worktreeOf } from "./worktree-manager.js";
 
 type Row = Record<string, any>;
 export interface DaemonOptions {
@@ -124,6 +124,7 @@ export class Daemon {
       await this.recover();
       this.grandfatherOutside();
       this.scheduler = new Scheduler(core, this.runner);
+      await this.retireHousekeeping();
       await this.listen();
     } catch (error) {
       this.unlock();
@@ -277,7 +278,8 @@ export class Daemon {
     else this.rex.attached(client.scope!, client.rexBlock);
     const after = body.role === "coordinator" ? Number(body.afterSeq ?? this.store.state("coordinator_seq") ?? 0) : body.afterSeq;
     // `build` also says that this supervisor notices updates itself. What a client reports about versions never restarts it.
-    return { version: VERSION, protocol: PROTOCOL, build: this.options.build ?? VERSION, snapshot: this.snapshot(), ...(body.role === "viewer" ? { palette: this.palette() } : {}), missed: after === undefined ? [] : this.store.eventsAfter(Number(after), MISSED) };
+    return { version: VERSION, protocol: PROTOCOL, build: this.options.build ?? VERSION, snapshot: this.snapshot(), ...(body.role === "viewer" ? { palette: this.palette() } : {}), missed: after === undefined ? [] : this.store.eventsAfter(Number(after), MISSED).filter((e) =>
+      e.type !== "decision_requested" || e.payload.source !== "worktree" || this.store.get("SELECT status FROM decisions WHERE id=?", e.payload.id)?.status === "pending") };
   }
   private broadcast(events: DurableEvent[]): void {
     const frames = events.map((event) => JSON.stringify({ v: PROTOCOL, ...event }) + "\n").join("");
@@ -370,7 +372,7 @@ export class Daemon {
       return { repo: repo.root };
     }
     const id = op === "worker_resolve" ? client.threadId! : op === "resolve_task" && b.resolved !== false ? this.store.requireThread(b.threadId).id : null;
-    return id ? { work: await this.worktrees.work(id) } : {};
+    return id && this.store.threadRow(id)?.state !== "resolved" ? { work: await this.worktrees.work(id) } : {};
   }
   private taskFolder(cwd: unknown): string {
     const root = this.store.projectRow().workspace_root;
@@ -690,15 +692,39 @@ export class Daemon {
     store.emit("progress_updated", null, { done, total: items.length });
     return { ...progress, done, inProgress, pending: items.length - done - inProgress };
   }
-  private resolve(thread: Row, resolved: boolean, summary: string | null, by: "worker" | "user" | "coordinator", work: Work | null = null): Row {
+  /** Before accepting connections, retire only unchanged completion prompts from older versions. */
+  private async retireHousekeeping(): Promise<void> {
+    const { store } = this;
+    for (const d of store.pendingDecisions()) {
+      if (d.source !== "worktree" || d.kind !== "question") continue;
+      const t = store.threadRow(d.thread_id)!;
+      const w = worktreeOf(t);
+      if (t.state !== "waiting_user" || w?.status !== "ready" || !w.asked || w.finishing || w.retryMerge ||
+          !d.question.startsWith(`The work is ready on branch ${w.branch}: `) || store.pendingDecisions(t.id).length !== 1) continue;
+      // Older conflict repairs used the same wording. Also leave replies and new work alone.
+      if (store.get("SELECT 1 FROM deliveries WHERE thread_id=? AND (routing_reason='merge needs work' OR status IN ('queued','accepted') OR created_at>?)", t.id, d.created_at) ||
+          store.get("SELECT 1 FROM events WHERE thread_id=? AND type='decision_text_reply' AND json_extract(payload_json,'$.id')=?", t.id, d.id)) continue;
+      try {
+        const work = await this.worktrees.work(t.id);
+        if (!work?.commits || work.head !== w.asked || this.worktrees.problem(t.id, work)) continue;
+        store.tx(() => {
+          this.router.cancelDecision(d.id);
+          this.resolve(t, true, t.summary, "system", work);
+        });
+      } catch (error) { this.log.write(`${t.id} left worktree question open: ${error}`); }
+    }
+  }
+  private resolve(thread: Row, resolved: boolean, summary: string | null, by: "worker" | "user" | "coordinator" | "system", work: Work | null = null): Row {
     const { store } = this;
     const self = by === "worker";
     if (!resolved || thread.state === "resolved") {
-      if (!resolved && !self) this.router.reopen(thread, by);
+      if (!resolved && !self && by !== "system") this.router.reopen(thread, by);
       return { threadId: thread.id, title: thread.title, state: store.threadRow(thread.id)!.state };
     }
-    if (by === "user") {
-      if (store.pendingDecisions(thread.id).length) throw new WireError("BAD_REQUEST", `Answer ${thread.id}'s open questions first`);
+    const tree = worktreeOf(thread);
+    if (tree?.finishing) throw new WireError("BAD_REQUEST", `Wait for ${thread.id}'s worktree action to finish`);
+    if ((tree || by === "user") && store.pendingDecisions(thread.id).length) throw new WireError("BAD_REQUEST", `Answer ${thread.id}'s open questions first`);
+    if (by === "user" || (tree && by === "coordinator")) {
       if (this.runner.isBusy(thread.id) || !["idle", "stopped", "failed", "interrupted"].includes(thread.state))
         throw new WireError("BAD_REQUEST", `Wait for ${thread.id} to finish or stop it first with /stop-task ${thread.id}`);
     }
@@ -707,22 +733,23 @@ export class Daemon {
     if (work) {
       const problem = this.worktrees.problem(thread.id, work);
       if (problem) throw new WireError("BAD_REQUEST", problem);
-      if (work.commits && !self && this.runner.isBusy(thread.id)) throw new WireError("BAD_REQUEST", `${thread.id} is still working. Wait until it is done, or stop it first`);
     }
     if (summary) store.run("UPDATE threads SET summary=? WHERE id=?", summary.slice(0, 400), thread.id);
-    if (work?.commits) {
+    if (work && tree?.retryMerge) {
       const decisionId = this.worktrees.ask(thread.id, work);
       return { threadId: thread.id, title: thread.title, state: "waiting_user", decisionId };
     }
-    if (work) store.after(() => this.worktrees.dropUnused(thread.id));
+    // A branch already integrated outside Projects has zero unique commits but is not unused.
+    const retained = work && (work.commits || work.head !== tree?.base) ? this.worktrees.retain(thread.id) : undefined;
+    if (work && !retained) store.after(() => this.worktrees.dropUnused(thread.id));
     for (const d of store.pendingDecisions(thread.id)) this.router.cancelDecision(d.id);
     store.setThreadState(thread.id, "resolved");
     const wakeAt = Date.now();
     if (self) store.recordWake(thread.id, thread.title, "resolved", summary?.slice(0, 400) ?? null, wakeAt);
-    store.emit("thread_resolved", thread.id, { title: thread.title, summary, by, wakeAt: self ? wakeAt : null });
+    store.emit("thread_resolved", thread.id, { title: thread.title, summary, retained, by, wakeAt: self ? wakeAt : null });
     // A worker that resolved itself finishes its turn first; settling then ends the process.
-    if (!self) store.after(() => { void this.runner.stop(thread.id, "resolved"); });
-    return { threadId: thread.id, title: thread.title, state: "resolved" };
+    if (!self && by !== "system") store.after(() => { void this.runner.stop(thread.id, "resolved"); });
+    return { threadId: thread.id, title: thread.title, state: "resolved", retained };
   }
   /**
    * A path the user typed may be anywhere, because naming it is the permission. A path a model chose must already be inside the project.
