@@ -274,6 +274,7 @@ export default (pi) => pi.registerCommand("recolor", { handler: async (args) => 
                     const lines = v.screen().split("\n");
                     assert.ok(lines.some((l) => l.startsWith("▌  ! T01")) || rows < 12, at);
                     assert.match(lines.at(-1), /^ Enter open.*\? help/, at);
+                    assert.match(lines.at(-1), columns >= 40 ? /q close/ : / q /, at);
                     assert.match(lines.at(-2), /^ ─+$/, at);
                     // The selection covers every line of the item, edge to edge.
                     const block = v.raw().filter((l) => stripVTControlCharacters(l).startsWith("▌"));
@@ -308,6 +309,8 @@ export default (pi) => pi.registerCommand("recolor", { handler: async (args) => 
                         assert.equal(v.raw().length, rows, shown);
                         for (const line of v.raw())
                             assert.ok(visibleWidth(line) <= columns, shown);
+                        assert.match(v.screen().split("\n").at(-1), columns >= 40 ? /q close/ : / q /, shown);
+                        assert.ok(v.inner.helpGroups().find((g) => g.title === "This thread").keys.some(([key]) => key === "q"));
                         if (columns < 40)
                             continue;
                         const lines = v.screen().split("\n");

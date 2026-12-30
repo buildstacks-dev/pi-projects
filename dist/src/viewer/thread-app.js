@@ -246,7 +246,7 @@ export class ThreadApp extends BaseApp {
             keys.push(["o", "open file"]);
         if (this.detail?.jobs.length)
             keys.push(["J", "jobs"]);
-        return [...keys, ["e", this.expanded ? "collapse" : "expand"], ["l", "log"]];
+        return [...keys, ["e", this.expanded ? "collapse" : "expand"], ["l", "log"], ["q", "close"]];
     }
     footerLast(width) {
         const n = this.waitingComments();
@@ -259,7 +259,7 @@ export class ThreadApp extends BaseApp {
     helpGroups() {
         const t = this.thread;
         return [
-            { title: "This thread", keys: [["r", "reply to it, or review the waiting comments"], ["c", "comment on selected text; Enter adds it to the reply draft"], ["a", "answer its question"], ["s", "stop it"], ["D", "resolve it"], ["R", "reopen or run again"], ["o", "open a file it made"], ["J", "its background jobs"], ["l", "open its log"]] },
+            { title: "This thread", keys: [["r", "reply to it, or review the waiting comments"], ["c", "comment on selected text; Enter adds it to the reply draft"], ["a", "answer its question"], ["s", "stop it"], ["D", "resolve it"], ["R", "reopen or run again"], ["o", "open a file it made"], ["J", "its background jobs"], ["l", "open its log"], ["q", "close this pane"]] },
             { title: "View", keys: [["v", "live detail or summary"], ["e", "expand or collapse"], ["< >", "width of live detail, also , . or drag"], ["PgUp", "scroll, also PgDn and the wheel"], ["x", "stop the open job"], ["Esc", "back from a job"]] },
             { title: "Project", keys: [["L", "open all logs"], ["E", "choose the log editor"], ["q", "close this pane, also Ctrl+C"]] },
             this.marks(),
