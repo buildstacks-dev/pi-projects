@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { stripVTControlCharacters } from "node:util";
@@ -457,8 +457,39 @@ test("worker tab: timeline, dialogs in any wording, live detail, jobs and reconn
   } finally { v.app.quit(); await w.reconnect().catch(() => {}); await w.close(); }
 });
 
+test("a records a typed answer; Ignore dismisses only its question and Esc leaves both alone", async () => {
+  const w = await world((ask) => {
+    if (ask.lastRole === "tool") return done;
+    if (ask.last.includes("<decision-answer")) return call("no_reply_needed", { reason: "seen" });
+    return call("request_decision", { question: ask.last.includes("<direct-message") ? "Second question?" : "First question?" });
+  });
+  const id = await w.start("Review");
+  const overview = open(w), tab = open(w, id);
+  try {
+    await tab.shows(/! Needs you +a answer/);
+    tab.terminal.type("r", ..."Ask another", ENTER);
+    await overview.shows(/! Needs you +2/);
+    await w.state(id, "waiting_user");
+    overview.terminal.type("a");
+    await overview.shows(/2 Ignore/);
+    overview.terminal.type(ESC);
+    assert.equal((await w.snapshot()).decisions.length, 2);
+    await assert.rejects(w.client.request("answer_decision", { decisionId: "DEC001", outcome: "ignored", answer: "yes" }), { code: "BAD_REQUEST" });
+    overview.terminal.type("a", "2");
+    await until("ignored delivery", () => w.asks.some((a) => a.last.includes('outcome="ignored"') && a.last.includes("No permission was granted")));
+    await overview.shows(/! Needs you +1/);
+    await until("one remaining question", () => tab.screen().match(/! Needs you +a answer/g)?.length === 1);
+    assert.equal(tab.terminal.status.state, "blocked");
+    tab.terminal.type("a", "1", ..."Later", ENTER);
+    await until("typed decision answer", () => w.asks.some((a) => a.last.includes('outcome="answered"') && a.last.includes("Later")));
+    await w.state(id, "idle");
+    await until("both panes clear", () => [overview, tab].every((v) => v.terminal.status.state === "clear" && !/needs you/i.test(v.screen())));
+    assert.equal((await w.snapshot()).decisions.length, 0);
+  } finally { overview.app.quit(); tab.app.quit(); await w.close(); }
+});
+
 test("a yes/no dialog can be answered with a key or left to the coordinator", async () => {
-  const w = await world((ask) => (ask.last.includes("Posted") ? done : ask.lastRole === "tool" ? call("post_update", { text: ask.last }) : ask.turn === 0 ? call("bash", { command: "echo hi" }) : done), {
+  const w = await world((ask) => (ask.last.includes("Posted") ? done : ask.lastRole === "tool" ? call("post_update", { text: ask.last }) : ask.turn === 0 ? call("bash", { command: ask.thread === "T02" ? "touch forbidden" : "echo hi" }) : done), {
     trusted: true,
     setup: ({ workspace }) => {
       mkdirSync(path.join(workspace, ".pi", "extensions"), { recursive: true });
@@ -477,6 +508,16 @@ test("a yes/no dialog can be answered with a key or left to the coordinator", as
     assert.equal((await w.snapshot()).decisions.length, 1, "words are never read as approval by the program itself");
     v.terminal.type("a", "1");
     await w.state(id, "idle");
+    const other = await w.start("Ignore permission");
+    const tab = open(w, other);
+    try {
+      await tab.shows(/! Permission +a answer/);
+      tab.terminal.type("a", "4");
+      await until("ignored permission", () => w.asks.some((a) => a.thread === other && a.last.includes('outcome="ignored"')));
+      await until("permission cleared", () => tab.terminal.status.state === "clear");
+      await w.state(other, "idle");
+      assert.equal(existsSync(path.join(w.workspace, "forbidden")), false);
+    } finally { tab.app.quit(); }
   } finally { v.app.quit(); await w.close(); }
 });
 
@@ -871,10 +912,13 @@ test("thread tab: several comments wait in the reply draft, can be edited, and s
     await v.shows(/comment on selected text/);
     v.terminal.type(ESC);
     await v.shows(/r review 2 comments/);
-    v.terminal.resize(24);
-    await until("the narrow footer", () => /r review 2 comments/.test(v.screen().split("\n").at(-1)!));
-    v.terminal.resize(18);
-    await until("the narrow footer keeps the key and number", () => /r review 2/.test(v.screen().split("\n").at(-1)!));
+    for (const columns of [30, 24, 21, 18, 16]) {
+      v.terminal.resize(columns);
+      await until(`close and review at ${columns} columns`, () => {
+        const footer = v.screen().split("\n").at(-1)!;
+        return footer.length <= columns && /\bq\b/.test(footer) && (columns >= 24 ? /r review 2 comments/ : /r review 2/).test(footer);
+      });
+    }
     v.terminal.resize(70);
     await v.shows(/r review 2 comments/);
     // One Enter sends one message in the order the comments were added.

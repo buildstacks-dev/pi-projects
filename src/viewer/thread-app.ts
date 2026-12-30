@@ -206,19 +206,19 @@ export class ThreadApp extends BaseApp {
     keys.push(...this.stateKeys(this.thread, "s"), ["v", this.detailed ? "summary" : "live detail"]);
     if (this.detail?.artifacts.length) keys.push(["o", "open file"]);
     if (this.detail?.jobs.length) keys.push(["J", "jobs"]);
-    return [...keys, ["e", this.expanded ? "collapse" : "expand"], ["l", "log"]];
+    return [...keys, ["e", this.expanded ? "collapse" : "expand"], ["l", "log"], ["q", "close"]];
   }
   protected override footerLast(width: number): Hint | undefined {
     const n = this.waitingComments();
     if (!n) return undefined;
     const full = `review ${n} comment${n === 1 ? "" : "s"}`, short = `review ${n}`;
-    // Keep at least the key and the number when the pane is too narrow for the sentence.
-    return ["r", width >= full.length + 2 ? full : width >= short.length + 2 ? short : `${n}`];
+    // Reserve room for both key prefixes ("q r ") even when the sentence is too wide.
+    return ["r", width >= full.length + 4 ? full : width >= short.length + 4 ? short : `${n}`];
   }
   protected helpGroups(): HelpGroup[] {
     const t = this.thread;
     return [
-      { title: "This thread", keys: [["r", "reply to it, or review the waiting comments"], ["c", "comment on selected text; Enter adds it to the reply draft"], ["a", "answer its question"], ["s", "stop it"], ["D", "resolve it"], ["R", "reopen or run again"], ["o", "open a file it made"], ["J", "its background jobs"], ["l", "open its log"]] },
+      { title: "This thread", keys: [["r", "reply to it, or review the waiting comments"], ["c", "comment on selected text; Enter adds it to the reply draft"], ["a", "answer its question"], ["s", "stop it"], ["D", "resolve it"], ["R", "reopen or run again"], ["o", "open a file it made"], ["J", "its background jobs"], ["l", "open its log"], ["q", "close this pane"]] },
       { title: "View", keys: [["v", "live detail or summary"], ["e", "expand or collapse"], ["< >", "width of live detail, also , . or drag"], ["PgUp", "scroll, also PgDn and the wheel"], ["x", "stop the open job"], ["Esc", "back from a job"]] },
       { title: "Project", keys: [["L", "open all logs"], ["E", "choose the log editor"], ["q", "close this pane, also Ctrl+C"]] },
       this.marks(),

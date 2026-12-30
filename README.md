@@ -47,11 +47,11 @@ After you quit Pi, start `pi` in the folder and type `/project open`: the last c
 
 ## The panes
 
-The Overview lists what needs you first, then threads to retry, working, queued and idle ones, recent files and resolved threads. The bottom line shows the main keys for what is selected; `?` shows all of them, what the marks mean and the project's default model. `Esc` goes back.
+The Overview lists what needs you first, then threads to retry, working, queued and idle ones, recent files and resolved threads. The bottom line shows the main keys for what is selected; `?` shows all of them, what the marks mean and the project's default model. `Esc` goes back. `q` closes the current pane without stopping the thread.
 
 In a thread's tab, select text with the mouse to copy it, then press `c` to comment on it. `Enter` in the comment box adds the quoted lines and your comment to that thread's reply draft and goes back to the thread, so you can comment on as many passages as you like. The bottom line shows how many comments are waiting. Press `r` to open the reply box with the whole draft in the order you added them, edit or delete anything, and press `Enter` once to send it all; nothing is sent before that. `Esc` in the comment box changes nothing.
 
-In project chat, while a project is open, select text with the mouse and press `Ctrl+\` to comment on it. `Enter` in the comment box adds the quoted lines (`> `) and your comment to the end of Pi's input box, keeping what is already there, and sends nothing. Repeat for as many passages as you like, then press `Enter` in Pi's input box to send them together; `Esc` in the comment box changes nothing. It works while the coordinator is answering, uses the same quote format as a thread tab, and replaces no Pi shortcut. Without a selection it says `Select text first`. It needs Pi's fullscreen mode and a readable local clipboard, so over SSH or without a display it says so in one line; without an open project it does nothing.
+In project chat, select text with the mouse and press `Ctrl+\` to comment on it. Look just above Pi's input box for the shortcut (in a narrow window, select text first). Plain `c` types a letter there. `Enter` in the comment box adds the quoted lines (`> `) and your comment to the end of Pi's input box, keeping what is already there, and sends nothing. Repeat for as many passages as you like, then press `Enter` in Pi's input box to send them together; `Esc` in the comment box changes nothing. It works while the coordinator is answering, uses the same quote format as a thread tab, and replaces no Pi shortcut. Without a selection it says `Select text first`. It needs Pi's fullscreen mode and a readable local clipboard, so over SSH or without a display it says so in one line; without an open project it does nothing.
 
 The panes use the colors of the theme Pi is showing, and follow it while they are open: a change in `/settings`, a light/dark switch, or an edit to your active custom theme. If Pi's colors are not available, the panes use your terminal's own.
 
@@ -60,6 +60,8 @@ The panes use the colors of the theme Pi is showing, and follow it while they ar
 The coordinator can keep a short top-level list (pending, in progress, done) for the project with `update_progress`. It appears at the top of the Overview pane, separate from each thread's own checklist, and an item can name the thread it belongs to. It is saved with the project, so it survives reloads and restarts, and the block is hidden when there are no items. In narrow or short panes its text wraps and it shows only as many lines as fit while leaving room for the thread list.
 
 ## Manage a thread
+
+Press `a` in Overview or a thread tab to answer a question. **Ignore** dismisses just that question without granting permission or changing a worktree. `Esc` leaves it open. **Needs you** clears when the last answer is recorded. For a follow-up that should leave the question open, use `r` instead.
 
 | Action | Chat | Overview | Thread tab |
 | --- | --- | --- | --- |

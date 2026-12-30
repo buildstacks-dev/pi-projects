@@ -308,7 +308,7 @@ export class OverviewApp extends BaseApp {
     if (this.view === "memory") return [["Enter", "open"], ...browse];
     if (!thread) return [["+", "new thread"], ...browse];
     const asks = this.snapshot!.decisions.some((d) => d.threadId === thread.id);
-    return [["Enter", narrow ? "open" : "open tab"], ...(asks ? [["a", "answer"] as Hint] : []), ["r", "reply"], ...this.stateKeys(thread, "x"), ...browse, ["+", "new thread"]];
+    return [["Enter", narrow ? "open" : "open tab"], ...(asks ? [["a", "answer"] as Hint] : []), ["r", "reply"], ...this.stateKeys(thread, "x"), ...browse, ["+", "new thread"], ["q", "close"]];
   }
   protected helpGroups(): HelpGroup[] {
     const project = this.snapshot?.project;

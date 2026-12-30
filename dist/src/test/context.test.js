@@ -9,6 +9,7 @@ import { getCurrentSystemPrompt, getCurrentTools, normalizeContext } from "@eare
 import { stream as anthropic } from "@earendil-works/pi-ai/api/anthropic-messages";
 import { stream as responses } from "@earendil-works/pi-ai/api/openai-responses";
 import { convertToLlm, SessionManager } from "@earendil-works/pi-coding-agent";
+import { pendingCard } from "../../extensions/projects.js";
 import { COORDINATOR_POLICY, stateSection } from "../../extensions/policy.js";
 import { MEMORY, memorySection, projectUpdates, sectionChange, STATE } from "../../extensions/project-context.js";
 import { projectPaths } from "../config/paths.js";
@@ -44,6 +45,14 @@ const snapshot = (extra = {}, id = "P-aaaa0001") => ({
 const decision = (id, question) => ({
     id, threadId: "T01", source: "tool", method: null, kind: "question", question, options: [{ id: "a", label: "Ship" }, { id: "b", label: "Wait" }], allowFreeform: true,
     status: "pending", outcome: null, answer: null, createdAt: 0,
+});
+test("a saved coordinator question card says needs you only while that question is open", () => {
+    const card = { projectId: "P-aaaa0001", decisionId: "DEC001" };
+    const decisions = [decision("DEC001", "Ship?")];
+    assert.ok(pendingCard(card, snapshot({ decisions })));
+    assert.ok(!pendingCard(card, snapshot()));
+    assert.ok(!pendingCard(card, snapshot({ decisions }, "P-bbbb0002")));
+    assert.ok(!pendingCard(card, undefined));
 });
 const notes = (id, ...lines) => memorySection(`/data/${id}/memory`, lines.join("\n"));
 /** Records a session the way Pi does: each run adds a patch of what changed, then a user and an assistant message. */

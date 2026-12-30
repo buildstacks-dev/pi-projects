@@ -13,6 +13,21 @@ const call = (name: string, args: unknown = {}): Say => ({ tools: [{ name, args 
 const code = (expected: string) => (error: any) => { assert.equal(error.code, expected, error.message); return true; };
 
 describe("supervisor", { concurrency: 5 }, () => {
+test("restart repairs a stale waiting thread without dismissing real questions", async () => {
+  const w = await world((ask) => ask.lastRole === "tool" ? done : call("request_decision", { question: "Which file?" }));
+  try {
+    const stale = await w.start("Old"), waiting = await w.start("Current");
+    await w.state(stale, "waiting_user"); await w.state(waiting, "waiting_user");
+    await until("both settled", () => !w.store((s) => s.get("SELECT 1 FROM runs WHERE status IN ('starting','running')")));
+    await w.client.request("shutdown", { stopJobs: true });
+    await until("shutdown", () => !w.supervisorPid());
+    w.store((s) => s.run("UPDATE decisions SET status='answered' WHERE thread_id=?", stale));
+    await w.reconnect();
+    await w.state(stale, "idle"); await w.state(waiting, "waiting_user");
+    assert.deepEqual((await w.snapshot()).decisions.map((d) => d.threadId), [waiting]);
+  } finally { await w.close(); }
+});
+
 test("platform checks", async () => {
   const { checkPlatform } = await import(new URL("../../../scripts/check-platform.mjs", import.meta.url).href);
   assert.match(await checkPlatform({ platform: "win32", version: "22.19.0" }), /macOS and Linux only/);
