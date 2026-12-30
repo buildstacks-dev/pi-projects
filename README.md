@@ -70,7 +70,7 @@ Press `a` in Overview or a thread tab to answer a question. **Ignore** dismisses
 | Stop a run | `/stop-task T12` | `x` | `s` |
 | Retry after a stop, failure or interruption | `/retry T12` | `R` | `R` |
 
-Select the thread first in Overview. Stopping leaves background jobs running unless you use `/stop-task T12 --jobs`. Before resolving, answer open questions and wait for runs and jobs to finish or stop them. If the thread has worktree commits, you still choose what to do with them.
+Select the thread first in Overview. Stopping leaves background jobs running unless you use `/stop-task T12 --jobs`. Before resolving, answer open questions and wait for runs and jobs to finish or stop them. Resolving keeps committed work in the thread's worktree and lets dependent threads start. It doesn't merge those commits into the shared folder.
 
 The coordinator sees your resolve and reopen actions in chat on its next turn. Neither action starts a model turn. An idle thread can have delivered a report without being resolved.
 
@@ -88,7 +88,7 @@ Changes to the note list and project state reach the model as short updates wher
 
 ## Separate work with worktrees
 
-Threads share the project's files. To give one its own copy, ask for it ("do this in a worktree") or use `/newtask --worktree <brief>`. The thread works on its own branch, and at the end you choose to merge, keep or discard it. `/worktree T03` asks again at any time. Nothing is merged without your yes, and nothing is pushed.
+Threads share the project's files. To give one its own copy, ask for it ("do this in a worktree") or use `/newtask --worktree <brief>`. When the thread resolves, its committed branch and folder stay in place without a question. The completion report shows the branch and path. Use `/worktree T03` later to merge, keep or discard it. Nothing is merged or discarded without your choice, and nothing is pushed. A failed merge can still ask for your attention.
 
 - It starts from your last commit. If you have uncommitted changes, you are told which files it will not see.
 - `.env` files are copied, and so are ignored files you list in a `.worktreeinclude` file. `node_modules` is copied where the disk can do that without using space, as on a Mac. The thread installs whatever else it needs.

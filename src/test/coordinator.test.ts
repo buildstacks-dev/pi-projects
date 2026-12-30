@@ -147,8 +147,17 @@ test("user resolve and reopen notices reach the coordinator on its next turn wit
 });
 
 test("finished and self-resolved threads wake the coordinator once per batch", async () => {
-  const w = await world((ask) => {
+  // Worker startup can outlast the batch window. Release the first three replies together.
+  const ready = new Set<string>();
+  let release!: () => void;
+  const batch = new Promise<void>((resolve) => { release = resolve; });
+  const w = await world(async (ask) => {
     if (ask.thread === "coordinator") return done;
+    if (ask.turn === 0 && ready.size < 3) {
+      ready.add(ask.thread);
+      if (ready.size === 3) release();
+      await batch;
+    }
     if (ask.last.includes("Self resolve") || ask.last.includes("Resolve later")) return call("resolve_self", { summary: "Checked and resolved" });
     return worker(ask);
   });
@@ -178,7 +187,7 @@ test("finished and self-resolved threads wake the coordinator once per batch", a
     await until("the single-resolve wake turn", () => turns() > afterBatch, 15_000);
     const single = w.asks.filter((a) => a.thread === "coordinator").at(-1)!;
     assert.match(single.all, /\[T04 · Resolve later\] resolved itself: Checked and resolved/);
-  } finally { await host.close(); await w.close(); }
+  } finally { release(); await host.close(); await w.close(); }
 });
 
 test("a finished wake is dropped if the thread is resolved or starts another run before the timer fires", async () => {

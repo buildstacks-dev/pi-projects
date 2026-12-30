@@ -30,11 +30,17 @@ const question = async (w: World, id: string) => { await w.state(id, "waiting_us
 const choose = async (w: World, id: string, action: string) => w.client.request("finish_worktree", { threadId: id, action, userMessageId: await w.ask(`${action} ${id}`) });
 
 describe("worktrees", { concurrency: 5 }, () => {
-test("ignoring a finished worktree question leaves the branch untouched and clears waiting", async () => {
+test("ignoring a failed worktree merge leaves the branch untouched and clears waiting", async () => {
   const w = await world(works("echo two > a.txt && git commit -qam change"), { setup: ({ workspace }) => repo(workspace) });
   try {
     const id = await w.start("Finished", { worktree: true });
+    await w.state(id, "resolved");
+    await until("rest", async () => !(await w.thread(id)).thread.runStartedAt);
+    put(path.join(w.workspace, "a.txt"), "unsaved\n");
+    await choose(w, id, "merge");
     const q = await question(w, id);
+    assert.match(q.question, /Not merged\..*not committed.*a\.txt/);
+    git(w.workspace, "checkout", "-q", "a.txt");
     const tree = await view(w, id);
     await until("asking turn finished", () => !w.store((s) => s.get("SELECT 1 FROM runs WHERE status IN ('starting','running')")));
     const viewer = await w.reconnect({ role: "viewer" });
@@ -49,22 +55,40 @@ test("ignoring a finished worktree question leaves the branch untouched and clea
   } finally { await w.close(); }
 });
 
-test("user resolution checks worktree edits and waits for an explicit choice", async () => {
+test("user resolution checks worktree edits, keeps commits and releases dependents without a choice", async () => {
   const w = await world((ask) => ask.lastRole === "user" ? call("post_update", { text: "Ready" }) : done, { setup: ({ workspace }) => repo(workspace) });
   try {
     const id = await w.start("Review", { worktree: true });
     await w.state(id, "idle");
+    const child = await w.start("Dependent", { dependsOn: [id] });
+    await w.state(child, "queued");
     const folder = (await view(w, id)).path;
     put(path.join(folder, "a.txt"), "changed\n");
     const resolve = () => w.client.request("resolve_task", { threadId: id, userInitiated: true, resolved: true });
     await assert.rejects(resolve(), /not committed/);
     git(folder, "commit", "-qam", "change");
+    git(folder, "switch", "--detach");
+    await assert.rejects(resolve(), /not on pi-t01-review/);
+    git(folder, "switch", "pi-t01-review");
     const result = await resolve();
-    assert.equal(result.decisionId, (await question(w, id)).id);
-    assert.equal(read(w.workspace, "a.txt"), "one\n");
-    await choose(w, id, "keep");
+    assert.equal(result.state, "resolved");
+    assert.match(result.retained, /\/worktree T01/);
+    await w.state(child, "idle");
+    assert.equal((await resolve()).state, "resolved");
+    await w.client.request("resolve_task", { threadId: id, resolved: false });
+    await w.state(id, "idle");
+    // Already integrated by the user outside Projects is not the same as unused.
+    git(w.workspace, "merge", "--ff-only", "pi-t01-review");
+    await w.client.request("resolve_task", { threadId: id });
     await w.state(id, "resolved");
-    assert.ok(w.events.some((e) => e.type === "worktree_finished" && e.payload.by === "user" && e.payload.resolved));
+    assert.equal((await view(w, id)).status, "kept");
+    assert.equal(read(w.workspace, "a.txt"), "changed\n");
+    assert.equal(read(folder, "a.txt"), "changed\n");
+    git(w.workspace, "worktree", "remove", folder);
+    assert.equal((await resolve()).state, "resolved");
+    await w.client.request("resolve_task", { threadId: id, resolved: false });
+    await assert.rejects(resolve(), /missing worktree/);
+    assert.ok(!w.events.some((e) => ["decision_requested", "decision_answered", "worktree_finished"].includes(e.type)));
   } finally { await w.close(); }
 });
 
@@ -93,7 +117,8 @@ test("a thread works on its own branch, and nothing changes in the folder until 
   const w = await world(works("pwd > where.txt; cat .env > seen.txt; echo two > a.txt; git add -A; git commit -qm change"), { setup: ({ workspace }) => { repo(workspace); put(path.join(workspace, "b.txt"), "mine\n"); } });
   try {
     const id = await w.start("Change A", { worktree: true });
-    const q = await question(w, id);
+    await w.state(id, "resolved");
+    assert.deepEqual((await w.snapshot()).decisions, []);
     const { branch, path: folder } = await view(w, id);
     assert.equal(branch, "pi-t01-change-a");
     assert.equal(realpathSync(folder), realpathSync(path.join(w.projectsRoot, w.projectId, "worktrees", "T01")));
@@ -104,16 +129,9 @@ test("a thread works on its own branch, and nothing changes in the folder until 
     assert.match(w.asks[0]!.system, /Copied from the user's folder because Git ignores them: .*\.env/);
     assert.match(w.asks[0]!.system, /not here: .*dist\//);
     assert.equal(read(w.workspace, "a.txt"), "one\n");
-    assert.deepEqual([q.source, q.options!.map((o) => o.label)], ["worktree", ["Merge into main", "Keep for later", "Discard"]]);
-    assert.match(q.question, /branch pi-t01-change-a: 1 commit, 3 files changed \(\+3 −1\)\. Changed a\./);
-
-    const answer = async (text: string, value: string) => w.client.request("answer_decision", { decisionId: q.id, userMessageId: await w.ask(text), outcome: "answered", answer: value });
-    await assert.rejects(answer("looks nice", "Merge into main"), { code: "NEEDS_CONFIRM" });
-    await assert.rejects(answer("looks nice", "Discard"), { code: "NEEDS_CONFIRM" });
-    await assert.rejects(answer("rename it first", "rename it"), /Merge, Keep or Discard/);
-    assert.equal(read(w.workspace, "a.txt"), "one\n");
-    await answer("merge T01", "Merge into main");
-    await w.state(id, "resolved");
+    await until("rest", async () => !(await w.thread(id)).thread.runStartedAt);
+    await choose(w, id, "merge");
+    await until("merged", async () => (await view(w, id)).status === "merged");
     assert.equal(read(w.workspace, "a.txt"), "two\n");
     assert.equal(read(w.workspace, "b.txt"), "mine\n", "the user's uncommitted edit is untouched");
     assert.equal((await view(w, id)).status, "merged");
@@ -130,17 +148,22 @@ test("a conflict goes back to the thread, and the user is asked again", async ()
   }, { setup: ({ workspace }) => repo(workspace) });
   try {
     const id = await w.start("Conflict", { worktree: true });
-    const first = await question(w, id);
+    await w.state(id, "resolved");
     await until("rest", async () => !(await w.thread(id)).thread.runStartedAt);
     put(path.join(w.workspace, "a.txt"), "ours\n"); git(w.workspace, "commit", "-qam", "ours");
     await choose(w, id, "merge");
-    const second = await until("the second question", async () => (await w.snapshot()).decisions.find((d) => d.id !== first.id));
+    const second = await question(w, id);
     assert.equal(read(w.workspace, "a.txt"), "ours\n");
     assert.equal(git(w.workspace, "status", "--porcelain"), "", "no conflict in the user's folder");
     assert.ok(w.asks.some((a) => /both sides edited: a\.txt/.test(a.last)));
-    assert.match(second.question, /2 commits/);
+    assert.match(second.question, /branch pi-t01-conflict: 2 commits.*Changed a\./);
+    assert.deepEqual([second.source, second.options!.map((o) => o.label)], ["worktree", ["Merge into main", "Keep for later", "Discard"]]);
     await until("rest", async () => !(await w.thread(id)).thread.runStartedAt);
-    await choose(w, id, "merge");
+    const answer = async (text: string, value: string) => w.client.request("answer_decision", { decisionId: second.id, userMessageId: await w.ask(text), outcome: "answered", answer: value });
+    await assert.rejects(answer("looks nice", "Merge into main"), { code: "NEEDS_CONFIRM" });
+    await assert.rejects(answer("looks nice", "Discard"), { code: "NEEDS_CONFIRM" });
+    await assert.rejects(answer("rename it first", "rename it"), /Merge, Keep or Discard/);
+    await answer("merge T01", "Merge into main");
     await w.state(id, "resolved");
     assert.equal(read(w.workspace, "a.txt"), "both\n");
   } finally { await w.close(); }
@@ -150,11 +173,12 @@ test("a merge that would overwrite uncommitted work, or land on another branch, 
   const w = await world(works("echo two > a.txt; git commit -qam two"), { setup: ({ workspace }) => repo(workspace) });
   try {
     const id = await w.start("Overlap", { worktree: true });
-    const q = await question(w, id);
+    await w.state(id, "resolved");
     await until("rest", async () => !(await w.thread(id)).thread.runStartedAt);
     put(path.join(w.workspace, "a.txt"), "unsaved\n");
     await choose(w, id, "merge");
-    const again = await until("the reason", async () => (await w.snapshot()).decisions.find((d) => d.id !== q.id));
+    const again = await question(w, id);
+    await assert.rejects(w.client.request("resolve_task", { threadId: id }), /open questions/);
     assert.match(again.question, /Not merged\..*not committed.*a\.txt/);
     assert.equal(read(w.workspace, "a.txt"), "unsaved\n");
     git(w.workspace, "checkout", "-q", "a.txt"); git(w.workspace, "checkout", "-q", "-b", "other");
@@ -175,10 +199,10 @@ test("keep leaves the branch for later, discard can be undone by commit ID, and 
   }, { setup: ({ workspace }) => repo(workspace) });
   try {
     const id = await w.start("Keep", { worktree: true });
-    await question(w, id);
+    await w.state(id, "resolved");
     await until("rest", async () => !(await w.thread(id)).thread.runStartedAt);
     await choose(w, id, "keep");
-    await w.state(id, "resolved");
+    await until("explicit keep", () => w.events.some((e) => e.type === "worktree_finished" && e.payload.by === "user" && e.payload.resolved));
     const kept = await view(w, id);
     assert.equal(kept.status, "kept");
     assert.ok(existsSync(kept.path) && branches(w.workspace).includes(kept.branch));
@@ -201,29 +225,97 @@ test("uncommitted work must be committed first, and a thread that changed nothin
     if (ask.all.includes("Brief for Nothing")) return ask.lastRole === "user" ? call("resolve_self", { summary: "Nothing to do." }) : done;
     if (ask.lastRole === "user") return call("bash", { command: "echo two > a.txt" });
     if (/not committed: a\.txt/.test(ask.last)) return call("bash", { command: "git commit -qam two" });
-    return ask.last.includes("being asked") ? done : call("resolve_self", { summary: "Done." });
+    return ask.last.includes("resolved.") ? done : call("resolve_self", { summary: "Done." });
   }, { setup: ({ workspace }) => repo(workspace) });
   try {
     const dirty = await w.start("Dirty", { worktree: true }), nothing = await w.start("Nothing", { worktree: true });
-    assert.match((await question(w, dirty)).question, /1 commit/);
+    await w.state(dirty, "resolved");
+    assert.equal((await view(w, dirty)).status, "kept");
     await w.state(nothing, "resolved");
     await until("the cleanup", async () => (await view(w, nothing)).status === "unused");
     assert.deepEqual(branches(w.workspace), ["main", "pi-t01-dirty"]);
   } finally { await w.close(); }
 });
 
-test("a restart keeps the question, and finishes a merge the user already chose", async () => {
+test("restart cancels only unchanged legacy housekeeping without recording an answer", async () => {
+  const w = await world(works("echo two > a.txt; git commit -qam two"), { setup: ({ workspace }) => repo(workspace) });
+  try {
+    const ids = await Promise.all(["Clean", "Dirty", "Changed", "Blocked", "Failed merge"].map((name) => w.start(name, { worktree: true })));
+    await Promise.all(ids.map((id) => w.state(id, "resolved")));
+    await until("rest", () => !w.store((s) => s.get("SELECT 1 FROM runs WHERE status IN ('starting','running')")));
+    const trees = await Promise.all(ids.map((id) => view(w, id)));
+    await w.client.request("shutdown", {});
+    await until("shutdown", () => !w.supervisorPid());
+    w.store((s) => s.tx(() => {
+      ids.forEach((id, i) => {
+        const tree = trees[i]!;
+        const old = { ...JSON.parse(s.threadRow(id)!.worktree_json), status: "ready", asked: git(tree.path, "rev-parse", "HEAD") };
+        s.run("UPDATE threads SET worktree_json=? WHERE id=?", JSON.stringify(old), id);
+        s.setThreadState(id, "waiting_user");
+        const question = i === 4 ? "Not merged. Check the target." : `The work is ready on branch ${tree.branch}: 1 commit, 1 file changed (+1 −1). Changed a.\nWhat should happen with it?`;
+        s.run("INSERT INTO decisions(id, project_id, thread_id, source, kind, question, status, created_at) VALUES(?,?,?,'worktree','question',?,'pending',?)", `old${i}`, w.projectId, id, question, Date.now());
+      });
+      s.run("INSERT INTO decisions(id, project_id, thread_id, source, kind, question, status, created_at) VALUES('real',?,?,'tool','question','Ship it?','pending',?)", w.projectId, ids[3]!, Date.now());
+    }));
+    put(path.join(trees[1]!.path, "a.txt"), "dirty\n");
+    git(trees[2]!.path, "commit", "--allow-empty", "-qm", "new work");
+    await w.reconnect();
+    await w.state(ids[0]!, "resolved");
+    assert.equal((await view(w, ids[0]!)).status, "kept");
+    assert.equal(read(trees[0]!.path, "a.txt"), "two\n");
+    assert.equal(read(w.workspace, "a.txt"), "one\n");
+    const row = w.store((s) => s.get("SELECT * FROM decisions WHERE id='old0'"))!;
+    assert.deepEqual([row.status, row.outcome, row.answer_json, row.interpreted_by, row.answer_message_id], ["cancelled", null, null, null, null]);
+    assert.deepEqual((await w.snapshot()).decisions.map((d) => d.id), ["old1", "old2", "old3", "old4", "real"]);
+    await assert.rejects(w.client.request("resolve_task", { threadId: ids[3] }), /open questions/);
+  } finally { await w.close(); }
+});
+
+test("an upgrade during a legacy merge repair still asks before merging, but only once", async () => {
+  const w = await world((ask) => {
+    if (ask.last.includes("merge-needs-work")) return call("bash", { command: "git merge main; echo both > a.txt; git add -A; git commit -qm resolved" });
+    if (ask.all.includes("merge-needs-work")) return done;
+    return works("echo theirs > a.txt; git commit -qam theirs")(ask);
+  }, { setup: ({ workspace }) => repo(workspace) });
+  try {
+    const id = await w.start("Upgrade", { worktree: true });
+    await w.state(id, "resolved");
+    await until("rest", async () => !(await w.thread(id)).thread.runStartedAt);
+    put(path.join(w.workspace, "a.txt"), "ours\n"); git(w.workspace, "commit", "-qam", "ours");
+    await choose(w, id, "merge");
+    await until("repair", async () => read((await view(w, id)).path, "a.txt") === "both\n");
+    await w.state(id, "idle");
+    await w.client.request("shutdown", {});
+    await until("shutdown", () => !w.supervisorPid());
+    w.store((s) => s.tx(() => s.run("UPDATE threads SET worktree_json=json_remove(worktree_json,'$.retryMerge') WHERE id=?", id)));
+    await w.reconnect();
+    await w.client.request("resolve_task", { threadId: id });
+    assert.match((await question(w, id)).question, /Merge needs confirmation/);
+    assert.equal(read(w.workspace, "a.txt"), "ours\n");
+    await choose(w, id, "keep");
+    await w.state(id, "resolved");
+    await w.client.request("resolve_task", { threadId: id, resolved: false });
+    await w.client.request("shutdown", {});
+    await until("shutdown", () => !w.supervisorPid());
+    await w.reconnect();
+    await w.client.request("resolve_task", { threadId: id });
+    await w.state(id, "resolved");
+    assert.deepEqual((await w.snapshot()).decisions, []);
+  } finally { await w.close(); }
+});
+
+test("a restart finishes a merge the user already chose", async () => {
   const w = await world(works("echo two > a.txt; git commit -qam two"), { setup: ({ workspace }) => repo(workspace) });
   try {
     const id = await w.start("Crash", { worktree: true });
-    await question(w, id);
+    await w.state(id, "resolved");
     await until("rest", async () => !(await w.thread(id)).thread.runStartedAt);
     process.kill(w.supervisorPid(), "SIGKILL");
     await until("the crash", () => { try { process.kill(w.supervisorPid(), 0); return false; } catch { return true; } });
     // As if it had crashed right after the user chose.
     w.store((s) => { const t = JSON.parse(s.threadRow(id)!.worktree_json); s.tx(() => s.run("UPDATE threads SET worktree_json=? WHERE id=?", JSON.stringify({ ...t, finishing: "merge" }), id)); });
     await w.reconnect();
-    await w.state(id, "resolved");
+    await until("resumed merge", async () => (await view(w, id)).status === "merged");
     assert.equal(read(w.workspace, "a.txt"), "two\n");
   } finally { await w.close(); }
 });
@@ -246,7 +338,8 @@ test("asking in chat: uncommitted files are named, Git is set up only with a yes
     yes = true;
     await host.say("worktree please, again: worktree please");
     assert.equal(git(w.workspace, "ls-files"), "a.txt");
-    await question(w, "T01");
+    await w.state("T01", "resolved");
+    await until("retention report", async () => (await host.entries("pi-projects-report")).some((e) => e.data.kind === "resolved" && /Kept pi-t01-change-a.*\/worktree T01/.test(e.data.body)));
     assert.equal(read((await view(w, "T01")).path, ".env"), "KEY=1\n");
     put(path.join(w.workspace, "new.txt"), "x");
     yes = false;
@@ -255,7 +348,7 @@ test("asking in chat: uncommitted files are named, Git is set up only with a yes
     assert.equal((await w.snapshot()).threads.length, 1);
     yes = true;
     await host.send("/worktree T01 merge");
-    await w.state("T01", "resolved");
+    await until("explicit merge", async () => (await view(w, "T01")).status === "merged");
     assert.equal(read(w.workspace, "a.txt"), "two\n");
     await until("the report", async () => (await host.entries("pi-projects-report")).some((e) => e.data.kind === "resolved" && /Merged into main/.test(e.data.body)));
   } finally { await host.close(); await w.close(); }

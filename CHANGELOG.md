@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Completed threads keep committed worktrees without a “Needs you” question. The report shows the branch and folder. Use `/worktree T12` to merge or discard later. Safe, unchanged cleanup questions from older projects are retired without recording an answer.
+
 - Answering with `a` clears Needs you when the last question closes. Ignore dismisses a question without approval, including permission and worktree prompts. Restarting also clears stale waiting states from earlier versions.
 
 - Fullscreen project chat shows `Ctrl+\` above Pi’s input box for commenting on selected text.

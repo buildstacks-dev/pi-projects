@@ -158,9 +158,19 @@ describe("coordinator", { concurrency: 5 }, () => {
         }
     });
     test("finished and self-resolved threads wake the coordinator once per batch", async () => {
-        const w = await world((ask) => {
+        // Worker startup can outlast the batch window. Release the first three replies together.
+        const ready = new Set();
+        let release;
+        const batch = new Promise((resolve) => { release = resolve; });
+        const w = await world(async (ask) => {
             if (ask.thread === "coordinator")
                 return done;
+            if (ask.turn === 0 && ready.size < 3) {
+                ready.add(ask.thread);
+                if (ready.size === 3)
+                    release();
+                await batch;
+            }
             if (ask.last.includes("Self resolve") || ask.last.includes("Resolve later"))
                 return call("resolve_self", { summary: "Checked and resolved" });
             return worker(ask);
@@ -193,6 +203,7 @@ describe("coordinator", { concurrency: 5 }, () => {
             assert.match(single.all, /\[T04 · Resolve later\] resolved itself: Checked and resolved/);
         }
         finally {
+            release();
             await host.close();
             await w.close();
         }

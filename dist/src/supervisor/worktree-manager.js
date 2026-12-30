@@ -104,16 +104,18 @@ export class WorktreeManager {
             w.copied.length ? `- Copied from the user's folder because Git ignores them: ${some(w.copied, 12)}.` : "",
             w.left.length ? `- Ignored files that are not here: ${some(w.left, 12)}. Create or install what you need, such as dependencies.` : "",
             w.submodules ? "- Submodules are empty here. Run git submodule update --init if you need them." : "",
-            "- When the work and its checks are complete, commit everything and call resolve_self. The user is then asked whether to merge, keep or discard the branch. You do not have to ask.",
-            "- If the user answers that question directly to you, call close_decision with outcome answered and the answer Merge, Keep or Discard.",
+            "- When the work and its checks are complete, commit everything and call resolve_self. The branch and folder are kept automatically. Do not ask about cleanup.",
+            "- If a merge fails and the user answers the worktree question directly to you, call close_decision with outcome answered and the answer Merge, Keep or Discard.",
         ].filter(Boolean).join("\n");
     }
     // Asking ----------------------------------------------------------------------------------------------------------------------------
     /** Read before a thread is resolved, because Git is slow and the ledger's transactions are not. */
     async work(threadId) {
         const w = this.read(threadId);
-        if (!present(w) || !existsSync(w.path))
+        if (!present(w))
             return null;
+        if (!existsSync(w.path))
+            throw new WireError("BAD_REQUEST", `Cannot check the missing worktree at ${w.path}. Restore it first`);
         return readWork(w.path, w.branch, w.target, w.base);
     }
     problem(threadId, work) {
@@ -124,16 +126,22 @@ export class WorktreeManager {
             return `The worktree has changes that are not committed: ${some(work.dirty)}. Commit them, or delete what should not be kept`;
         return null;
     }
-    /** Asks the one question at the end. Nothing is merged or deleted without its answer. */
+    /** Retention is part of resolution, not a Keep action attributed to the user. */
+    retain(threadId) {
+        const w = this.read(threadId);
+        this.save(threadId, { ...w, status: "kept", asked: undefined });
+        return `Kept ${w.branch} in ${w.path}. Use /worktree ${threadId} to merge or discard it later.`;
+    }
+    /** Only after a failed explicit merge. */
     ask(threadId, work, problem = "") {
         const w = this.read(threadId);
         const thread = this.store.threadRow(threadId);
         this.dropQuestion(threadId);
-        this.save(threadId, { ...w, asked: work.head, finishing: undefined });
+        this.save(threadId, { ...w, asked: work.head, finishing: undefined, retryMerge: undefined });
         const size = `${plural(work.commits, "commit")}, ${plural(work.files, "file")} changed (+${work.added} −${work.removed})`;
         return this.router.insertDecision({
             threadId, runId: this.runner.runId(threadId), source: "worktree", kind: "question", freeform: true,
-            question: `${problem ? `Not merged. ${problem}.` : `The work is ready on branch ${w.branch}: ${size}.${thread.summary ? ` ${thread.summary}` : ""}`}\nWhat should happen with it?`,
+            question: `${problem ? `Not merged. ${problem}.` : `Merge needs confirmation on branch ${w.branch}: ${size}.${thread.summary ? ` ${thread.summary}` : ""}`}\nWhat should happen with it?`,
             options: [
                 ...(w.target ? [{ id: "merge", label: `Merge into ${w.target}`, description: `Adds the work to ${w.repo}. Nothing is pushed.` }] : []),
                 { id: "keep", label: "Keep for later", description: "Leaves the branch and its folder as they are" },
@@ -158,14 +166,27 @@ export class WorktreeManager {
         if (jobs.length && action !== "keep")
             throw new WireError("JOBS_RUNNING", `${threadId} still has running jobs: ${jobs.join(", ")}. Stop them first`);
         // A choice made outside the question covers whatever is there now.
-        this.save(threadId, { ...w, finishing: action, asked: anyState ? undefined : w.asked });
+        this.save(threadId, { ...w, finishing: action, retryMerge: undefined, asked: anyState ? undefined : w.asked });
         this.store.after(() => this.carryOut(threadId));
     }
     /** Choices that a crash or restart cut short. The user already made them, and every step can be repeated. */
     resume() {
-        for (const t of this.store.all("SELECT * FROM threads WHERE worktree_json IS NOT NULL"))
-            if (worktreeOf(t).finishing)
+        for (const t of this.store.all("SELECT * FROM threads WHERE worktree_json IS NOT NULL")) {
+            const w = worktreeOf(t);
+            if (w.finishing) {
                 this.carryOut(t.id);
+                continue;
+            }
+            // Before retryMerge, the repair delivery was the only durable record of the promised follow-up.
+            if (!present(w) || w.retryMerge || w.asked || t.state === "resolved")
+                continue;
+            const repair = this.store.get(`SELECT created_at FROM deliveries WHERE thread_id=? AND origin='system' AND routing_reason='merge needs work'
+        AND status IN ('queued','accepted','applied') ORDER BY created_at DESC LIMIT 1`, t.id);
+            if (!repair || this.store.get("SELECT 1 FROM decisions WHERE thread_id=? AND source='worktree' AND created_at>=?", t.id, repair.created_at) ||
+                this.store.get("SELECT 1 FROM events WHERE thread_id=? AND type IN ('worktree_finished','thread_resolved') AND created_at>=?", t.id, repair.created_at))
+                continue;
+            this.store.tx(() => this.save(t.id, { ...w, retryMerge: true }));
+        }
     }
     carryOut(threadId) {
         this.working++;
@@ -221,7 +242,7 @@ export class WorktreeManager {
         }
         this.store.tx(() => {
             this.dropQuestion(threadId);
-            this.save(threadId, { ...w, finishing: undefined, asked: undefined });
+            this.save(threadId, { ...w, finishing: undefined, asked: undefined, retryMerge: true });
             if (this.store.threadRow(threadId).state === "resolved")
                 this.store.setThreadState(threadId, "idle");
             this.say(threadId, `Not merged yet. ${result.problem}. ${threadId} is sorting that out in its worktree and will ask again. ${w.repo} is unchanged.`);

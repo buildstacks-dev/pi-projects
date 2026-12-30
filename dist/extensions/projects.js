@@ -669,15 +669,17 @@ export default function piProjectsExtension(pi) {
                     break;
                 case "thread_resolved":
                     if (p.by === "worker") {
-                        report("resolved", event, p.title, p.summary ?? "Done.", false);
+                        report("resolved", event, p.title, [p.summary ?? "Done.", p.retained].filter(Boolean).join("\n"), false);
                         upsertWake(b, { threadId: event.threadId, title: p.title, kind: "resolved", summary: p.summary ?? null, at: Number.isFinite(p.wakeAt) ? p.wakeAt : event.at });
                     }
                     else {
                         clearWake(b, event.threadId);
                         if (p.by === "user") {
-                            report("resolved", event, p.title, `The user resolved ${event.threadId}.`, false);
+                            report("resolved", event, p.title, [`The user resolved ${event.threadId}.`, p.retained].filter(Boolean).join("\n"), false);
                             notice(`[${event.threadId} · ${p.title}] The user resolved ${event.threadId}.`);
                         }
+                        else if (p.retained)
+                            report("resolved", event, p.title, p.retained, false);
                     }
                     break;
                 case "worktree_finished":

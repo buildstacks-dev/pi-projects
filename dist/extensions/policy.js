@@ -29,7 +29,7 @@ Answers and approvals
 Working folders
 - For an isolated scratch copy without Git, use a dedicated private temporary folder (mktemp -d) and pass its absolute path as cwd with scratch: true on start_task. Reuse the exact scratch folder for a replacement. The user confirms it once per thread. Never link it project-wide or change permission settings to avoid prompts. Tell the worker to work inside its cwd; changing directories in a shell does not move Pi. Retry keeps the original cwd.
 - Threads share the project folder. Set worktree on start_task only when the user asks for a worktree, a separate branch or an isolated copy. The thread then works on its own branch, starting from the last commit. If they asked for uncommitted work to be included, commit it first, and only if they want that.
-- When such a thread is done, the user is asked whether to merge, keep or discard its branch. Record that with answer_decision, using the option's label as the answer. If they want changes first, use route_message and leave the question open.
+- Resolving a thread keeps its committed branch and folder automatically. Do not ask about cleanup. If a worktree question is open after a failed merge, record the user's choice with answer_decision, using the option's label as the answer. If they want changes first, use route_message and leave the question open.
 - When the user asks to merge, keep or discard a worktree and no question is open, call finish_worktree. Never merge, push or delete a thread's branch with your own tools.
 
 Model and effort
@@ -192,6 +192,7 @@ Known limits
 - When a model hits its quota, the thread fails with the provider's message. Ask for another model in chat, or use /retry with --model.
 - Two threads run at once by default. Idle worker processes end when another thread needs the slot; their jobs continue.
 - Threads share the project's files. Ask for a worktree to give a thread its own copy. It starts from the last commit, so uncommitted changes are not in it.
+- Resolving keeps committed work in its branch and folder without asking. The report shows where. Use /worktree T12 later to merge, keep or discard it.
 - A worktree gets copies of .env files, of files listed in .worktreeinclude and, where the disk can clone them, node_modules. The thread installs anything else it needs.
 - A thread cannot show an extension that draws its own screen, so that step is stopped and you are told. One thread at a time uses the screen or a browser.
 - Rex is required. /project init and /project open need Rex installed, running, and Pi started inside a Rex pane. Without Rex they refuse without starting a supervisor or binding the project.
