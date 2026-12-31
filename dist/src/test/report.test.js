@@ -253,3 +253,65 @@ test("buildReport says when no tool calls were recorded", () => {
         rmSync(dir, { recursive: true, force: true });
     }
 });
+test("buildReport classifies failures and attributes them to tools and models", () => {
+    const { store, dir, now } = seededStore();
+    try {
+        const trace = (tool, ok, extra = {}, runId = "R0001") => store.emit("tool_call", "T01", { tool, callId: "c", durationMs: 10, ok, bytes: 1, ...extra }, runId);
+        trace("bash", false, { errorKind: "command_error", cmdHash: "aaaabbbbccccdddd" });
+        trace("bash", false, { errorKind: "command_error", cmdHash: "aaaabbbbccccdddd" });
+        trace("bash", false, { errorKind: "command_error", cmdHash: "aaaabbbbccccdddd" });
+        trace("bash", false, { errorKind: "classifier_block", cmdHash: "1111222233334444" });
+        trace("post_update", false, { errorKind: "tool_error" });
+        trace("read", true);
+        store.run(`INSERT INTO runs (id, thread_id, generation, status, started_at, model) VALUES ('R0003', 'T01', 3, 'settled', ?, 'fake/other')`, now);
+        trace("bash", false, { errorKind: "permission_deny", cmdHash: "5555666677778888" }, "R0003");
+        const { markdown } = buildReport(store);
+        assert.match(markdown, /### Failure classes/);
+        assert.match(markdown, /\| command error \| 3 \| 50\.0% \|/);
+        assert.match(markdown, /\| classifier block \| 1 \| 16\.7% \|/);
+        assert.match(markdown, /\| permission deny \| 1 \| 16\.7% \|/);
+        assert.match(markdown, /\| tool\/usage error \| 1 \| 16\.7% \|/);
+        assert.match(markdown, /### Failures by tool × model/);
+        const bashScript = markdown.split("\n").find((l) => l.startsWith("| bash | fake/script |"));
+        assert.match(bashScript, /\| 4 \| 4 \| 100\.0% \|/);
+        const bashOther = markdown.split("\n").find((l) => l.startsWith("| bash | fake/other |"));
+        assert.match(bashOther, /\| 1 \| 1 \| 100\.0% \|/);
+        assert.match(markdown, /### Repeated failing commands \(rabbit holes\)/);
+        assert.match(markdown, /\| T01 Alpha \| bash \| 3 \| `aaaabbbb` \|/);
+        assert.ok(!markdown.includes("1111222233334444"), "a command that failed only once is not a rabbit hole");
+        assert.match(markdown, /### Failure rate by model × task kind/);
+        const kindRow = markdown.split("\n").find((l) => l.startsWith("| fake/script | independent |"));
+        assert.match(kindRow, /\| 6 \| 5 \| 83\.3% \|/);
+        assert.ok(markdown.includes("- **Rabbit holes:** 1 shell command failed 3+ times in one thread — see section 9."));
+    }
+    finally {
+        store.close();
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+test("buildReport breaks tool failures down by model and delivery role", () => {
+    const { store, dir, now } = seededStore();
+    try {
+        store.run(`INSERT INTO threads (id, project_id, title, brief, state, cwd, session_file, model, thinking_level, last_activity_at, created_at)
+      VALUES ('T02', 'P-test0001', 'Beta', 'brief', 'resolved', ?, 's.jsonl', 'fake/other', 'low', ?, ?)`, dir, now, now);
+        store.run(`INSERT INTO work_orders (id, project_id, title, workflow_name, workflow_json, brief, status, created_at, updated_at)
+      VALUES ('D01', 'P-test0001', 'Delivery', 'build', '{}', 'brief', 'done', ?, ?)`, now, now);
+        store.run(`INSERT INTO work_order_members (work_order_id, thread_id, role) VALUES ('D01', 'T02', 'implementer')`);
+        store.run(`INSERT INTO runs (id, thread_id, generation, status, started_at, model) VALUES ('R0003', 'T02', 1, 'settled', ?, 'fake/other')`, now);
+        const trace = (thread, runId, ok) => store.emit("tool_call", thread, { tool: "bash", callId: "c", durationMs: 10, ok, bytes: 1, ...(ok ? {} : { errorKind: "command_error" }) }, runId);
+        trace("T01", "R0001", true);
+        trace("T01", "R0001", false);
+        trace("T02", "R0003", false);
+        trace("T02", "R0003", false);
+        const { markdown } = buildReport(store);
+        const independent = markdown.split("\n").find((l) => l.startsWith("| fake/script | independent |"));
+        assert.match(independent, /\| 2 \| 1 \| 50\.0% \|/);
+        const work = markdown.split("\n").find((l) => l.startsWith("| fake/other | work |"));
+        assert.match(work, /\| 2 \| 2 \| 100\.0% \|/);
+        assert.ok(!markdown.includes("| fake/other | independent |"), "the delivery member is not counted as independent");
+    }
+    finally {
+        store.close();
+        rmSync(dir, { recursive: true, force: true });
+    }
+});

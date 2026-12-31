@@ -512,6 +512,45 @@ export default (pi) => pi.registerProvider("outside", { name: "Outside", api: "o
             await w.close();
         }
     });
+    test("the silence watchdog ignores a worker whose tool calls keep succeeding", async () => {
+        const w = await world((ask) => {
+            if (ask.turn <= 2)
+                return call("bash", { command: "sleep 0.2" });
+            if (ask.turn === 3)
+                return call("post_update", { text: "Done" });
+            return done;
+        }, { timings: { watchdogMs: 600 } });
+        try {
+            const id = await w.start("Busy");
+            await w.state(id, "idle");
+            assert.equal(w.store((s) => s.get("SELECT COUNT(*) AS n FROM deliveries WHERE origin='system'").n), 0, "successful tool calls reset the watchdog, so no reminder was sent");
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("the silence watchdog still nudges a worker whose tool calls keep failing", async () => {
+        let posted = false;
+        const w = await world((ask) => {
+            if (ask.last.includes("progress-reminder"))
+                return call("update_checklist", { heading: "Now", items: [{ status: "in_progress", text: "Retrying" }] });
+            if (ask.turn <= 5)
+                return call("bash", { command: "sleep 0.15; exit 3" });
+            if (!posted) {
+                posted = true;
+                return call("post_update", { text: "Gave up" });
+            }
+            return done;
+        }, { timings: { watchdogMs: 600 } });
+        try {
+            const id = await w.start("Flailing");
+            await w.state(id, "idle");
+            assert.equal(w.store((s) => s.get("SELECT COUNT(*) AS n FROM deliveries WHERE origin='system'").n), 1, "failed calls do not reset the watchdog, so the flailing worker was nudged once");
+        }
+        finally {
+            await w.close();
+        }
+    });
     test("everything works when the socket path would be too long", async () => {
         const w = await world((ask) => (ask.lastRole === "user" ? call("no_reply_needed", { reason: "x" }) : done), { deep: true });
         try {
