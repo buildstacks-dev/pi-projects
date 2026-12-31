@@ -1362,6 +1362,67 @@ describe("viewer", { concurrency: 4 }, () => {
             await w.close();
         }
     });
+    test("overview: an active delivery has one compact row with the user's phase names, readable when narrow, and mouse selection works", async () => {
+        const w = await world(async (ask) => {
+            const r = /You are the (implementer|reviewer) for delivery/.exec(ask.system)?.[1];
+            if (!r)
+                return done;
+            if (r === "implementer") {
+                if (ask.lastRole === "tool")
+                    return call("submit_work", { summary: "done" });
+                if (ask.last.includes("<phase-task")) {
+                    const dir = /Put the result here: ([^\n]+)/.exec(ask.last)[1].trim();
+                    return call("bash", { command: `mkdir -p ${JSON.stringify(dir)} && echo x > ${JSON.stringify(path.join(dir, "out.txt"))}` });
+                }
+                return done;
+            }
+            if (ask.last.includes("<review-request")) {
+                await sleep(3000);
+                return call("submit_review", { version: /version="([^"]+)"/.exec(ask.last)[1], verdict: "approved" });
+            }
+            return done;
+        }, { setup: (x) => {
+                const folder = path.join(x.projectDir, "deliver", "workflows", "report");
+                mkdirSync(folder, { recursive: true });
+                writeFileSync(path.join(folder, "workflow.json"), JSON.stringify({ description: "data report", phases: [
+                        { name: "Process data", type: "work", description: "clean", output: "files" },
+                        { name: "Review data", type: "review", description: "check" },
+                    ] }));
+            } });
+        const v = open(w, undefined, 60);
+        try {
+            const cited = await w.ask("Make the report");
+            await w.client.request("deliver", { workflow: "report", title: "Quarterly report", brief: "Do the report", citedMessageIds: [cited] });
+            await until("delivery active", async () => ["checking", "reviewing"].includes((await w.snapshot()).workOrders?.[0]?.status ?? ""), 15_000);
+            await v.shows(/Deliveries +1/);
+            await v.shows(/D01 {2}Process data → Review data/);
+            // Above the threads: the Deliveries heading comes before thread headings.
+            const screen = v.screen();
+            assert.ok(screen.indexOf("Deliveries") >= 0 && screen.indexOf("Deliveries") < screen.indexOf("Working"), "the delivery row sits above its threads");
+            // Narrow panes keep the row readable inside the pane width.
+            for (const columns of [32, 24, 21]) {
+                v.terminal.resize(columns);
+                await until(`narrow delivery row at ${columns}`, () => {
+                    const lines = v.screen().split("\n");
+                    return lines.some((line) => line.includes("D01")) && lines.every((line) => stripVTControlCharacters(line).length <= columns);
+                });
+                assert.match(stripVTControlCharacters(v.screen()), /D01/);
+            }
+            v.terminal.resize(60);
+            await v.shows(/D01 {2}Process data → Review data/);
+            const y = v.screen().split("\n").findIndex((line) => line.includes("D01")) + 1;
+            v.terminal.type(`\u001b[<0;4;${y}M`, `\u001b[<0;4;${y}m`);
+            await until("delivery row selected by mouse", () => v.screen().split("\n").some((line) => line.includes("▌") && line.includes("D01")));
+            // Selecting a thread row with the mouse still works afterwards.
+            const threadLine = v.screen().split("\n").findIndex((line) => /T01/.test(line)) + 1;
+            v.terminal.type(`\u001b[<0;4;${threadLine}M`, `\u001b[<0;4;${threadLine}m`);
+            await until("thread selected by mouse", () => v.screen().split("\n").some((line) => line.includes("▌") && line.includes("T01")));
+        }
+        finally {
+            v.app.quit();
+            await w.close();
+        }
+    });
     test("rendering is limited to 15 frames a second", async () => {
         let frames = 0;
         const t = throttle(() => { frames++; });

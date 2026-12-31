@@ -24,6 +24,7 @@ export interface DeliveryHooks {
   isMember(threadId: string): boolean;
   onMemberSettled(threadId: string): void;
   onMemberFailure(threadId: string, reason: string): void;
+  onRunSettled?(threadId: string): void;
 }
 
 class Worker {
@@ -397,6 +398,7 @@ export class WorkerRunner {
       if (settledFailure || aborted) this.delivery.onMemberFailure(w.threadId, settledFailure ?? "The run was interrupted.");
       else if (this.store.threadRow(w.threadId)?.state === "idle") this.delivery.onMemberSettled(w.threadId);
     }
+    if (!resolved && !this.shuttingDown && this.delivery?.isMember(w.threadId)) this.delivery.onRunSettled?.(w.threadId);
     this.core.wake();
   }
   private keepResolved(w: Worker, state: "running"): void {

@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 const V1 = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -237,6 +237,8 @@ CREATE TABLE IF NOT EXISTS work_orders (
   round INTEGER NOT NULL DEFAULT 0,             -- round in the current review phase
   input_json TEXT,                              -- review-first input: files path or commit
   repo TEXT, target_branch TEXT, base_commit TEXT,
+  merge_json TEXT,                              -- merge state and consent for a finished delivery
+  cost_ack INTEGER NOT NULL DEFAULT 0,          -- the user allowed going over maxCostUsd
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   ended_at INTEGER
@@ -257,6 +259,7 @@ CREATE TABLE IF NOT EXISTS work_order_members (
   output_dir TEXT,
   retries INTEGER NOT NULL DEFAULT 0,
   reminders INTEGER NOT NULL DEFAULT 0,
+  model_pinned INTEGER NOT NULL DEFAULT 0,      -- the user named this model for this delivery, so no backup switch
   PRIMARY KEY (work_order_id, thread_id)
 );
 CREATE INDEX IF NOT EXISTS idx_work_order_members_thread ON work_order_members(thread_id);
@@ -310,6 +313,9 @@ export function migrate(db: DatabaseSync): void {
     for (const column of ["summary", "test_results", "known_gaps"]) {
       if (!db.prepare("PRAGMA table_info(work_order_rounds)").all().some((existing) => existing.name === column)) db.exec(`ALTER TABLE work_order_rounds ADD COLUMN ${column} TEXT`);
     }
+    if (!db.prepare("PRAGMA table_info(work_orders)").all().some((column) => column.name === "merge_json")) db.exec("ALTER TABLE work_orders ADD COLUMN merge_json TEXT");
+    if (!db.prepare("PRAGMA table_info(work_orders)").all().some((column) => column.name === "cost_ack")) db.exec("ALTER TABLE work_orders ADD COLUMN cost_ack INTEGER NOT NULL DEFAULT 0");
+    if (!db.prepare("PRAGMA table_info(work_order_members)").all().some((column) => column.name === "model_pinned")) db.exec("ALTER TABLE work_order_members ADD COLUMN model_pinned INTEGER NOT NULL DEFAULT 0");
     db.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(SCHEMA_VERSION, Date.now());
     db.exec("COMMIT");
   } catch (error) {

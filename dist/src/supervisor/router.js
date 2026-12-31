@@ -673,7 +673,9 @@ export class Router {
         const id = this.store.nextId("DEC");
         this.store.run(`INSERT INTO decisions (id,project_id,thread_id,run_id,source,work_order_id,rpc_request_id,rpc_method,kind,question,options_json,allow_freeform,status,created_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'pending',?)`, id, this.store.projectId, d.threadId, d.runId, d.source, d.workOrderId ?? null, d.requestId ?? null, d.method ?? null, d.kind, d.question, d.options ? JSON.stringify(d.options) : null, d.freeform ? 1 : 0, Date.now());
-        this.store.setThreadState(d.threadId, "waiting_user");
+        // The merge question for a finished delivery stays attached to its resolved thread without reopening it.
+        if (!d.keepThreadState)
+            this.store.setThreadState(d.threadId, "waiting_user");
         const view = this.store.decisionView(this.store.get("SELECT * FROM decisions WHERE id=?", id));
         this.store.emit("decision_requested", d.threadId, { ...view, title: this.store.threadRow(d.threadId).title }, d.runId);
         return id;
@@ -716,6 +718,13 @@ export class Router {
         const byLabel = options.find((o) => variants.has(normalizeText(o.label)) || variants.has(normalizeText(o.id)));
         if (byLabel)
             return byLabel;
+        const mergeOpt = options.find((o) => o.id === "merge"), leaveOpt = options.find((o) => o.id === "leave");
+        if (mergeOpt && leaveOpt) {
+            if ([...variants].some((v) => /^merge\b/.test(v)))
+                return mergeOpt;
+            if ([...variants].some((v) => /^(leave|keep)\b/.test(v)))
+                return leaveOpt;
+        }
         const more = options.find((o) => o.id === "more");
         if (more && [...variants].some((v) => /^(yes )?(allow )?((2|two) )?more rounds$|^(yes )?more rounds$|^(yes )?allow more rounds$/.test(v)))
             return more;

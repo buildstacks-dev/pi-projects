@@ -102,7 +102,9 @@ export class OverviewApp extends BaseApp {
             ...this.fileItem(a), lines: (width, selected) => [row(selected ? bold(oneLine(a.title)) : oneLine(a.title), (selected ? muted : dim)(`${owner(a).padEnd(ownerWidth)}  ${age(a.createdAt).padStart(madeWidth)}`), width)],
         }));
         const resolved = of("resolved").sort((a, b) => (b.resolvedAt ?? 0) - (a.resolvedAt ?? 0));
+        const deliveries = this.deliveryItems();
         return [
+            { title: "Deliveries", count: deliveries.length, items: deliveries },
             { title: "! Needs you", loud: true, count: needs.length, items: needs },
             { title: "To retry", count: of("failed", "interrupted").length, items: of("failed", "interrupted").map((t) => item(t)) },
             { title: "Working", count: of("running", "stopping").length, items: of("running", "stopping").map((t) => item(t)) },
@@ -111,6 +113,27 @@ export class OverviewApp extends BaseApp {
             { title: "Recent files", count: s.artifacts.length, right: "c all files", items: recent },
             { title: "Resolved", count: resolved.length, items: (this.filter ? resolved : resolved.slice(0, RESOLVED_SHOWN)).map((t) => item(t)), note: !this.filter && resolved.length > RESOLVED_SHOWN ? `${resolved.length - RESOLVED_SHOWN} older, press / to find them` : undefined },
         ].filter((section) => section.items.length);
+    }
+    /** One compact row per active delivery, above its threads, using the user's phase names. */
+    deliveryItems() {
+        const orders = (this.snapshot?.workOrders ?? []).filter((o) => !["done", "stopped", "failed"].includes(o.status));
+        const marks = { working: "●", checking: "●", reviewing: "●", fixing: "●", waiting_user: "!", paused: "‖" };
+        return orders.map((o) => ({
+            key: `delivery:${o.id}`, search: `${o.id} ${o.title} ${o.status} ${o.phaseName} ${o.phases.map((p) => p.name).join(" ")}`,
+            lines: (width) => {
+                const full = width + LEFT + RIGHT;
+                const mark = marks[o.status] ?? "●";
+                const status = o.status === "waiting_user" ? "needs you" : o.status;
+                const names = o.phases.map((p) => (p.name === o.phaseName ? accent(bold(oneLine(p.name))) : oneLine(p.name)));
+                const phases = names.join(muted(" → "));
+                const title = oneLine(o.title);
+                if (full < SLIM)
+                    return [cut(`${warning(mark)} ${muted(o.id)} ${bold(status)}`, width), cut(`  ${phases}`, width)];
+                if (full < WIDE)
+                    return [row(`${warning(mark)} ${muted(o.id)}  ${phases}`, muted(o.roundsLimit ? `${o.round}/${o.roundsLimit}` : ""), width)];
+                return [row(`${warning(mark)} ${muted(o.id)}  ${phases}  ${muted(title)}`, muted(o.roundsLimit ? `${status} ${o.round}/${o.roundsLimit}` : status), width)];
+            },
+        }));
     }
     fileItem(a) {
         const owner = a.producerKind === "worker" ? a.producerThreadId ?? "worker" : "You";

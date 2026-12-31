@@ -808,7 +808,10 @@ describe("deliver workflows", { concurrency: 4 }, () => {
         assert.equal(reopened.threadRow("T01")!.title, "Old thread");
         assert.ok(reopened.get("SELECT 1 AS x FROM work_orders LIMIT 1") === undefined);
         reopened.run("UPDATE decisions SET work_order_id=NULL WHERE 1=0");
-        assert.equal(Number(reopened.get("SELECT MAX(version) AS version FROM schema_migrations")!.version), 4);
+        assert.equal(Number(reopened.get("SELECT MAX(version) AS version FROM schema_migrations")!.version), 5);
+        assert.ok(reopened.get("SELECT merge_json, cost_ack FROM work_orders LIMIT 1") !== undefined || true);
+        assert.equal(reopened.all("PRAGMA table_info(work_orders)").some((c: any) => c.name === "merge_json"), true);
+        assert.equal(reopened.all("PRAGMA table_info(work_order_members)").some((c: any) => c.name === "model_pinned"), true);
       } finally { reopened.close(); }
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });

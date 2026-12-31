@@ -1,13 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { addDetachedWorktree, authorIfMissing, copyIgnored, ensureBranchWorktree, freeBranch, resolveCommit, removeDetachedWorktree, worktreeStatus, } from "../git/worktrees.js";
+import { addDetachedWorktree, authorIfMissing, branchExists, copyIgnored, ensureBranchWorktree, freeBranch, resolveCommit, removeDetachedWorktree, removeWorktree, worktreeStatus, } from "../git/worktrees.js";
 import { formatCheckFailure, formatDeliveryMessage, formatDeliveryReminder, formatPhaseTask, formatReviewRequest, formatReviewsHandover, titleFrom, } from "../protocol/relay.js";
 import { WireError } from "../protocol/wire.js";
 import { isInside, realOrSelf } from "../config/paths.js";
 import { checkedPath, isSensitive, stageArtifact } from "./artifacts.js";
 import { allowedRoots } from "./core.js";
 import { CheckRunner } from "./check-runner.js";
+import { chooseBackup, classifyModelFailure, providerOf } from "./deliver-backups.js";
+import { checkMergeFolder, fastForward, inspectMergeTarget, mergePlan, mergeStateOf } from "./deliver-merge.js";
 import { catalog, loadWorkflows, resolveDeliveryWorkflow, snapshotWorkflow, } from "./deliver-config.js";
 import { modelName } from "./router.js";
 import { parseModelCatalog } from "./outside.js";
@@ -184,6 +186,7 @@ export class DeliveryManager {
     runner;
     worktrees;
     checks;
+    mergeChain = Promise.resolve();
     outside = () => undefined;
     defaultModel = () => null;
     constructor(core, router, runner, worktrees) {
@@ -257,6 +260,59 @@ export class DeliveryManager {
     }
     checkFolder(order, phaseIndex, round, attempt) { return path.join(this.paths.dir, "deliver", "checks", `${order.id}-p${phaseIndex}-r${round}-${attempt}`); }
     artifactsDir() { return path.join(this.paths.dir, "deliver", "artifacts"); }
+    orderCost(orderId) {
+        return Number(this.store.get(`SELECT COALESCE(SUM(r.cost_usd),0) AS c FROM runs r JOIN work_order_members m ON m.thread_id=r.thread_id
+      WHERE m.work_order_id=?`, orderId)?.c ?? 0);
+    }
+    /** Pauses a delivery whose estimated cost reached maxCostUsd and asks the user whether to continue. Running turns are not interrupted. */
+    pauseForCostIfNeeded(orderId) {
+        const order = this.find(orderId);
+        const workflow = this.workflow(order);
+        const limit = typeof workflow.maxCostUsd === "number" ? workflow.maxCostUsd : null;
+        if (limit === null)
+            return false;
+        if (order.status === "paused")
+            return order.waiting_action === "cost";
+        if (["done", "stopped", "failed", "waiting_user"].includes(order.status))
+            return false;
+        if (Number(order.cost_ack) === 1)
+            return false;
+        const spent = this.orderCost(orderId);
+        if (spent < limit)
+            return false;
+        let paused = false;
+        this.store.tx(() => {
+            const latest = this.find(orderId);
+            if (Number(latest.cost_ack) === 1 || ["done", "stopped", "failed", "waiting_user", "paused"].includes(latest.status))
+                return;
+            const status = latest.status;
+            const reason = `Estimated cost $${spent.toFixed(4)} reached the limit $${limit.toFixed(2)} (an estimate at list price). Paused for you.`;
+            this.setStatus(latest.id, "paused", reason, { resumeStatus: status, waitingAction: "cost" });
+            const members = this.members(latest.id);
+            const primary = members.find((m) => m.role === "implementer" && m.phase_index === latest.phase_index) ?? members.find((m) => m.role === "implementer") ?? members[0];
+            if (primary && !this.store.get("SELECT id FROM decisions WHERE work_order_id=? AND status='pending' LIMIT 1", latest.id)) {
+                this.router.insertDecision({
+                    threadId: primary.thread_id, runId: null, source: "work_order", kind: "question", workOrderId: latest.id,
+                    question: `${latest.id} reached its cost limit: about $${spent.toFixed(4)} of $${limit.toFixed(2)} spent (an estimate at list price). Running turns were allowed to finish. Continue or stop?`,
+                    options: [{ id: "continue", label: "Continue" }, { id: "stop", label: "Stop" }], freeform: true,
+                });
+            }
+            this.store.emit("work_order_updated", null, { id: latest.id, costLimit: true });
+            paused = true;
+        });
+        return paused;
+    }
+    mergeInfo(order) { return mergeStateOf(order); }
+    saveMerge(orderId, state) {
+        this.store.run("UPDATE work_orders SET merge_json=?, updated_at=? WHERE id=?", state ? JSON.stringify(state) : null, Date.now(), orderId);
+        this.store.emit("work_order_updated", null, { id: orderId, merge: state?.state ?? null });
+    }
+    say(order, text) {
+        const members = this.members(order.id);
+        const primary = members.find((m) => m.role === "implementer" && m.phase_index === this.phases(order).length - 2) ?? members[0];
+        if (primary)
+            this.runner.postUpdate(primary.thread_id, null, { text, notifyProjectChat: true, artifactIds: [] });
+    }
     runsDir(orderId) { return path.join(this.paths.dir, "deliver", "runs", orderId); }
     innerPath(repo, root) {
         if (!repo)
@@ -298,6 +354,9 @@ export class DeliveryManager {
         const check = workPhaseIndex >= 0 ? this.checkInfo(row, workPhaseIndex, workRound) : null;
         const branches = members.map((m) => m.branch).filter((b) => !!b);
         const input = row.input_json ? JSON.parse(row.input_json) : null;
+        const merge = mergeStateOf(row);
+        const workflowAutoMerge = workflow.autoMerge === true;
+        const workflowMaxCost = typeof workflow.maxCostUsd === "number" ? workflow.maxCostUsd : null;
         return {
             id: row.id, title: row.title, workflowName: workflow.name, workflowDescription: workflow.description,
             phases: phases.map((p) => this.phaseDisplay(p)), source: row.source, brief: row.brief, briefVersion: row.brief_version,
@@ -309,6 +368,8 @@ export class DeliveryManager {
             implementerThreadIds: members.filter((m) => m.role === "implementer").map((m) => m.thread_id),
             reviewerThreadIds: members.filter((m) => m.role === "reviewer").map((m) => m.thread_id),
             reviewsIn: reviews.length, reviewsTotal: reviewPhase ? reviewPhase.reviewers : 0, blockingFindings: findings.filter((f) => f.blocking !== false).length,
+            costUsd: this.orderCost(row.id), maxCostUsd: workflowMaxCost, autoMerge: workflowAutoMerge,
+            mergeState: merge?.state ?? null, mergeMessage: merge?.message ?? null,
             createdAt: row.created_at, updatedAt: row.updated_at, endedAt: row.ended_at ?? null,
         };
     }
@@ -412,6 +473,8 @@ export class DeliveryManager {
             workflow: { name: resolved.name, description: resolved.description, source: resolved.source },
             phases: resolved.display, needsApproval: resolved.needsApproval, confirmSeconds: 15,
             needsGit: resolved.phases.some((p) => p.type === "work" && p.output === "commit"),
+            autoMerge: resolved.autoMerge, maxCostUsd: resolved.maxCostUsd,
+            mergeNote: (() => { const plan = mergePlan(resolved.phases); return plan.canMerge ? null : plan.reason; })(),
             fingerprint: this.resolutionFingerprint(resolved, overrides, project),
         };
     }
@@ -440,6 +503,16 @@ export class DeliveryManager {
             out.also = b.also;
         if (typeof b.focus === "string")
             out.focus = b.focus;
+        if (b.autoMerge !== undefined) {
+            if (typeof b.autoMerge !== "boolean")
+                throw new WireError("BAD_REQUEST", "autoMerge must be true or false");
+            out.autoMerge = b.autoMerge;
+        }
+        if (b.maxCostUsd !== undefined) {
+            if (typeof b.maxCostUsd !== "number" || !Number.isFinite(b.maxCostUsd) || b.maxCostUsd <= 0 || b.maxCostUsd > 1_000_000)
+                throw new WireError("BAD_REQUEST", "maxCostUsd must be a positive number");
+            out.maxCostUsd = b.maxCostUsd;
+        }
         // Provenance is never taken from model-supplied input: a coordinator/tool override is always coordinator-chosen and needs the user's approval.
         out.overrideSource = "coordinator";
         if (b.phaseOverrides !== undefined) {
@@ -462,20 +535,27 @@ export class DeliveryManager {
     checkOutside(resolved, project) {
         const defaultModel = project.default_model ?? this.defaultModel(project.workspace_root);
         const known = parseModelCatalog(this.store.state("model_catalog")).map((m) => m.model);
+        const check = (model, where, backup = false) => {
+            if (!model)
+                return;
+            const outside = this.outside(model);
+            if (outside)
+                throw new WireError("BAD_REQUEST", `${outside.provider} (${outside.model}) is an outside agent and cannot be an implementer, reviewer or backup model in a delivery. Choose a model with project tools.`);
+            modelName(model);
+            if (known.length && !known.includes(model))
+                throw new WireError("BAD_REQUEST", `Model ${model} ${backup ? `as a backup ${where}` : `for phase "${where}"`} is not available in this Pi. Pick one from Available models or change the workflow.`);
+        };
         for (const phase of resolved.phases) {
             const models = phase.type === "work"
                 ? [phase.model ?? defaultModel]
                 : phase.reviewerConfigs.map((c) => c.model ?? phase.model ?? defaultModel);
-            for (const model of models) {
-                const outside = this.outside(model);
-                if (outside)
-                    throw new WireError("BAD_REQUEST", `${outside.provider} (${outside.model}) is an outside agent and cannot be an implementer or reviewer in a delivery. Choose a model with project tools.`);
-                if (model) {
-                    modelName(model);
-                    if (known.length && !known.includes(model))
-                        throw new WireError("BAD_REQUEST", `Model ${model} for phase "${phase.name}" is not available in this Pi. Pick one from Available models or change the workflow.`);
-                }
-            }
+            for (const model of models)
+                check(model, phase.name);
+            for (const backup of phase.backups ?? [])
+                check(backup, `phase "${phase.name}"`, true);
+            for (const config of phase.reviewerConfigs)
+                for (const backup of config.backups ?? [])
+                    check(backup, `phase "${phase.name}"`, true);
         }
     }
     async precheckDelivery(b) {
@@ -601,7 +681,7 @@ export class DeliveryManager {
             this.store.run("INSERT INTO work_order_rounds (work_order_id,phase_index,number,version,kind,check_json,created_at) VALUES (?,?,?,?,?,?,?)", id, 0, 1, inputJson.version, inputJson.kind, JSON.stringify({ status: "none", note: "Input supplied by the user." }), now);
         }
         const inner = this.innerPath(pre.git?.repo ?? null, project.workspace_root);
-        const addThread = (phaseIndex, phase, role, position, model, thinking, focus) => {
+        const addThread = (phaseIndex, phase, role, position, model, thinking, focus, modelPinned = false) => {
             const threadId = this.store.nextId("T");
             const suffix = role === "reviewer" ? (phase.reviewers > 1 ? ` · review ${position}` : " · review") : "";
             const threadTitle = `${id} · ${phase.name}${suffix}`.slice(0, 80);
@@ -621,21 +701,23 @@ export class DeliveryManager {
             }
             this.store.run(`INSERT INTO threads (id,project_id,title,brief,state,cwd,session_file,model,model_reason,thinking_level,last_activity_at,created_at)
         VALUES (?,?,?,?,'idle',?,?,?,?,?,?,?)`, threadId, this.store.projectId, threadTitle, brief, cwd, path.join(this.paths.sessions, `${threadId}.jsonl`), model, `Delivery ${id}: ${phase.name}`, thinking, now, now);
-            this.store.run(`INSERT INTO work_order_members (work_order_id,thread_id,role,phase_index,position,focus,model,thinking_level,branch,worktree_path,output_dir)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?)`, id, threadId, role, phaseIndex, position, focus, model, thinking, null, worktreePath, outputDir);
+            this.store.run(`INSERT INTO work_order_members (work_order_id,thread_id,role,phase_index,position,focus,model,thinking_level,branch,worktree_path,output_dir,model_pinned)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, id, threadId, role, phaseIndex, position, focus, model, thinking, null, worktreePath, outputDir, modelPinned ? 1 : 0);
             this.store.emit("thread_created", threadId, { title: threadTitle, dependsOn: [], delivery: id, role, phaseIndex });
             return threadId;
         };
         for (const [phaseIndex, phase] of phases.entries()) {
             if (phase.type === "work") {
                 const thinking = phase.thinkingLevel ?? project.default_thinking;
-                addThread(phaseIndex, phase, "implementer", 0, phase.model ?? null, thinking, null);
+                const pinned = phase.origins?.model === "coordinator" || phase.origins?.model === "user";
+                addThread(phaseIndex, phase, "implementer", 0, phase.model ?? null, thinking, null, pinned);
             }
             else {
                 for (let i = 0; i < phase.reviewers; i++) {
                     const config = phase.reviewerConfigs[i] ?? { model: null, thinkingLevel: null, focus: null };
                     const thinking = config.thinkingLevel ?? phase.thinkingLevel ?? project.default_thinking;
-                    addThread(phaseIndex, phase, "reviewer", i + 1, config.model ?? phase.model ?? null, thinking, config.focus ?? null);
+                    const origin = phase.origins?.reviewerModels?.[i] ?? "default";
+                    addThread(phaseIndex, phase, "reviewer", i + 1, config.model ?? phase.model ?? null, thinking, config.focus ?? null, origin === "coordinator" || origin === "user");
                 }
             }
         }
@@ -655,7 +737,9 @@ export class DeliveryManager {
             const name = phase.instructionsFile ? `${index + 1}-${safe(path.basename(phase.instructionsFile))}` : `phase-${index + 1}-${safe(phase.name)}.md`;
             writeFileSync(path.join(dir, name), phase.instructions, { mode: 0o600 });
         }
-        writeFileSync(path.join(dir, "workflow.json"), JSON.stringify({ name: workflow.name, description: workflow.description, source: workflow.source, phases: workflow.phases.map((p, i) => ({ ...p, instructionsFile: p.instructionsFile ? `${i + 1}-${safe(path.basename(p.instructionsFile))}` : `phase-${i + 1}-${safe(p.name)}.md` })) }, null, 2), { mode: 0o600 });
+        writeFileSync(path.join(dir, "workflow.json"), JSON.stringify({ name: workflow.name, description: workflow.description, source: workflow.source,
+            autoMerge: workflow.autoMerge === true, maxCostUsd: workflow.maxCostUsd ?? null,
+            phases: workflow.phases.map((p, i) => ({ ...p, instructionsFile: p.instructionsFile ? `${i + 1}-${safe(path.basename(p.instructionsFile))}` : `phase-${i + 1}-${safe(p.name)}.md` })) }, null, 2), { mode: 0o600 });
     }
     // State helpers -------------------------------------------------------------------------------------------------------------
     setStatus(orderId, status, reason, extra = {}) {
@@ -715,7 +799,7 @@ export class DeliveryManager {
     async resume() {
         for (const order of this.orders()) {
             if (order.status === "checking") {
-                const row = this.roundRow(order.id, order.phase_index, order.round + 1);
+                const row = this.roundRow(order.id, order.phase_index, this.checkRoundNumber(order));
                 const check = row?.check_json ? JSON.parse(row.check_json) : null;
                 if (check?.pid)
                     await this.checks.killOrphan(check.pid, check.pid_started_at);
@@ -724,6 +808,13 @@ export class DeliveryManager {
         for (const order of this.orders())
             if (ACTIVE.includes(order.status))
                 void this.advance(order.id).catch((error) => this.fail(order.id, error));
+        for (const order of this.orders()) {
+            const merge = this.mergeInfo(order);
+            if (merge && ["pending", "merging"].includes(merge.state) && order.status === "done")
+                this.scheduleMerge(order.id);
+            else if (merge?.state === "merged" && merge.commit && order.status === "done")
+                void this.cleanupAfterMerge(order, merge.commit).catch(() => { });
+        }
     }
     async advance(orderId) {
         const order = this.find(orderId);
@@ -789,6 +880,8 @@ export class DeliveryManager {
         const thread = this.store.threadRow(member.thread_id);
         if (!thread)
             return;
+        if (this.pauseForCostIfNeeded(order.id))
+            return;
         const pending = this.store.get("SELECT id FROM deliveries WHERE thread_id=? AND status IN ('queued','accepted') LIMIT 1", member.thread_id);
         if (pending) {
             if (["interrupted", "failed", "stopped", "idle"].includes(thread.state))
@@ -813,8 +906,11 @@ export class DeliveryManager {
             this.store.emit("work_order_updated", null, { id: latest.id, phase: phaseIndex });
         });
     }
+    checkRoundNumber(order) {
+        return this.mergeInfo(order)?.state === "reconfirm" ? Number(order.round) : Number(order.round) + 1;
+    }
     async advanceChecking(order) {
-        const roundNumber = order.round + 1;
+        const roundNumber = this.checkRoundNumber(order);
         const row = this.roundRow(order.id, order.phase_index, roundNumber);
         if (!row)
             return;
@@ -823,7 +919,7 @@ export class DeliveryManager {
         if (current && ["passed", "failed", "none", "setup_failed"].includes(check.status)) {
             this.store.tx(() => {
                 const latest = this.find(order.id);
-                if (latest.status !== "checking" || latest.phase_index !== order.phase_index || latest.round + 1 !== roundNumber)
+                if (latest.status !== "checking" || latest.phase_index !== order.phase_index || this.checkRoundNumber(latest) !== roundNumber)
                     return;
                 this.applyCheckResult(latest, order.phase_index, roundNumber, check);
             });
@@ -886,7 +982,7 @@ export class DeliveryManager {
                 return;
             this.store.run("UPDATE work_order_rounds SET check_json=? WHERE work_order_id=? AND phase_index=? AND number=?", JSON.stringify(saved), orderId, phaseIndex, roundNumber);
             const latest = this.find(orderId);
-            if (latest.status !== "checking" || latest.phase_index !== phaseIndex || latest.round + 1 !== roundNumber)
+            if (latest.status !== "checking" || latest.phase_index !== phaseIndex || this.checkRoundNumber(latest) !== roundNumber)
                 return;
             this.applyCheckResult(latest, phaseIndex, roundNumber, saved);
         });
@@ -897,6 +993,7 @@ export class DeliveryManager {
         const phase = phases[workPhaseIndex];
         const nextIndex = workPhaseIndex + 1;
         const next = phases[nextIndex];
+        const reconfirming = this.mergeInfo(order)?.state === "reconfirm";
         if (result.status === "stopped")
             return;
         if (result.status === "setup_failed") {
@@ -907,10 +1004,14 @@ export class DeliveryManager {
         }
         const passed = result.status === "passed" || result.status === "none";
         if (passed) {
+            if (next?.type === "review" || next) {
+                if (this.pauseForCostIfNeeded(order.id))
+                    return;
+            }
             if (next?.type === "review") {
                 this.store.run("UPDATE work_orders SET round=? WHERE id=?", roundNumber, order.id);
                 const latest = this.find(order.id);
-                if (phase.askBeforeNext) {
+                if (phase.askBeforeNext && !reconfirming) {
                     this.waitContinue(latest, workPhaseIndex, `before "${next.name}"`, roundNumber);
                     return;
                 }
@@ -918,7 +1019,7 @@ export class DeliveryManager {
                 this.store.after(() => { void this.dispatchReviews(latest.id, nextIndex, roundNumber).catch((error) => this.fail(latest.id, error)); });
                 return;
             }
-            if (phase.askBeforeNext) {
+            if (phase.askBeforeNext && !reconfirming) {
                 this.store.run("UPDATE work_orders SET round=? WHERE id=?", roundNumber, order.id);
                 this.waitContinue(this.find(order.id), workPhaseIndex, next ? `before "${next.name}"` : "before finishing", roundNumber);
                 return;
@@ -965,6 +1066,8 @@ export class DeliveryManager {
             this.finalizeDone(order, "Completed all phases");
             return;
         }
+        if (this.pauseForCostIfNeeded(order.id))
+            return;
         const next = phases[nextIndex];
         if (next.type === "review") {
             if (order.round < 1)
@@ -1006,6 +1109,8 @@ export class DeliveryManager {
         let order = this.find(orderId);
         if (order.status !== "reviewing" || order.phase_index !== phaseIndex || order.round !== round)
             return;
+        if (this.pauseForCostIfNeeded(orderId))
+            return;
         const phase = this.phases(order)[phaseIndex];
         const subject = this.subjectFor(order, phaseIndex, round);
         if (!subject)
@@ -1019,7 +1124,12 @@ export class DeliveryManager {
         }
         const project = this.store.projectRow();
         const inner = this.innerPath(order.repo ?? null, project.workspace_root);
-        const reviewPending = (threadId) => this.store.get("SELECT id FROM deliveries WHERE thread_id=? AND status IN ('queued','accepted') AND routing_reason LIKE ? LIMIT 1", threadId, `review%${orderId} p${phaseIndex} R${round}`);
+        const reviewPending = (threadId) => {
+            const thread = this.store.threadRow(threadId);
+            const busy = !!thread && ["running", "queued", "stopping"].includes(thread.state);
+            const statuses = busy ? "'queued','accepted','applied'" : "'queued','accepted'";
+            return this.store.get(`SELECT id FROM deliveries WHERE thread_id=? AND status IN (${statuses}) AND routing_reason LIKE ? LIMIT 1`, threadId, `review%${orderId} p${phaseIndex} R${round}`);
+        };
         for (const member of missing) {
             const folder = this.reviewerFolder(order, member);
             const pending = reviewPending(member.thread_id);
@@ -1052,6 +1162,9 @@ export class DeliveryManager {
                         this.store.setThreadState(member.thread_id, "queued");
                     continue;
                 }
+                const thread = this.store.threadRow(member.thread_id);
+                if (thread?.state === "resolved")
+                    this.store.setThreadState(member.thread_id, "idle");
                 const subjectRow = this.roundRow(orderId, phaseIndex === 0 ? 0 : phaseIndex - 1, round);
                 const prior = this.store.get("SELECT id FROM deliveries WHERE thread_id=? AND origin='system' AND routing_reason LIKE ? AND created_at >= ? LIMIT 1", member.thread_id, `review ${orderId} p${phaseIndex} R${round}%`, Number(subjectRow?.created_at ?? 0));
                 const config = phase.reviewerConfigs[Math.max(0, member.position - 1)];
@@ -1098,6 +1211,7 @@ export class DeliveryManager {
         if (reviews.length < reviewers.length)
             return;
         const allApproved = reviews.every((r) => r.verdict === "approved" && r.brief_version === order.brief_version);
+        const reconfirming = this.mergeInfo(order)?.state === "reconfirm";
         if (phaseIndex === 0) {
             // Review-first delivery: there is no work thread to send changes back to.
             if (!allApproved) {
@@ -1115,7 +1229,7 @@ export class DeliveryManager {
         const workIndex = phaseIndex - 1;
         const workPhase = this.phases(order)[workIndex];
         if (allApproved) {
-            if (phase.askBeforeNext) {
+            if (phase.askBeforeNext && !reconfirming) {
                 const next = this.phases(order)[phaseIndex + 1];
                 this.waitContinue(order, phaseIndex, next ? `before "${next.name}"` : "before finishing");
                 return;
@@ -1123,10 +1237,12 @@ export class DeliveryManager {
             this.advanceAfterCompletedPhase(order, phaseIndex);
             return;
         }
-        if (order.round >= phase.rounds) {
+        if (order.round >= phase.rounds && !reconfirming) {
             this.askOutOfRounds(order, phaseIndex, round);
             return;
         }
+        if (this.pauseForCostIfNeeded(orderId))
+            return;
         this.setStatus(order.id, "fixing", `Reviews for round ${round} of "${phase.name}" need changes`, { phaseIndex: workIndex, waitingAction: null });
         const latest = this.find(order.id);
         const member = this.implementerForPhase(orderId, workIndex);
@@ -1231,8 +1347,14 @@ export class DeliveryManager {
         // The precheck awaited Git; the brief, phase, round or status may have changed meanwhile. Nothing stale may be recorded.
         if (!member || member.phase_index !== facts.phaseIndex || order.phase_index !== facts.phaseIndex || Number(order.brief_version) !== facts.briefVersion || Number(order.round) !== facts.round || !active)
             throw new WireError("BAD_REQUEST", "The delivery changed while this submission was being checked (the brief or phase restarted). Nothing was submitted; continue with the current brief and call submit_work again.");
-        const nextRound = order.round + 1;
+        const merge = this.mergeInfo(order);
+        const reconfirming = merge?.state === "reconfirm" && facts.phaseIndex === (merge.workIndex ?? -1);
+        const nextRound = reconfirming ? Number(order.round) : order.round + 1;
         const now = Date.now();
+        if (reconfirming) {
+            // Reviewers confirm the new commit in the same round; target movement never uses another round.
+            this.store.run("DELETE FROM work_order_reviews WHERE work_order_id=? AND phase_index=? AND round=?", order.id, merge.reviewIndex ?? this.phases(order).length - 1, nextRound);
+        }
         for (const answer of facts.answers) {
             this.store.run("INSERT OR REPLACE INTO work_order_answers (work_order_id,finding_id,answer,detail,version,created_at) VALUES (?,?,?,?,?,?)", order.id, answer.finding, answer.answer, answer.detail ?? null, facts.version, now);
         }
@@ -1346,11 +1468,48 @@ export class DeliveryManager {
         if (!decision.work_order_id)
             return;
         const order = this.find(decision.work_order_id);
-        if (order.status !== "waiting_user")
-            return;
-        const action = order.waiting_action;
         if (chosenId === "ignore" || outcome === "ignored")
             return; // Ignoring grants nothing, stops nothing and leaves the question for the user to revisit.
+        const info = this.mergeInfo(order);
+        if (info?.state === "asked" && info.decisionId === decision.id) {
+            if (chosenId === "leave") {
+                this.store.tx(() => {
+                    const latest = this.find(order.id);
+                    if (this.mergeInfo(latest)?.decisionId !== decision.id)
+                        return;
+                    this.saveMerge(order.id, { ...info, state: "declined", message: `Left branch ${this.branchOf(order.id, info.workIndex ?? Math.max(0, this.phases(latest).length - 2))} as it is. Nothing was merged.` });
+                });
+                return;
+            }
+            if (chosenId === "merge") {
+                this.mergeWithConsent(order.id);
+                return;
+            }
+            return;
+        }
+        const action = order.waiting_action;
+        if (action === "cost") {
+            if (order.status !== "paused" && order.status !== "waiting_user")
+                return;
+            this.store.tx(() => {
+                const latest = this.find(order.id);
+                if (latest.waiting_action !== "cost")
+                    return;
+                if (chosenId === "stop") {
+                    this.stop(latest.id);
+                    return;
+                }
+                if (chosenId !== "continue")
+                    return;
+                this.store.run("UPDATE work_orders SET cost_ack=1, waiting_action=NULL WHERE id=?", latest.id);
+                const target = (latest.resume_status ?? (this.phases(latest)[latest.phase_index]?.type === "work" ? "working" : "reviewing"));
+                this.setStatus(latest.id, target, "Continuing over the cost limit, as the user chose", { resumeStatus: null, waitingAction: null });
+                this.store.after(() => { void this.advance(latest.id).catch((error) => this.fail(latest.id, error)); });
+            });
+            return;
+        }
+        if (order.status !== "waiting_user")
+            return;
         this.store.tx(() => {
             const latest = this.find(order.id);
             if (latest.status !== "waiting_user")
@@ -1432,8 +1591,10 @@ export class DeliveryManager {
             return this.resumeOrder(order.id);
         if (action === "stop")
             return this.stop(order.id);
+        if (action === "merge")
+            return this.mergeWithConsent(order.id, cited[0] ?? null);
         if (action !== "brief")
-            throw new WireError("BAD_REQUEST", "action must be brief, pause, resume or stop");
+            throw new WireError("BAD_REQUEST", "action must be brief, pause, resume, stop or merge");
         const brief = typeof b.brief === "string" ? b.brief.trim() : "";
         if (!brief)
             throw new WireError("BAD_REQUEST", "brief is required to change the brief");
@@ -1469,6 +1630,7 @@ export class DeliveryManager {
             this.store.run("DELETE FROM work_order_reviews WHERE work_order_id=?", order.id);
             this.store.run("DELETE FROM work_order_answers WHERE work_order_id=?", order.id);
             this.store.run("DELETE FROM work_order_rounds WHERE work_order_id=?", order.id);
+            this.store.run("UPDATE work_orders SET merge_json=NULL WHERE id=?", order.id);
             if (first.type === "review") {
                 const input = order.input_json ? JSON.parse(order.input_json) : null;
                 if (input)
@@ -1558,6 +1720,19 @@ export class DeliveryManager {
         if (order.status !== "paused")
             throw new WireError("BAD_REQUEST", `${order.id} is ${order.status}, not paused.`);
         const target = (order.resume_status ?? (this.phases(order)[order.phase_index]?.type === "work" ? "working" : "reviewing"));
+        if (order.waiting_action === "cost") {
+            // /project deliver resume is the user's own choice to go on over the cost limit.
+            this.store.tx(() => {
+                for (const d of this.store.pendingDecisions(order.id))
+                    if (d.work_order_id === order.id)
+                        this.router.cancelDecision(d.id);
+                this.store.run("UPDATE work_orders SET cost_ack=1, waiting_action=NULL WHERE id=?", order.id);
+                this.setStatus(order.id, target, "Resumed over the cost limit by the user", { resumeStatus: null, waitingAction: null });
+            });
+            this.core.wake();
+            this.store.after(() => { void this.advance(order.id).catch((error) => this.fail(order.id, error)); });
+            return this.view(this.find(order.id));
+        }
         this.store.tx(() => this.setStatus(order.id, target, "Resumed by the user", { resumeStatus: null }));
         this.core.wake();
         this.store.after(() => { void this.advance(order.id).catch((error) => this.fail(order.id, error)); });
@@ -1634,6 +1809,41 @@ export class DeliveryManager {
             }
         });
     }
+    onRunSettled(threadId) {
+        const found = this.roleOf(threadId);
+        if (!found)
+            return;
+        const order = this.store.get("SELECT * FROM work_orders WHERE id=?", found.orderId);
+        if (!order || TERMINAL.includes(order.status))
+            return;
+        this.pauseForCostIfNeeded(order.id);
+    }
+    backupsFor(order, member) {
+        const phase = this.phases(order)[member.phase_index];
+        if (!phase)
+            return [];
+        if (member.role === "reviewer") {
+            const config = phase.reviewerConfigs[Math.max(0, Number(member.position) - 1)];
+            return config?.backups ?? phase.backups ?? [];
+        }
+        return phase.backups ?? [];
+    }
+    effectiveModelOf(member) {
+        const thread = this.store.threadRow(member.thread_id);
+        const project = this.store.projectRow();
+        return thread?.model ?? project.default_model ?? this.defaultModel(thread?.cwd ?? project.workspace_root);
+    }
+    downProviders(orderId) {
+        try {
+            return new Set(JSON.parse(this.store.state(`delivery_down:${orderId}`) ?? "[]"));
+        }
+        catch {
+            return new Set();
+        }
+    }
+    saveDownProviders(orderId, providers) {
+        this.store.setState(`delivery_down:${orderId}`, JSON.stringify([...providers]));
+    }
     onMemberFailure(threadId, reason) {
         const found = this.roleOf(threadId);
         if (!found)
@@ -1643,11 +1853,61 @@ export class DeliveryManager {
             return;
         if (!this.expectedSubmission(order, found.member))
             return;
+        const failureKind = classifyModelFailure(reason);
+        const moved = [];
         this.store.tx(() => {
             const latest = this.find(order.id);
             if (TERMINAL.includes(latest.status) || latest.status === "waiting_user")
                 return;
             const member = this.roleOf(threadId).member;
+            if (failureKind) {
+                const current = this.effectiveModelOf(member);
+                const provider = providerOf(current);
+                const pinned = Number(member.model_pinned) === 1;
+                const down = this.downProviders(latest.id);
+                if (failureKind === "quota" && provider) {
+                    down.add(provider);
+                    this.saveDownProviders(latest.id, down);
+                }
+                // A quota error usually covers the provider: move other members on it before their next run.
+                if (failureKind === "quota" && provider) {
+                    for (const other of this.members(latest.id)) {
+                        if (other.thread_id === threadId || Number(other.model_pinned) === 1)
+                            continue;
+                        const otherModel = this.effectiveModelOf(other);
+                        if (providerOf(otherModel) !== provider)
+                            continue;
+                        const next = chooseBackup(otherModel, this.backupsFor(latest, other), down, (model) => !!this.outside(model));
+                        if (!next)
+                            continue;
+                        this.store.run("UPDATE work_order_members SET model=? WHERE work_order_id=? AND thread_id=?", next, latest.id, other.thread_id);
+                        this.store.run("UPDATE threads SET model=?, model_reason=?, rev=rev+1 WHERE id=?", next, `Delivery ${latest.id}: moved from ${otherModel} after ${failureKind} error`, other.thread_id);
+                        moved.push(other.thread_id);
+                        this.runner.postUpdate(other.thread_id, null, { text: `Moved ${other.thread_id} from ${otherModel} to ${next}: ${provider} had a quota error. The thread and its context stay the same.`, notifyProjectChat: true });
+                    }
+                }
+                if (!pinned) {
+                    const next = chooseBackup(current, this.backupsFor(latest, member), down, (model) => !!this.outside(model));
+                    if (next) {
+                        this.store.run("UPDATE work_order_members SET model=? WHERE work_order_id=? AND thread_id=?", next, latest.id, threadId);
+                        this.store.run("UPDATE threads SET model=?, model_reason=?, rev=rev+1 WHERE id=?", next, `Delivery ${latest.id}: backup after ${failureKind} error on ${current}`, threadId);
+                        moved.push(threadId);
+                        this.runner.postUpdate(threadId, null, { text: `Switched ${threadId} from ${current} to ${next} after a ${failureKind} error (${clip(reason, 200)}). The thread and its context stay the same.`, notifyProjectChat: true });
+                        const queued = this.store.get("SELECT id FROM deliveries WHERE thread_id=? AND status='queued' LIMIT 1", threadId);
+                        if (queued)
+                            this.router.requeue(threadId, "user");
+                        else
+                            this.router.createDelivery({ threadId, origin: "system", reason: `backup model ${latest.id}`, wakeFrom: "user",
+                                payload: formatDeliveryMessage({ delivery: "{{delivery}}", kind: "backup", text: `Your previous run stopped because model ${current} had a ${failureKind} error. This thread now uses ${next} with the same context. Continue from where you left off; ${member.role === "implementer" ? "put the result where your phase says and call submit_work" : "call submit_review with the version from the review request"}. Do not call resolve_self.` }) });
+                        return;
+                    }
+                }
+                const why = pinned ? `The model ${current} was chosen for this delivery, so no backup was tried.` : `No backup model is left for this phase (${this.backupsFor(latest, member).join(", ") || "none configured"}).`;
+                const text = `${threadId} could not run ${current ?? "its model"}: ${failureKind} error (${clip(reason, 300)}). ${why} Choose a model for ${threadId} and run /project deliver resume ${latest.id}.`;
+                this.setStatus(latest.id, "waiting_user", text, { waitingAction: "retry" });
+                this.attention(this.find(latest.id), `${latest.id}: ${text}`, "model");
+                return;
+            }
             const retries = Number(member.retries) + 1;
             this.store.run("UPDATE work_order_members SET retries=? WHERE work_order_id=? AND thread_id=?", retries, order.id, threadId);
             if (retries <= 1) {
@@ -1663,6 +1923,9 @@ export class DeliveryManager {
                 this.attention(this.find(latest.id), `${latest.id}: ${text}`, "failure");
             }
         });
+        if (moved.length)
+            this.store.after(() => { for (const id of moved)
+                this.runner.reconfigure(id); });
     }
     // Peer rules ------------------------------------------------------------------------------------------------------------------
     peerGate(fromId, toId) {
@@ -1689,6 +1952,370 @@ export class DeliveryManager {
             return;
         this.store.setState(key, "1");
         this.attention(this.find(order.id), `Communication breakdown between ${fromId} and ${toId} in ${order.id} round ${order.round}: the peer message limit was reached.`, "peer");
+    }
+    // Gated local merge ----------------------------------------------------------------------------------------------------------
+    mergeReadiness(order, plan) {
+        if (order.status === "paused")
+            return { ok: false, reason: "it is paused. Resume it before merging." };
+        if (order.status !== "done")
+            return { ok: false, reason: `it is ${order.status}, not finished and approved.` };
+        const pending = this.store.all("SELECT id FROM decisions WHERE work_order_id=? AND status='pending'", order.id).map((d) => d.id);
+        if (pending.length)
+            return { ok: false, reason: `it has an open question (${pending.join(", ")}). Answer it first.` };
+        if (!plan.canMerge)
+            return { ok: false, reason: plan.reason };
+        const phases = this.phases(order);
+        const workRound = this.latestRoundRow(order.id, plan.workIndex);
+        if (!workRound || workRound.kind !== "commit")
+            return { ok: false, reason: "no committed result was submitted." };
+        const commit = String(workRound.version);
+        const check = workRound.check_json ? JSON.parse(workRound.check_json) : null;
+        if (!check || check.version !== commit)
+            return { ok: false, reason: `no check result was recorded for ${commit.slice(0, 12)}.` };
+        if (!["passed", "none"].includes(check.status))
+            return { ok: false, reason: `checks did not pass on ${commit.slice(0, 12)} (status ${check.status}).` };
+        for (const [index, phase] of phases.entries()) {
+            if (phase.type !== "review")
+                continue;
+            const reviewers = this.reviewersForPhase(order.id, index);
+            const latest = Number(this.store.get("SELECT MAX(round) AS n FROM work_order_reviews WHERE work_order_id=? AND phase_index=?", order.id, index)?.n ?? 0);
+            const rows = latest ? this.reviewsFor(order.id, index, latest) : [];
+            const reviewed = new Set(rows.map((r) => r.thread_id));
+            const missing = reviewers.filter((m) => !reviewed.has(m.thread_id)).map((m) => m.thread_id);
+            const wrong = rows.find((r) => r.verdict !== "approved" || r.version !== commit || Number(r.brief_version) !== Number(order.brief_version));
+            if (!latest || missing.length || wrong)
+                return { ok: false, reason: `review phase "${phase.name}" has not approved ${commit.slice(0, 12)} at brief version ${order.brief_version}.` };
+        }
+        const target = order.target_branch;
+        if (!order.repo || !target)
+            return { ok: false, reason: "no branch was checked out when this delivery started, so Projects cannot merge it." };
+        return { ok: true, reason: null, commit, target, repo: order.repo, workIndex: plan.workIndex, reviewIndex: plan.reviewIndex };
+    }
+    branchOf(orderId, workIndex) {
+        return String(this.implementerForPhase(orderId, workIndex)?.branch ?? "(branch)");
+    }
+    askMergeQuestion(orderId) {
+        const order = this.find(orderId);
+        if (order.status !== "done")
+            return;
+        const plan = mergePlan(this.phases(order));
+        const readiness = this.mergeReadiness(order, plan);
+        const info = this.mergeInfo(order);
+        const briefVersion = Number(order.brief_version);
+        if (!readiness.ok) {
+            if (info?.state !== "impossible" || info?.message !== readiness.reason || info?.briefVersion !== briefVersion)
+                this.store.tx(() => this.saveMerge(orderId, { state: "impossible", message: readiness.reason, briefVersion, commit: readiness.commit, target: readiness.target }));
+            return;
+        }
+        if (info && info.commit === readiness.commit && info.briefVersion === briefVersion) {
+            if (info.state === "declined")
+                return;
+            if (info.state === "asked" && info.decisionId && this.store.get("SELECT status FROM decisions WHERE id=?", info.decisionId)?.status === "pending")
+                return;
+            if (info.state === "merged" || info.state === "merging" || info.state === "pending")
+                return;
+        }
+        const members = this.members(orderId);
+        const implementer = this.implementerForPhase(orderId, readiness.workIndex) ?? members[0];
+        if (!implementer)
+            return;
+        this.store.tx(() => {
+            // The question belongs to a finished delivery; the implementer thread stays resolved.
+            const decisionId = this.router.insertDecision({
+                threadId: implementer.thread_id, runId: null, source: "work_order", kind: "question", workOrderId: orderId, keepThreadState: true,
+                question: `${orderId} is done: merge commit ${readiness.commit.slice(0, 12)} into ${readiness.target} or leave branch ${this.branchOf(orderId, readiness.workIndex)}? Nothing is pushed.`,
+                options: [
+                    { id: "merge", label: `Merge into ${readiness.target}`, description: "Strict fast-forward of the approved commit into the branch checked out at the start" },
+                    { id: "leave", label: "Leave the branch", description: "Keep the local branch and its folder as they are" },
+                ], freeform: true,
+            });
+            this.saveMerge(orderId, { state: "asked", commit: readiness.commit, target: readiness.target, briefVersion, decisionId, workIndex: readiness.workIndex, reviewIndex: readiness.reviewIndex });
+        });
+    }
+    /** Called after a delivery finishes: ask about merging, or merge automatically when consent was given on the start card. */
+    onDeliveryFinished(orderId) {
+        const order = this.find(orderId);
+        if (order.status !== "done")
+            return;
+        const workflow = this.workflow(order);
+        const plan = mergePlan(this.phases(order));
+        if (!plan.canMerge) {
+            if (this.phases(order).some((p) => p.type === "work" && p.output === "commit")) {
+                const info = this.mergeInfo(order);
+                if (info?.state !== "impossible" || info.message !== plan.reason || info.briefVersion !== Number(order.brief_version))
+                    this.store.tx(() => this.saveMerge(orderId, { state: "impossible", message: plan.reason, briefVersion: Number(order.brief_version) }));
+            }
+            return;
+        }
+        const info = this.mergeInfo(order);
+        if (info?.state === "reconfirm" && info.consent) {
+            void this.requestMerge(orderId, { source: "reconfirm", auto: info.auto });
+            return;
+        }
+        if (info?.state === "merging" || info?.state === "pending") {
+            this.scheduleMerge(orderId);
+            return;
+        }
+        if (workflow.autoMerge === true) {
+            void this.requestMerge(orderId, { source: "auto", auto: true });
+            return;
+        }
+        this.askMergeQuestion(orderId);
+    }
+    scheduleMerge(orderId) {
+        this.mergeChain = this.mergeChain.then(() => this.performMerge(orderId)).catch((error) => {
+            this.fail(orderId, error);
+            try {
+                this.store.tx(() => {
+                    const order = this.find(orderId);
+                    const info = this.mergeInfo(order);
+                    if (!info || !["pending", "merging"].includes(info.state))
+                        return;
+                    this.saveMerge(orderId, { ...info, state: "blocked", message: `The merge stopped with an error: ${error.message}. Run /project deliver merge ${orderId} to try again.` });
+                });
+                this.say(this.find(orderId), `Not merged. The merge stopped with an error: ${error.message}. Run /project deliver merge ${orderId} to try again.`);
+            }
+            catch { }
+        });
+    }
+    requestMerge(orderId, opts) {
+        const order = this.find(orderId);
+        const plan = mergePlan(this.phases(order));
+        const readiness = this.mergeReadiness(order, plan);
+        if (!readiness.ok)
+            throw new WireError("BAD_REQUEST", `${orderId}: ${readiness.reason}`);
+        const info = this.mergeInfo(order);
+        if (info?.state === "merged")
+            return order;
+        const keepMerging = info?.state === "merging" || info?.state === "pending";
+        this.store.tx(() => {
+            const latest = this.find(orderId);
+            if (Number(latest.brief_version) !== Number(order.brief_version))
+                throw new WireError("BAD_REQUEST", `${orderId} changed while the merge was being requested. Nothing was merged.`);
+            this.saveMerge(orderId, {
+                state: keepMerging ? (info?.state ?? "pending") : "pending",
+                commit: readiness.commit, target: readiness.target, briefVersion: Number(latest.brief_version),
+                decisionId: opts.decisionId ?? info?.decisionId, consent: true, auto: opts.auto === true || info?.auto === true,
+                workIndex: readiness.workIndex, reviewIndex: readiness.reviewIndex,
+            });
+        });
+        this.scheduleMerge(orderId);
+        return this.find(orderId);
+    }
+    /** Settles a pending merge question when the user asks to merge directly (command or cited words). */
+    settleMergeQuestion(order, userMessageId) {
+        const info = this.mergeInfo(order);
+        const pending = this.store.all("SELECT * FROM decisions WHERE work_order_id=? AND status='pending'", order.id);
+        for (const decision of pending) {
+            if (decision.id !== info?.decisionId)
+                throw new WireError("BAD_REQUEST", `${order.id} has an open question (${decision.id}). Answer it before merging.`);
+            this.router.settleDecision(decision, "approved", "Merge", "user", userMessageId);
+        }
+    }
+    /** The user's own command `/project deliver merge` or coordinator tool action with the user's words. */
+    mergeWithConsent(orderId, userMessageId) {
+        const order = this.activeOrOne(orderId);
+        this.settleMergeQuestion(order, userMessageId ?? null);
+        const latest = this.find(order.id);
+        const info = this.mergeInfo(latest);
+        if (info?.state === "merged")
+            return latest;
+        return this.requestMerge(latest.id, { source: userMessageId ? "words" : "command", decisionId: info?.decisionId });
+    }
+    async performMerge(orderId) {
+        let sayText = "";
+        const outcome = await this.worktrees.runGit(async () => {
+            let order = this.find(orderId);
+            let info = this.mergeInfo(order);
+            if (!info || !["pending", "merging"].includes(info.state))
+                return { kind: "none" };
+            const briefVersion = Number(order.brief_version);
+            const plan = mergePlan(this.phases(order));
+            const readiness = this.mergeReadiness(order, plan);
+            if (!readiness.ok) {
+                const message = readiness.reason;
+                this.store.tx(() => {
+                    const latest = this.find(orderId);
+                    if (Number(latest.brief_version) !== briefVersion)
+                        return;
+                    this.saveMerge(orderId, { ...(this.mergeInfo(latest) ?? info), state: "blocked", message });
+                });
+                return { kind: "blocked", message };
+            }
+            const target = readiness.target, repo = readiness.repo, commit = readiness.commit;
+            // A crash between the Git merge and the save comes back here with state "merging". The target already at the
+            // approved commit means the merge happened; never merge twice.
+            if (info.state === "merging") {
+                const resolved = await resolveCommit(repo, commit).catch(() => null);
+                if (resolved && await branchExists(repo, target)) {
+                    const head = await worktreeStatus(repo).then((s) => s.head).catch(() => null);
+                    if (head === resolved) {
+                        const message = `Merged into ${target} at ${resolved.slice(0, 12)}. Nothing was pushed.`;
+                        this.store.tx(() => this.saveMerge(orderId, { ...info, state: "merged", commit: resolved, target, briefVersion, consent: true, mergedAt: Date.now(), message }));
+                        return { kind: "merged", target, commit: resolved, already: true, message };
+                    }
+                }
+            }
+            // Every await is followed by a re-read of the brief version, status and gates before anything is saved.
+            order = this.find(orderId);
+            info = this.mergeInfo(order);
+            if (!info || !["pending", "merging"].includes(info.state) || Number(order.brief_version) !== briefVersion)
+                return { kind: "none" };
+            const folder = await checkMergeFolder(repo, target);
+            order = this.find(orderId);
+            info = this.mergeInfo(order);
+            if (!info || !["pending", "merging"].includes(info.state) || Number(order.brief_version) !== briefVersion)
+                return { kind: "none" };
+            const again = this.mergeReadiness(order, mergePlan(this.phases(order)));
+            if (!again.ok)
+                return { kind: "blocked", message: again.reason };
+            if (!folder.ok) {
+                const message = `${folder.reason} Then run /project deliver merge ${orderId}.`;
+                this.store.tx(() => {
+                    const latest = this.find(orderId);
+                    if (Number(latest.brief_version) !== briefVersion)
+                        return;
+                    this.saveMerge(orderId, { ...(this.mergeInfo(latest) ?? info), state: "blocked", commit, target, briefVersion, message });
+                });
+                return { kind: "blocked", message };
+            }
+            const targetState = await inspectMergeTarget(repo, target, commit);
+            order = this.find(orderId);
+            info = this.mergeInfo(order);
+            if (!info || !["pending", "merging"].includes(info.state) || Number(order.brief_version) !== briefVersion)
+                return { kind: "none" };
+            if (targetState.kind === "missing") {
+                const message = `Branch ${target} no longer exists in ${repo}. Recreate it or merge branch ${this.branchOf(orderId, plan.workIndex)} yourself.`;
+                this.store.tx(() => {
+                    const latest = this.find(orderId);
+                    if (Number(latest.brief_version) !== briefVersion)
+                        return;
+                    this.saveMerge(orderId, { ...(this.mergeInfo(latest) ?? info), state: "blocked", commit, target, briefVersion, message });
+                });
+                return { kind: "blocked", message };
+            }
+            if (targetState.kind === "bad-commit") {
+                const message = `${targetState.reason} Nothing was merged.`;
+                this.store.tx(() => {
+                    const latest = this.find(orderId);
+                    if (Number(latest.brief_version) !== briefVersion)
+                        return;
+                    this.saveMerge(orderId, { ...(this.mergeInfo(latest) ?? info), state: "blocked", commit, target, briefVersion, message });
+                });
+                return { kind: "blocked", message };
+            }
+            const resolvedCommit = await resolveCommit(repo, commit).catch(() => commit);
+            if (targetState.kind === "contained" && targetState.head === resolvedCommit) {
+                const message = `Merged into ${target} at ${resolvedCommit.slice(0, 12)}. Nothing was pushed.`;
+                this.store.tx(() => {
+                    const latest = this.find(orderId);
+                    if (Number(latest.brief_version) !== briefVersion)
+                        return;
+                    this.saveMerge(orderId, { ...(this.mergeInfo(latest) ?? info), state: "merged", commit: resolvedCommit, target, briefVersion, consent: true, mergedAt: Date.now(), message });
+                });
+                return { kind: "merged", target, commit: resolvedCommit, already: true, message };
+            }
+            if (targetState.kind === "moved")
+                return this.reworkForMovedTarget(orderId, briefVersion, info, target, plan, resolvedCommit);
+            // All gates hold now; record "merging" before changing the user's branch so a crash can finish cleanly.
+            let proceed = false;
+            this.store.tx(() => {
+                const latest = this.find(orderId);
+                const cur = this.mergeInfo(latest);
+                if (!cur || !["pending", "merging"].includes(cur.state) || Number(latest.brief_version) !== briefVersion)
+                    return;
+                const ready = this.mergeReadiness(latest, mergePlan(this.phases(latest)));
+                if (!ready.ok)
+                    return;
+                this.saveMerge(orderId, { ...cur, state: "merging", commit: resolvedCommit, target, briefVersion, consent: true, workIndex: ready.workIndex, reviewIndex: ready.reviewIndex });
+                proceed = true;
+            });
+            if (!proceed)
+                return { kind: "none" };
+            const result = await fastForward(repo, target, resolvedCommit);
+            if (result.ok) {
+                const message = `Merged into ${target} at ${result.head.slice(0, 12)}. Nothing was pushed.`;
+                this.store.tx(() => {
+                    const latest = this.find(orderId);
+                    const cur = this.mergeInfo(latest);
+                    // A restarted brief has its own merge state; never overwrite it with the old merge.
+                    if (Number(latest.brief_version) !== briefVersion || !cur)
+                        return;
+                    this.saveMerge(orderId, { ...cur, state: "merged", commit: resolvedCommit, target, briefVersion, consent: true, mergedAt: Date.now(), message });
+                });
+                return { kind: "merged", target, commit: result.head, already: false, message };
+            }
+            // A merge that was refused because the target moved goes back through work and review under the same consent.
+            const latestOrder = this.find(orderId);
+            if (result.moved && Number(latestOrder.brief_version) === briefVersion) {
+                const cur = this.mergeInfo(latestOrder) ?? info;
+                return this.reworkForMovedTarget(orderId, briefVersion, cur, target, mergePlan(this.phases(latestOrder)), resolvedCommit);
+            }
+            const message = `${result.reason} Nothing was merged in ${repo}. Commit or stash any changes, stay on ${target}, then run /project deliver merge ${orderId}.`;
+            this.store.tx(() => {
+                const latest = this.find(orderId);
+                if (Number(latest.brief_version) !== briefVersion)
+                    return;
+                this.saveMerge(orderId, { ...(this.mergeInfo(latest) ?? info), state: "blocked", commit: resolvedCommit, target, briefVersion, message });
+            });
+            return { kind: "blocked", message };
+        });
+        if (outcome.kind === "merged") {
+            sayText = outcome.message;
+            const order = this.find(orderId);
+            await this.cleanupAfterMerge(order, outcome.commit);
+            this.say(order, sayText);
+        }
+        else if (outcome.kind === "blocked") {
+            this.say(this.find(orderId), `Not merged. ${outcome.message}`);
+        }
+        else if (outcome.kind === "reconfirm") {
+            this.say(this.find(orderId), outcome.message);
+        }
+    }
+    /** Target moved: send the work back to its thread to bring the target in; checks and reviewers confirm the new commit. */
+    reworkForMovedTarget(orderId, briefVersion, info, target, plan, commit) {
+        let message = "";
+        let done = false;
+        this.store.tx(() => {
+            const latest = this.find(orderId);
+            const cur = this.mergeInfo(latest);
+            if (!cur || Number(latest.brief_version) !== briefVersion)
+                return;
+            const member = this.implementerForPhase(orderId, plan.workIndex);
+            if (!member)
+                return;
+            this.saveMerge(orderId, { ...cur, state: "reconfirm", commit, target, briefVersion, consent: true, workIndex: plan.workIndex, reviewIndex: plan.reviewIndex, message: `Target ${target} moved; ${member.thread_id} is bringing it in.` });
+            const thread = this.store.threadRow(member.thread_id);
+            if (thread?.state === "resolved")
+                this.store.setThreadState(member.thread_id, "idle");
+            this.store.run("UPDATE work_order_members SET reminders=0, retries=0 WHERE work_order_id=? AND thread_id=?", orderId, member.thread_id);
+            this.setStatus(orderId, "working", `Target ${target} moved; bringing it into the branch`, { phaseIndex: plan.workIndex, waitingAction: null, resumeStatus: null, ended: null });
+            const payload = formatDeliveryMessage({
+                delivery: "{{delivery}}", kind: "merge-target",
+                text: `The target branch ${target} moved after this delivery was approved, so Projects cannot fast-forward it yet.\nBring ${target} into your branch ${member.branch} in ${member.worktree_path}: run git merge ${target}, resolve any conflicts so both sides' intent survives, run the phase check, commit, then call submit_work with the new commit. Projects checks again and the reviewers confirm the new commit; this does not use another review round.`,
+            });
+            this.router.createDelivery({ threadId: member.thread_id, origin: "system", payload, reason: `merge target ${orderId} ${target}`, wakeFrom: "user" });
+            message = `Target branch ${target} moved. ${orderId} went back to ${member.thread_id} to bring ${target} in; checks and reviewers confirm the new commit without using a review round.`;
+            done = true;
+        });
+        return done ? { kind: "reconfirm", message } : { kind: "none" };
+    }
+    async cleanupAfterMerge(order, mergedCommit) {
+        const plan = mergePlan(this.phases(order));
+        const members = this.members(order.id);
+        if (plan.canMerge && order.repo) {
+            const member = this.implementerForPhase(order.id, plan.workIndex);
+            if (member?.branch && member.worktree_path) {
+                await this.worktrees.runGit(async () => {
+                    const head = await resolveCommit(order.repo, `refs/heads/${member.branch}`).catch(() => null);
+                    // Only a branch that is exactly the merged commit is safe to delete; unmerged work is never deleted.
+                    if (head === mergedCommit)
+                        await removeWorktree(order.repo, member.worktree_path, member.branch).catch(() => { });
+                });
+            }
+        }
+        await this.cleanupTransient(order, members).catch(() => { });
     }
     // Final report ---------------------------------------------------------------------------------------------------------------
     finalizeDone(order, reason) {
@@ -1739,6 +2366,16 @@ export class DeliveryManager {
         lines.push("## Members", "");
         for (const m of members)
             lines.push(`- ${m.thread_id}: ${m.role}, phase ${m.phase_index + 1}${m.branch ? `, branch ${m.branch}` : ""}${m.output_dir ? `, output ${m.output_dir}` : ""}`);
+        const mergePlanNow = mergePlan(workflow.phases);
+        if (workflow.phases.some((p) => p.type === "work" && p.output === "commit")) {
+            lines.push("", "## Merge", "");
+            if (!mergePlanNow.canMerge)
+                lines.push(`${mergePlanNow.reason}`);
+            else if (workflow.autoMerge === true)
+                lines.push(`Merges into ${order.target_branch ?? "the starting branch"} automatically after your approval on the start card (strict fast-forward; nothing is pushed).`);
+            else
+                lines.push(`Asks whether to merge into ${order.target_branch ?? "the starting branch"} or leave the branch (strict fast-forward; nothing is pushed).`);
+        }
         lines.push("");
         const dir = this.artifactsDir();
         mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -1763,6 +2400,12 @@ export class DeliveryManager {
             for (const member of members)
                 void this.runner.release(member.thread_id);
             void this.cleanupTransient(order, members).catch(() => { });
+            try {
+                this.onDeliveryFinished(order.id);
+            }
+            catch (error) {
+                this.fail(order.id, error);
+            }
         });
     }
     async cleanupTransient(order, members) {
@@ -1791,7 +2434,15 @@ export class DeliveryManager {
         }
     }
     // Daemon integration ---------------------------------------------------------------------------------------------------------
-    activeWork() { return this.checks.busy() || !!this.store.get("SELECT 1 AS x FROM work_orders WHERE status IN ('working','checking','reviewing','fixing') LIMIT 1"); }
-    blocksUpdate() { return this.checks.busy() || !!this.store.get("SELECT 1 AS x FROM work_orders WHERE status='checking' LIMIT 1"); }
+    mergeBusy() {
+        for (const order of this.orders()) {
+            const info = this.mergeInfo(order);
+            if (info && ["pending", "merging"].includes(info.state))
+                return true;
+        }
+        return false;
+    }
+    activeWork() { return this.checks.busy() || this.mergeBusy() || !!this.store.get("SELECT 1 AS x FROM work_orders WHERE status IN ('working','checking','reviewing','fixing') LIMIT 1"); }
+    blocksUpdate() { return this.checks.busy() || this.mergeBusy() || !!this.store.get("SELECT 1 AS x FROM work_orders WHERE status='checking' LIMIT 1"); }
     dispose() { this.checks.dispose(); }
 }

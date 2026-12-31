@@ -896,7 +896,7 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
 
   const reviewerInput = Type.Object({
     model: Type.Optional(Type.String({ description: "provider/modelId" })), thinkingLevel: Type.Optional(StringEnum(thinkingLevels)),
-    focus: Type.Optional(Type.String({ maxLength: 2000 })),
+    focus: Type.Optional(Type.String({ maxLength: 2000 })), backups: Type.Optional(Type.Array(Type.String())),
   });
   const reviewersInput = Type.Union([Type.Number(), Type.Array(reviewerInput)]);
   tool("deliver", "Deliver", "deliver", "Start a /project deliver run using a workflow from its config folder. Work phases run in order; review phases hand all reviews over together.", Type.Object({
@@ -912,6 +912,8 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     rounds: Type.Optional(Type.Number({ minimum: 1, maximum: 10 })),
     focus: Type.Optional(Type.String({ maxLength: 2000, description: "What reviewers should look hardest at" })),
     also: Type.Optional(Type.String({ maxLength: 10000, description: "Extra instructions for every phase in this delivery" })),
+    autoMerge: Type.Optional(Type.Boolean({ description: "Ask to merge the approved commit into the branch checked out at start after completion. Requires the user's own approval on the start card (no timeout)." })),
+    maxCostUsd: Type.Optional(Type.Number({ minimum: 0.0001, description: "Optional cost limit in USD (an estimate at list price). Pauses and asks after running turns finish when reached." })),
     overrideSource: Type.Optional(StringEnum(["user", "coordinator"] as const)),
     phaseOverrides: Type.Optional(Type.Array(Type.Object({
       phase: Type.Union([Type.String(), Type.Number()]), model: Type.Optional(Type.String()), thinkingLevel: Type.Optional(StringEnum(thinkingLevels)),
@@ -942,13 +944,14 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
   tool("preview_delivery", "Preview workflow", "preview_delivery", "Check a workflow file and show its resolved phases, or return every mistake naming file and field. Use after writing a workflow before starting it.", Type.Object({
     workflow: Type.Optional(Type.String({ description: "Workflow folder name; default build" })),
   }), json);
-  tool("update_delivery", "Update delivery", "update_delivery", "Change a delivery's brief, or pause, resume or stop it, citing the user's message that asks for it.", Type.Object({
-    workOrderId: Type.String(), action: StringEnum(["brief", "pause", "resume", "stop"] as const),
+  tool("update_delivery", "Update delivery", "update_delivery", "Change a delivery's brief, merge a finished delivery when the user asks, or pause, resume or stop it, citing the user's message that asks for it.", Type.Object({
+    workOrderId: Type.String(), action: StringEnum(["brief", "pause", "resume", "stop", "merge"] as const),
     brief: Type.Optional(Type.String({ maxLength: 20000 })),
     citedMessageIds: Type.Optional(Type.Array(Type.String(), { description: "User message IDs that ask for this change" })),
     userMessageId: Type.Optional(Type.String({ description: "The user message that asks for this change" })),
     note: Type.Optional(Type.String({ maxLength: 1000 })),
-  }), (r) => (r.briefVersion ? `${r.workOrderId} brief is now version ${r.briefVersion}; all earlier approvals no longer count (status ${r.status}).` : `${r.workOrderId} is now ${r.status}.`));
+  }), (r) => (r.briefVersion ? `${r.workOrderId} brief is now version ${r.briefVersion}; all earlier approvals no longer count (status ${r.status}).`
+    : r.merge_json ? `${r.workOrderId} is now ${r.status}; merge ${JSON.parse(r.merge_json).state === "merged" ? "merged" : "requested"}.` : `${r.workOrderId} is now ${r.status}.`));
 
   tool("route_message", "Route", "route_message", "Forward the user's messages, word for word, to an existing thread.", Type.Object({
     threadId: Type.String(), citedMessageIds: Type.Array(Type.String(), { minItems: 1 }),
@@ -1123,17 +1126,23 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
       lines.push(`Phase ${index + 1}      ${ph.name} (${ph.type}${ph.output ? `, ${ph.output}` : ""}) — ${ph.description}`);
       if (ph.type === "work") {
         lines.push(`  model ${ph.model?.value ?? "project default"}${markFrom(ph.model?.from)} · effort ${ph.thinkingLevel?.value ?? "default"}${markFrom(ph.thinkingLevel?.from)}${ph.check ? ` · check: ${ph.check}` : ""}${ph.askBeforeNext ? " · waits for you before going on" : ""}`);
+        if (ph.backups?.length) lines.push(`  backups: ${ph.backups.join(", ")}`);
       } else {
         lines.push(`  reviewers ${ph.reviewers}${markFrom(ph.reviewersFrom)} · rounds ${ph.rounds}${markFrom(ph.roundsFrom)}${ph.askBeforeNext ? " · waits for you before going on" : ""}`);
-        for (const [i, r] of (ph.reviewerConfigs ?? []).entries()) lines.push(`    review ${i + 1}: ${r.model ?? "project default"}${markFrom(r.modelFrom)} · ${r.thinkingLevel ?? "default"}${markFrom(r.thinkingFrom)}${r.focus ? ` · focus: ${String(r.focus).slice(0, 160)}` : ""}`);
+        for (const [i, r] of (ph.reviewerConfigs ?? []).entries()) lines.push(`    review ${i + 1}: ${r.model ?? "project default"}${markFrom(r.modelFrom)} · ${r.thinkingLevel ?? "default"}${markFrom(r.thinkingFrom)}${r.focus ? ` · focus: ${String(r.focus).slice(0, 160)}` : ""}${r.backups?.length ? ` · backups: ${r.backups.join(", ")}` : ""}`);
       }
     }
-    lines.push("At the end   Local branches and file outputs kept; nothing pushed or merged in this version");
+    const hasCommit = (p.phases ?? []).some((ph: any) => ph.type === "work" && ph.output === "commit");
+    if (p.autoMerge === true) lines.push("Auto-merge   Yes: after completion, merges the approved commit into the branch checked out at start (strict fast-forward; nothing pushed). Waits for your own approval here, with no timeout.");
+    else if (hasCommit && p.mergeNote) lines.push(`At the end   ${p.mergeNote}`);
+    else if (hasCommit) lines.push("At the end   Asks whether to merge the approved commit into the branch checked out at start or leave the branch; nothing pushed");
+    else lines.push("At the end   File outputs are kept; nothing pushed");
+    if (typeof p.maxCostUsd === "number") lines.push(`Cost limit   $${p.maxCostUsd} (an estimate at list price; running turns finish, then it pauses and asks)`);
     if (params.input) lines.push(`Input        ${String(params.input).slice(0, 300)}`);
     if (params.also) lines.push(`Extra        ${String(params.also).slice(0, 300)}`);
     if (params.assumptions) lines.push(`Assumes      ${String(params.assumptions).slice(0, 300)}`);
     if (params.brief) lines.push(`Brief        ${String(params.brief).slice(0, 400)}`);
-    const start = p.needsApproval ? "Waits for your own approval (no timeout): the coordinator chose some settings"
+    const start = p.needsApproval ? (p.autoMerge === true ? "Waits for your own approval (no timeout) before starting with auto-merge" : "Waits for your own approval (no timeout): the coordinator chose some settings")
       : cardSeconds(p) === 0 ? "Starts now" : `Starts in ${Math.round(cardSeconds(p))} s without a reply`;
     lines.push(`${start} · Start now · Change in chat · Cancel`);
     return lines.join("\n");
@@ -1177,6 +1186,8 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
       ...(o.roundsLimit ? [`Rounds: ${o.round} of ${o.roundsLimit}${o.checkStatus ? ` · checks ${o.checkStatus}` : ""}`] : []),
       `Phases: ${o.phases.map((p: any, i: number) => `${i + 1}. ${p.name} (${p.type}${p.output ? `, ${p.output}` : ""})`).join(" → ")}`,
       `Members: ${d.members.map((m: any) => `${m.threadId} p${m.phaseIndex + 1} ${m.role}${m.model ? ` ${m.model}` : ""}${m.branch ? ` ${m.branch}` : ""}`).join("; ")}`,
+      `Cost: about $${Number(o.costUsd ?? 0).toFixed(4)}${o.maxCostUsd ? ` of $${o.maxCostUsd} limit` : ""} (an estimate at list price)${o.autoMerge ? " · auto-merge after approval" : ""}`,
+      ...(o.mergeState ? [`Merge: ${o.mergeState}${o.mergeMessage ? ` — ${o.mergeMessage}` : ""}`] : []),
     ];
     for (const r of d.rounds) if (r.check) {
       const c = r.check;
@@ -1211,7 +1222,16 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
       showText(ctx, lines.join("\n"));
       return;
     }
-    if (["pause", "resume", "stop"].includes(first)) {
+    if (["pause", "resume", "stop", "merge"].includes(first)) {
+      if (first === "merge") {
+        const result = await send("deliver_merge", { workOrderId: rest || undefined });
+        await refresh(need());
+        let info: any = null;
+        try { info = result.merge_json ? JSON.parse(result.merge_json) : null; } catch {}
+        notify(ctx, info?.state === "merged" ? `${result.id} is already merged into ${info.target}.`
+          : `${result.id}: merging into ${info?.target ?? "the starting branch"}. The result follows as a report; nothing is pushed.`);
+        return;
+      }
       const result = await send(`deliver_${first}`, { workOrderId: rest || undefined });
       await refresh(need());
       notify(ctx, first === "pause" ? `${result.id} is paused. /project deliver resume ${result.id} continues.`
@@ -1238,7 +1258,7 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
       const preview = await send("preview_delivery", body);
       body.previewFingerprint = preview.fingerprint;
       const card = deliveryCardText(thread.title, body, preview);
-      const chosen = await chooseStartCard(ctx, card, cardSeconds(preview), undefined, !!preview.needsApproval);
+      const chosen = await chooseStartCard(ctx, card, preview.needsApproval ? null : cardSeconds(preview), undefined, !!preview.needsApproval);
       if (chosen === "change") { notify(ctx, "Nothing was started. Tell the coordinator what to change, then say deliver again."); return; }
       if (chosen !== "start") { notify(ctx, "Cancelled. Nothing was started."); return; }
       const result = await send("deliver", body);
@@ -1250,7 +1270,7 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     const preview = await send("preview_delivery", body);
     body.previewFingerprint = preview.fingerprint;
     const card = deliveryCardText(body.title as string, body, preview);
-    const chosen = await chooseStartCard(ctx, card, cardSeconds(preview), undefined, !!preview.needsApproval);
+    const chosen = await chooseStartCard(ctx, card, preview.needsApproval ? null : cardSeconds(preview), undefined, !!preview.needsApproval);
     if (chosen === "change") { notify(ctx, "Nothing was started. Tell the coordinator what to change, then say deliver again."); return; }
     if (chosen !== "start") { notify(ctx, "Cancelled. Nothing was started."); return; }
     const result = await send("deliver", body);

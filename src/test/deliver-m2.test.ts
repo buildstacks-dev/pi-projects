@@ -1,0 +1,559 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { describe, test } from "node:test";
+import { coordinator, type Ask, register, sleep, until, type World, world } from "./helpers.js";
+
+const done = { text: "ok" } as const;
+const call = (name: string, args: unknown) => ({ tools: [{ name, args }] });
+const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+const q = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
+function repo(dir: string): void {
+  git(dir, "init", "-q", "-b", "main");
+  git(dir, "config", "user.name", "Test"); git(dir, "config", "user.email", "test@example.com");
+  writeFileSync(path.join(dir, "a.txt"), "one\n");
+  git(dir, "add", "-A"); git(dir, "commit", "-q", "-m", "start");
+}
+function workflow(dir: string, name: string, def: unknown, prompts: Record<string, string> = {}): void {
+  const folder = path.join(dir, "deliver", "workflows", name);
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(path.join(folder, "workflow.json"), JSON.stringify(def, null, 2));
+  for (const [file, text] of Object.entries(prompts)) writeFileSync(path.join(folder, file), text);
+}
+const role = (ask: Ask): "implementer" | "reviewer" | null => {
+  const m = /You are the (implementer|reviewer) for delivery/.exec(ask.system);
+  return m ? m[1] as "implementer" | "reviewer" : null;
+};
+const phaseOf = (ask: Ask): string => /Your phase is "([^"]+)"/.exec(ask.system)?.[1] ?? "";
+const outputOf = (ask: Ask): "commit" | "files" => /Work in your own branch/.test(ask.system) ? "commit" : "files";
+const sha = (ask: Ask) => [...ask.all.matchAll(/HEAD_SHA=([0-9a-f]{40})/g)].map((m) => m[1]!).at(-1)!;
+const outputDirOf = (ask: Ask) => {
+  const matches = [...ask.all.matchAll(/Put the (?:updated )?result here: ([^\n]+?)(?: on branch |\n|$)|Result location: ([^\n]+)/g)];
+  const last = matches.at(-1);
+  return (last?.[1] ?? last?.[2] ?? "").trim();
+};
+const findingsOf = (ask: Ask) => [...new Set([...ask.all.matchAll(/P\d+R\d+-[A-Z]\d+/g)].map((m) => m[0]))];
+
+interface ScriptOptions {
+  verdict?: (ask: Ask, round: number, phase: string) => "approved" | "changes_needed";
+  delay?: (ask: Ask) => number;
+  write?: (ask: Ask, phase: string, dir: string) => string;
+}
+function scripted(options: ScriptOptions = {}) {
+  const commandFor = (ask: Ask, phase: string, fixing: boolean) => {
+    if (ask.last.includes("kind=\"merge-target\"")) return `git merge main --no-edit -m merge-target && echo HEAD_SHA=$(git rev-parse HEAD)`;
+    if (outputOf(ask) === "commit") {
+      return `printf '%s\\n' "$RANDOM$RANDOM" > a.txt && git add a.txt && git commit -qm "${fixing ? "fix" : "change"}" && echo HEAD_SHA=$(git rev-parse HEAD)`;
+    }
+    const dir = outputDirOf(ask);
+    if (options.write) return options.write(ask, phase, dir);
+    return `mkdir -p ${q(dir)} && printf '%s\\n' ${q(`${phase} ${fixing ? "fixed" : "v1"}`)} > ${q(path.join(dir, phase.toLowerCase().replace(/\s+/g, "-") + ".txt"))}`;
+  };
+  return async (ask: Ask) => {
+    const r = role(ask);
+    if (!r) return done;
+    const phase = phaseOf(ask);
+    if (options.delay) await sleep(options.delay(ask));
+    if (r === "implementer") {
+      if (ask.lastRole === "tool") {
+        const fixing = ask.all.includes("<delivery-reviews");
+        const answers = fixing ? findingsOf(ask).map((finding) => ({ finding, answer: "fixed", detail: "fixed and covered" })) : undefined;
+        const commit = outputOf(ask) === "commit" ? sha(ask) : undefined;
+        return call("submit_work", { ...(commit ? { commit } : {}), summary: `${phase} done`, answers });
+      }
+      if (ask.last.includes("<phase-task") || ask.last.includes("<delivery-check") || ask.last.includes("<delivery-reviews")
+        || ask.last.includes("kind=\"continue\"") || ask.last.includes("kind=\"retry\"") || ask.last.includes("kind=\"backup\"")
+        || ask.last.includes("kind=\"merge-target\"") || ask.last.includes("<delivery-reminder"))
+        return call("bash", { command: commandFor(ask, phase, ask.last.includes("<delivery-check") || ask.last.includes("<delivery-reviews")) });
+      return done;
+    }
+    if (ask.lastRole === "tool") return done;
+    if (ask.last.includes("<review-request")) {
+      const round = Number(/round="(\d+)"/.exec(ask.last)?.[1] ?? "1");
+      const version = /version="([^"]+)"/.exec(ask.last)![1]!;
+      const verdict = options.verdict?.(ask, round, phase) ?? "approved";
+      const findings = verdict === "changes_needed" ? [{ blocking: true, title: "Wrong value", what: "The result has the wrong value", steps: "read it", expected: "fixed", where: "a.txt", criterion: "1" }] : [];
+      return call("submit_review", { version, verdict, findings });
+    }
+    return done;
+  };
+}
+async function answerDecision(w: World, decisionId: string, text: string, outcome: "approved" | "declined" | "answered" = "answered") {
+  const userMessageId = await w.ask(text);
+  return w.client.request("answer_decision", { decisionId, userMessageId, outcome, answer: text });
+}
+async function start(w: World, extra: Record<string, unknown> = {}, message = "Please do the work") {
+  const cited = await w.ask(message);
+  return w.client.request("deliver", { title: "Test delivery", brief: "Do the work in the brief", citedMessageIds: [cited], ...extra });
+}
+async function crashAndReconnect(w: World): Promise<void> {
+  const pid = w.supervisorPid();
+  assert.ok(pid, "there is a supervisor to crash");
+  process.kill(pid, "SIGKILL");
+  await until("crashed supervisor gone", () => { try { process.kill(pid, 0); return false; } catch { return true; } }, 5000);
+  await w.reconnect();
+}
+function addAltProvider(agentDir: string): void {
+  const file = path.join(agentDir, "models.json");
+  const cfg = JSON.parse(readFileSync(file, "utf8"));
+  const model = cfg.providers.fake.models[0];
+  cfg.providers.alt = { ...cfg.providers.fake, models: [{ ...model, id: "alt" }] };
+  writeFileSync(file, JSON.stringify(cfg));
+}
+const mergeQuestion = async (w: World, orderId: string) => until(`merge question for ${orderId}`, async () => {
+  const snap = await w.snapshot();
+  return snap.decisions.find((d) => d.workOrderId === orderId && d.options?.some((o: any) => o.id === "merge"));
+}, 20_000);
+
+describe("deliver M2", { concurrency: 4 }, () => {
+  test("gated local merge asks once, merges the exact approved commit by fast-forward, and leave keeps the branch", async () => {
+    const w = await world(scripted(), { setup: (x) => { repo(x.workspace); } });
+    try {
+      const base = git(w.workspace, "rev-parse", "HEAD");
+      await start(w, { workflow: "build", title: "Merge me" });
+      const q1 = await mergeQuestion(w, "D01");
+      const order = (await w.snapshot()).workOrders!.find((o) => o.id === "D01")!;
+      assert.equal(order.status, "done");
+      assert.equal(order.mergeState, "asked");
+      assert.deepEqual(q1.options!.map((o: any) => o.id), ["merge", "leave"]);
+      assert.match(q1.question, /merge commit/);
+      assert.equal(git(w.workspace, "rev-parse", "HEAD"), base, "nothing merged before the user answers");
+      // The user's own words select Merge; vague answers leave the question open.
+      const vague = await w.ask("maybe later");
+      await assert.rejects(w.client.request("answer_decision", { decisionId: q1.id, userMessageId: vague, outcome: "approved", answer: "Merge" }), /NEEDS_CONFIRM|does not plainly select/);
+      await answerDecision(w, q1.id, "merge it", "approved");
+      const merged = await until("merged", async () => {
+        const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
+        return o?.mergeState === "merged" ? o : undefined;
+      }, 15_000);
+      assert.equal(git(w.workspace, "rev-parse", "HEAD"), merged.version, "main fast-forwarded to the exact approved commit");
+      assert.equal(git(w.workspace, "rev-list", "--count", `${base}..HEAD`), "1", "one commit, no merge commit");
+      await until("merged branch cleaned up", () => !git(w.workspace, "branch", "--format=%(refname:short)").split("\n").includes(order.branches[0]!), 5000);
+      // Leave keeps the branch and changes nothing.
+      await start(w, { workflow: "build", title: "Leave it" });
+      const q2 = await mergeQuestion(w, "D02");
+      const before = git(w.workspace, "rev-parse", "HEAD");
+      await answerDecision(w, q2.id, "leave it", "answered");
+      await until("declined", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D02")?.mergeState === "declined");
+      assert.equal(git(w.workspace, "rev-parse", "HEAD"), before);
+      const o2 = (await w.snapshot()).workOrders!.find((o) => o.id === "D02")!;
+      assert.ok(git(w.workspace, "branch", "--format=%(refname:short)").split("\n").includes(o2.branches[0]!), "left branch kept");
+      // /project deliver merge works after leaving, even with no pending question.
+      await w.client.request("deliver_merge", { workOrderId: "D02" });
+      const merged2 = await until("merged by command", async () => {
+        const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D02");
+        return o?.mergeState === "merged" ? o : undefined;
+      }, 15_000);
+      assert.equal(git(w.workspace, "rev-parse", "HEAD"), merged2.version);
+    } finally { await w.close(); }
+  });
+
+  test("a workflow without a review phase cannot be merged by Projects, and files deliveries have nothing to merge", async () => {
+    const w = await world(scripted(), { setup: (x) => {
+      repo(x.workspace);
+      workflow(x.projectDir, "commit-only", { description: "commit only", phases: [{ name: "Build", type: "work", description: "build", output: "commit" }] });
+      workflow(x.projectDir, "files-only", { description: "files only", phases: [{ name: "Write", type: "work", description: "write", output: "files" }] });
+    } });
+    try {
+      await start(w, { workflow: "commit-only", title: "No review" });
+      const o = await until("commit-only done", async () => {
+        const snap = await w.snapshot();
+        return snap.workOrders?.find((x) => x.id === "D01")?.status === "done" ? snap : undefined;
+      }, 20_000);
+      assert.equal(o.decisions.some((d) => d.workOrderId === "D01" && d.options?.some((x: any) => x.id === "merge")), false);
+      assert.equal(o.workOrders![0]!.mergeState, "impossible");
+      assert.match(o.workOrders![0]!.mergeMessage!, /no review phase/i);
+      const before = git(w.workspace, "rev-parse", "HEAD");
+      await assert.rejects(w.client.request("deliver_merge", { workOrderId: "D01" }), /no review phase/i);
+      assert.equal(git(w.workspace, "rev-parse", "HEAD"), before);
+      await start(w, { workflow: "files-only", title: "Files only" });
+      await until("files-only done", async () => (await w.snapshot()).workOrders?.find((x) => x.id === "D02")?.status === "done", 20_000);
+      const files = (await w.snapshot()).workOrders!.find((x) => x.id === "D02")!;
+      assert.equal(files.mergeState, null);
+      await assert.rejects(w.client.request("deliver_merge", { workOrderId: "D02" }), /files|no review phase/i);
+    } finally { await w.close(); }
+  });
+
+  test("merge gates are checked at merge time: approvals, checks, brief version, pause and open questions", async () => {
+    const w = await world(scripted(), { setup: (x) => { repo(x.workspace); } });
+    try {
+      await start(w, { workflow: "build", title: "Gates" });
+      const q = await mergeQuestion(w, "D01");
+      const order = (await w.snapshot()).workOrders!.find((o) => o.id === "D01")!;
+      const commit = order.version!;
+      const round = w.store((s) => s.get("SELECT check_json FROM work_order_rounds WHERE work_order_id='D01' AND phase_index=0 AND number=1")!);
+      const review = w.store((s) => s.get("SELECT verdict, brief_version FROM work_order_reviews WHERE work_order_id='D01'")!);
+      const mainBefore = git(w.workspace, "rev-parse", "HEAD");
+      // checks failed
+      w.store((s) => s.tx(() => s.run("UPDATE work_order_rounds SET check_json=? WHERE work_order_id='D01' AND phase_index=0 AND number=1", JSON.stringify({ status: "failed", version: commit, kind: "commit" }))));
+      await assert.rejects(w.client.request("deliver_merge", { workOrderId: "D01" }), /checks did not pass/i);
+      w.store((s) => s.tx(() => s.run("UPDATE work_order_rounds SET check_json=? WHERE work_order_id='D01' AND phase_index=0 AND number=1", round.check_json)));
+      // review not approved / wrong brief version
+      w.store((s) => s.tx(() => s.run("UPDATE work_order_reviews SET verdict='changes_needed' WHERE work_order_id='D01'")));
+      await assert.rejects(w.client.request("deliver_merge", { workOrderId: "D01" }), /has not approved/i);
+      w.store((s) => s.tx(() => s.run("UPDATE work_order_reviews SET verdict=?, brief_version=? WHERE work_order_id='D01'", review.verdict, 2)));
+      await assert.rejects(w.client.request("deliver_merge", { workOrderId: "D01" }), /has not approved/i);
+      w.store((s) => s.tx(() => s.run("UPDATE work_order_reviews SET brief_version=? WHERE work_order_id='D01'", review.brief_version)));
+      // paused
+      w.store((s) => s.tx(() => s.run("UPDATE work_orders SET status='paused' WHERE id='D01'")));
+      await assert.rejects(w.client.request("deliver_merge", { workOrderId: "D01" }), /paused/i);
+      w.store((s) => s.tx(() => s.run("UPDATE work_orders SET status='done' WHERE id='D01'")));
+      // another open question
+      w.store((s) => s.tx(() => s.run(`INSERT INTO decisions (id,project_id,thread_id,run_id,source,work_order_id,kind,question,options_json,allow_freeform,status,created_at)
+        VALUES ('DEC900',?, (SELECT thread_id FROM work_order_members WHERE work_order_id='D01' LIMIT 1), NULL, 'work_order', 'D01', 'question', 'Other question?', NULL, 1, 'pending', ?)`, s.projectId, Date.now())));
+      await assert.rejects(w.client.request("deliver_merge", { workOrderId: "D01" }), /open question/i);
+      w.store((s) => s.tx(() => s.run("DELETE FROM decisions WHERE id='DEC900'")));
+      assert.equal(git(w.workspace, "rev-parse", "HEAD"), mainBefore, "failed gates changed nothing");
+      await w.client.request("deliver_merge", { workOrderId: "D01" });
+      await until("merged after gates pass", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.mergeState === "merged", 15_000);
+      assert.equal(git(w.workspace, "rev-parse", "HEAD"), commit);
+    } finally { await w.close(); }
+  });
+
+  test("dirty or switched user folder leaves everything ready with instructions; target moved goes back, rechecks and re-confirms in the same round", async () => {
+    const w = await world(scripted(), { setup: (x) => { repo(x.workspace); } });
+    try {
+      // Dirty folder
+      await start(w, { workflow: "build", title: "Dirty folder" });
+      const q1 = await mergeQuestion(w, "D01");
+      const commit1 = (await w.snapshot()).workOrders!.find((o) => o.id === "D01")!.version!;
+      writeFileSync(path.join(w.workspace, "dirty.txt"), "uncommitted\n");
+      await answerDecision(w, q1.id, "merge", "approved");
+      const blocked = await until("blocked on dirty folder", async () => {
+        const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
+        return o?.mergeState === "blocked" ? o : undefined;
+      }, 10_000);
+      assert.match(blocked.mergeMessage!, /uncommitted changes/i);
+      assert.match(blocked.mergeMessage!, /deliver merge D01/i);
+      assert.notEqual(git(w.workspace, "rev-parse", "HEAD"), commit1);
+      // Clean it and retry with the command.
+      execFileSync("rm", [path.join(w.workspace, "dirty.txt")]);
+      await w.client.request("deliver_merge", { workOrderId: "D01" });
+      await until("merged after cleaning", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.mergeState === "merged", 15_000);
+      assert.equal(git(w.workspace, "rev-parse", "HEAD"), commit1);
+      // Switched branch
+      await start(w, { workflow: "build", title: "Other branch" });
+      const q2 = await mergeQuestion(w, "D02");
+      const commit2 = (await w.snapshot()).workOrders!.find((o) => o.id === "D02")!.version!;
+      git(w.workspace, "checkout", "-q", "-b", "other");
+      await answerDecision(w, q2.id, "merge", "approved");
+      const blocked2 = await until("blocked on another branch", async () => {
+        const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D02");
+        return o?.mergeState === "blocked" ? o : undefined;
+      }, 10_000);
+      assert.match(blocked2.mergeMessage!, /not on main/i);
+      assert.equal(git(w.workspace, "rev-parse", "main"), commit1);
+      git(w.workspace, "checkout", "-q", "main");
+      await w.client.request("deliver_merge", { workOrderId: "D02" });
+      await until("merged after switching back", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D02")?.mergeState === "merged", 15_000);
+      assert.equal(git(w.workspace, "rev-parse", "HEAD"), commit2);
+      // Target moved: work goes back to its thread, checks rerun, reviewers confirm the new commit in the same round.
+      await start(w, { workflow: "build", title: "Target moved" });
+      const q3 = await mergeQuestion(w, "D03");
+      writeFileSync(path.join(w.workspace, "moved.txt"), "target moved\n");
+      git(w.workspace, "add", "moved.txt"); git(w.workspace, "commit", "-qm", "target moved");
+      const movedHead = git(w.workspace, "rev-parse", "HEAD");
+      const roundsBefore = Number((await w.snapshot()).workOrders!.find((o) => o.id === "D03")!.round);
+      const asksBefore = w.asks.length;
+      await answerDecision(w, q3.id, "merge", "approved");
+      await until("merged after target moved", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D03")?.mergeState === "merged", 30_000);
+      const after = (await w.snapshot()).workOrders!.find((o) => o.id === "D03")!;
+      assert.equal(Number(after.round), roundsBefore, "re-confirming a moved target uses no new round");
+      const head = git(w.workspace, "rev-parse", "HEAD");
+      assert.notEqual(head, movedHead, "merged the new commit");
+      assert.equal(git(w.workspace, "merge-base", "--is-ancestor", movedHead, head).length, 0);
+      assert.equal(existsSync(path.join(w.workspace, "moved.txt")), true, "target's new commit survives the merge");
+      assert.equal(readFileSync(path.join(w.workspace, "a.txt"), "utf8").trim() !== "", true);
+      const newAsks = w.asks.slice(asksBefore);
+      assert.equal(newAsks.some((a) => role(a) === "implementer" && a.last.includes("kind=\"merge-target\"")), true, "work went back to its thread");
+      const st: any = await w.client.request("delivery_status", { workOrderId: "D03" });
+      assert.equal(st.reviews.every((r: any) => r.version === head && r.verdict === "approved"), true);
+      assert.equal(st.rounds.find((r: any) => r.phaseIndex === 0).check.version, head, "checks ran on the new commit");
+    } finally { await w.close(); }
+  });
+
+  test("a crash between merging and saving finishes cleanly and never merges twice", async () => {
+    const w = await world(scripted(), { setup: (x) => { repo(x.workspace); } });
+    try {
+      await start(w, { workflow: "build", title: "Crash after merge" });
+      await mergeQuestion(w, "D01");
+      const o1 = (await w.snapshot()).workOrders!.find((o) => o.id === "D01")!;
+      const commit1 = o1.version!;
+      // Simulate: Git merge happened, the supervisor died before saving "merged".
+      git(w.workspace, "merge", "--ff-only", commit1);
+      w.store((s) => s.tx(() => {
+        s.run("UPDATE decisions SET status='cancelled' WHERE work_order_id='D01' AND status='pending'");
+        s.run("UPDATE work_orders SET merge_json=? WHERE id='D01'", JSON.stringify({ state: "merging", commit: commit1, target: "main", briefVersion: 1, consent: true, workIndex: 0, reviewIndex: 1 }));
+      }));
+      await crashAndReconnect(w);
+      await until("crash after merge finishes merged", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.mergeState === "merged", 15_000);
+      assert.equal(git(w.workspace, "rev-parse", "HEAD"), commit1);
+      assert.equal(git(w.workspace, "rev-list", "--count", "--merges", "HEAD"), "0", "no merge commit");
+      // Second delivery, crash before the Git merge actually happened: resume performs it exactly once.
+      await start(w, { workflow: "build", title: "Crash before merge" });
+      await mergeQuestion(w, "D02");
+      const o2 = (await w.snapshot()).workOrders!.find((o) => o.id === "D02")!;
+      const commit2 = o2.version!;
+      w.store((s) => s.tx(() => {
+        s.run("UPDATE decisions SET status='cancelled' WHERE work_order_id='D02' AND status='pending'");
+        s.run("UPDATE work_orders SET merge_json=? WHERE id='D02'", JSON.stringify({ state: "merging", commit: commit2, target: "main", briefVersion: 1, consent: true, workIndex: 0, reviewIndex: 1 }));
+      }));
+      await crashAndReconnect(w);
+      await until("resumed merge finishes", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D02")?.mergeState === "merged", 15_000);
+      assert.equal(git(w.workspace, "rev-parse", "HEAD"), commit2);
+    } finally { await w.close(); }
+  });
+
+  test("auto-merge needs the user's approval on the start card, which has no timeout and names it clearly", async () => {
+    const tag = (text: string) => /\[(M\d+)[^\]]*\]\s*$/.exec(text)?.[1];
+    const isCoordinator = (a: Ask) => !role(a) && a.system.includes("You coordinate a Pi project");
+    const coordinatorScript = async (ask: Ask) => {
+      if (!ask.system.includes("You coordinate a Pi project")) return scripted()(ask);
+      if (ask.lastRole === "tool") return { text: "Done." };
+      if (ask.last.includes("auto merge please")) return call("deliver", { workflow: "autowork", brief: "Auto merge from chat", citedMessageIds: [tag(ask.last)!], autoMerge: true });
+      return { text: "Hello." };
+    };
+    const w = await world(coordinatorScript, { setup: (x) => {
+      repo(x.workspace);
+      workflow(x.projectDir, "autowork", { description: "auto merging build", autoMerge: true, phases: [
+        { name: "Build", type: "work", description: "build", output: "commit" },
+        { name: "Review", type: "review", description: "review" },
+      ] });
+      workflow(x.projectDir, "plainbuild", { description: "plain build", phases: [
+        { name: "Build", type: "work", description: "build", output: "commit" },
+        { name: "Review", type: "review", description: "review" },
+      ] });
+    } });
+    register(w);
+    const card = (request: any) => request.method === "select" && Array.isArray(request.options) && request.options.includes("Start now");
+    const host = await coordinator(w, { env: { PI_PROJECTS_DELIVER_CONFIRM_MS: "250" }, ignore: (r) => card(r) });
+    try {
+      await host.send("/project open Test");
+      await sleep(200);
+      // From workflow.json: card waits for approval with no timeout and names auto-merge.
+      const deliverCommand = host.send("/project deliver autowork Build it").catch((error) => error);
+      const first = await until("auto-merge card", () => host.dialogs.find((r) => card(r) && /Auto-merge/.test(r.title)), 10_000);
+      assert.match(first.title, /Auto-merge\s+Yes/);
+      assert.match(first.title, /Waits for your own approval \(no timeout\)/);
+      await sleep(600);
+      assert.equal((await w.snapshot()).workOrders?.length ?? 0, 0, "the timeout never starts an auto-merge delivery");
+      host.pi.write({ type: "extension_ui_response", id: first.id, value: "Start now" });
+      await deliverCommand;
+      await until("auto merged from file", async () => {
+        const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
+        return o?.status === "done" && o.mergeState === "merged" ? o : undefined;
+      }, 25_000);
+      const o1 = (await w.snapshot()).workOrders!.find((x) => x.id === "D01")!;
+      assert.equal(git(w.workspace, "rev-parse", "HEAD"), o1.version);
+      assert.equal((await w.snapshot()).decisions.some((d) => d.workOrderId === "D01" && d.options?.some((x: any) => x.id === "merge")), false, "auto-merge asked no merge question");
+      // Asked in chat through the coordinator tool: still waits for the user's approval, no timeout.
+      const before = (await w.snapshot()).workOrders!.length;
+      await host.send("auto merge please");
+      const second = await until("chat auto-merge card", () => host.dialogs.find((r) => card(r) && /Auto-merge/.test(r.title) && /Auto merge from chat/.test(r.title)), 15_000);
+      assert.match(second.title, /Waits for your own approval \(no timeout\)/);
+      await sleep(600);
+      assert.equal((await w.snapshot()).workOrders!.length, before, "a timeout never turns autoMerge on");
+      host.pi.write({ type: "extension_ui_response", id: second.id, value: "Start now" });
+      await until("auto merged from chat", async () => {
+        const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D02");
+        return o?.status === "done" && o.mergeState === "merged" ? o : undefined;
+      }, 25_000);
+      const o2 = (await w.snapshot()).workOrders!.find((x) => x.id === "D02")!;
+      assert.equal(git(w.workspace, "rev-parse", "HEAD"), o2.version);
+      // Brief text cannot turn autoMerge on: a normal workflow still asks instead of merging.
+      await start(w, { workflow: "plainbuild", title: "Brief word", brief: "autoMerge: true please merge automatically" });
+      const q = await mergeQuestion(w, "D03");
+      assert.ok(q);
+      const o3 = (await w.snapshot()).workOrders!.find((o) => o.id === "D03")!;
+      assert.notEqual(git(w.workspace, "rev-parse", "HEAD"), o3.version, "brief text alone did not merge");
+      // The user's own /project deliver merge command (D01 omitted) does the same as answering.
+      await host.send("/project deliver merge");
+      await until("merged by /project deliver merge", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D03")?.mergeState === "merged", 15_000);
+      assert.equal(git(w.workspace, "rev-parse", "HEAD"), o3.version);
+      await until("merge command notice", () => host.notices.some((n) => /D03: merging into main/.test(n)), 5000);
+    } finally { await host.close(); await w.close(); }
+  });
+
+  test("backup models switch on clear errors, keep the thread and context, tell the user, and wait when the model was named", async () => {
+    const w = await world(async (ask) => {
+      const r = role(ask);
+      if (!r) return done;
+      if (ask.model === "script") return { status: 401 };
+      return scripted()(ask);
+    }, { setup: (x) => {
+      repo(x.workspace);
+      workflow(x.projectDir, "bkcommit", { description: "backup build", phases: [
+        { name: "Build", type: "work", description: "build", output: "commit", backups: ["fake/other"] },
+        { name: "Review", type: "review", description: "review", reviewers: [{ model: "fake/other", backups: ["fake/script"] }] },
+      ] });
+    } });
+    try {
+      await start(w, { workflow: "bkcommit", title: "Backup auth" });
+      const order = await until("done with backup", async () => {
+        const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
+        return o?.status === "done" ? o : undefined;
+      }, 25_000);
+      const impl = order.implementerThreadIds[0]!;
+      assert.equal((await w.snapshot()).threads.length, 2, "no new thread was created for the backup");
+      const thread = (await w.thread(impl)).thread;
+      assert.equal(thread.model, "fake/other");
+      const updates = w.store((s) => s.all("SELECT thread_id, body FROM worker_updates WHERE thread_id=?", impl));
+      assert.ok(updates.some((u) => /Switched T01 from fake\/script to fake\/other/.test(u.body) && /same/.test(u.body)), "the user was told about the switch");
+      const backupAsks = w.asks.filter((a) => role(a) === "implementer" && a.model === "other");
+      assert.ok(backupAsks.length > 0, "the same thread ran on the backup");
+      assert.ok(backupAsks.some((a) => a.all.includes("Do the work in the brief")), "the thread kept its context");
+    } finally { await w.close(); }
+  });
+
+  test("pinned model and no remaining backup wait for the user; outside backups are refused", async () => {
+    const w = await world(async (ask) => {
+      const r = role(ask);
+      if (!r) return done;
+      if (ask.model === "script") return { status: 401 };
+      return scripted()(ask);
+    }, { setup: (x) => {
+      repo(x.workspace);
+      workflow(x.projectDir, "bkcommit", { description: "backup build", phases: [
+        { name: "Build", type: "work", description: "build", output: "commit", backups: ["fake/other"] },
+        { name: "Review", type: "review", description: "review", reviewers: [{ model: "fake/other" }] },
+      ] });
+      workflow(x.projectDir, "outsidebk", { description: "outside backup", phases: [
+        { name: "Build", type: "work", description: "build", output: "commit", backups: ["outside/agent"] },
+        { name: "Review", type: "review", description: "review" },
+      ] });
+    } });
+    try {
+      await w.client.request("set_model_catalog", { models: [
+        { model: "outside/agent", api: "outside-acp", provider: "Outside" },
+        { model: "fake/script", api: "openai-completions", provider: "fake" },
+        { model: "fake/other", api: "openai-completions", provider: "fake" },
+      ] });
+      await assert.rejects(start(w, { workflow: "outsidebk", title: "Outside backup" }), /outside agent/i);
+      // Model named for this delivery (coordinator override) -> pinned, wait for user.
+      await start(w, { workflow: "bkcommit", title: "Pinned", phaseOverrides: [{ phase: "Build", model: "fake/script" }] });
+      const waiting = await until("waiting for user on pinned model", async () => {
+        const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
+        return o?.status === "waiting_user" ? o : undefined;
+      }, 20_000);
+      assert.match(waiting.statusReason ?? "", /chosen for this delivery|no backup/i);
+      assert.equal(w.asks.some((a) => a.model === "other"), false, "no backup was tried for a model named for the delivery");
+      const impl = waiting.implementerThreadIds[0]!;
+      const msg = await w.ask("use fake/other for this thread");
+      await w.client.request("set_thread_model", { threadId: impl, model: "fake/other", userMessageId: msg });
+      await w.client.request("deliver_resume", { workOrderId: "D01" });
+      await until("done after user chose a model", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.status === "done", 25_000);
+    } finally { await w.close(); }
+  });
+
+  test("a quota error skips backups on that provider and moves other members before their next run", async () => {
+    const w = await world(async (ask) => {
+      const r = role(ask);
+      if (!r) return done;
+      if (ask.model === "script") return { status: 402 };
+      return scripted()(ask);
+    }, { setup: (x) => {
+      repo(x.workspace);
+      addAltProvider(x.agentDir);
+      workflow(x.projectDir, "quota", { description: "quota build", phases: [
+        { name: "Build", type: "work", description: "build", output: "commit", backups: ["fake/other", "alt/alt"] },
+        { name: "Review", type: "review", description: "review", reviewers: [{ model: "fake/script", backups: ["alt/alt"] }] },
+      ] });
+      workflow(x.projectDir, "quota-same", { description: "quota same provider", phases: [
+        { name: "Build", type: "work", description: "build", output: "commit", backups: ["fake/other"] },
+        { name: "Review", type: "review", description: "review", reviewers: [{ model: "alt/alt" }] },
+      ] });
+    } });
+    try {
+      await start(w, { workflow: "quota", title: "Quota switch" });
+      const order = await until("done via alt provider", async () => {
+        const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
+        return o?.status === "done" ? o : undefined;
+      }, 25_000);
+      const threads = (await w.snapshot()).threads;
+      assert.equal(threads.find((t) => t.id === order.implementerThreadIds[0])!.model, "alt/alt", "fake backups were skipped; alt/alt was chosen");
+      assert.equal(threads.find((t) => t.id === order.reviewerThreadIds[0])!.model, "alt/alt", "the other member on the quota provider was moved before its run");
+      assert.equal(w.asks.some((a) => a.model === "other"), false, "no same-provider backup was tried");
+      assert.ok(w.asks.some((a) => a.model === "alt" && role(a) === "reviewer"));
+      const updates = w.store((s) => s.all("SELECT thread_id, body FROM worker_updates"));
+      assert.ok(updates.some((u) => /Moved T02 from fake\/script to alt\/alt/.test(u.body) && /quota/.test(u.body)));
+      // Only backups on the failed provider are left: wait for the user rather than switch.
+      await start(w, { workflow: "quota-same", title: "Quota same" });
+      const waiting = await until("waiting on same-provider quota", async () => {
+        const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D02");
+        return o?.status === "waiting_user" ? o : undefined;
+      }, 20_000);
+      assert.match(waiting.statusReason ?? "", /no backup/i);
+      assert.equal(w.asks.some((a) => a.model === "other" && a.all.includes("Quota same")), false);
+    } finally { await w.close(); }
+  });
+
+  test("optional maxCostUsd lets running turns finish, then pauses, asks, and says it is an estimate at list price", async () => {
+    const w = await world(scripted(), { setup: (x) => {
+      workflow(x.projectDir, "cost", { description: "cost limited", maxCostUsd: 0.00005, phases: [
+        { name: "One", type: "work", description: "one", output: "files", check: "sleep 0.6" },
+        { name: "Two", type: "work", description: "two", output: "files" },
+      ] });
+      repo(x.workspace);
+    } });
+    try {
+      const cited = await w.ask("Cost work");
+      const preview = await w.client.request("preview_delivery", { workflow: "cost" });
+      assert.equal(preview.maxCostUsd, 0.00005);
+      await w.client.request("deliver", { workflow: "cost", title: "Cost limit", brief: "Do cost work", citedMessageIds: [cited] });
+      const question = await until("cost question", async () => {
+        const snap = await w.snapshot();
+        const o = snap.workOrders?.find((x) => x.id === "D01");
+        return o?.status === "paused" ? snap.decisions.find((d) => d.workOrderId === "D01" && d.options?.some((x: any) => x.id === "continue")) : undefined;
+      }, 20_000);
+      assert.match(question.question, /estimate at list price/i);
+      assert.match(question.question, /cost limit/i);
+      const paused = (await w.snapshot()).workOrders!.find((o) => o.id === "D01")!;
+      assert.match(paused.statusReason ?? "", /estimate at list price/i);
+      assert.ok(paused.costUsd >= paused.maxCostUsd!, "cost reached the limit");
+      // The running check finished without being interrupted.
+      await until("check finished while paused", async () => {
+        const st = await w.client.request("delivery_status", { workOrderId: "D01" });
+        return st.rounds.some((r: any) => r.check?.status === "passed");
+      }, 10_000);
+      assert.equal((await w.snapshot()).workOrders!.find((o) => o.id === "D01")!.status, "paused");
+      await answerDecision(w, question.id, "Continue", "approved");
+      await until("done after continuing", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.status === "done", 25_000);
+      const snap = await w.snapshot();
+      assert.equal(snap.decisions.filter((d) => d.workOrderId === "D01" && d.options?.some((x: any) => x.id === "continue")).length, 0, "no second cost question after continuing");
+      // Stop option stops a cost-paused delivery.
+      await w.client.request("deliver", { workflow: "cost", title: "Cost stop", brief: "Do cost stop", citedMessageIds: [cited] });
+      const q2 = await until("second cost question", async () => {
+        const s = await w.snapshot();
+        const o = s.workOrders?.find((x) => x.id === "D02");
+        return o?.status === "paused" ? s.decisions.find((d) => d.workOrderId === "D02" && d.options?.some((x: any) => x.id === "stop")) : undefined;
+      }, 20_000);
+      await answerDecision(w, q2.id, "Stop", "approved");
+      await until("stopped after cost question", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D02")?.status === "stopped", 15_000);
+    } finally { await w.close(); }
+  });
+});
+
+describe("deliver M2 config", { concurrency: 4 }, () => {
+  test("new workflow fields report every mistake naming file and field", async () => {
+    const w = await world(async () => done, { setup: (x) => {
+      repo(x.workspace);
+      workflow(x.projectDir, "badnew", { description: "bad", autoMerge: "yes", maxCostUsd: -1, backups: ["bad"], phases: [
+        { name: "W", type: "work", description: "w", output: "commit", backups: ["x/y", "x/y"] },
+        { name: "R", type: "review", description: "r", reviewers: [{ model: "fake/script", backups: "nope" }] },
+      ] });
+    } });
+    try {
+      await assert.rejects(w.client.request("preview_delivery", { workflow: "badnew" }), (error: any) => {
+        const m = String(error.message);
+        assert.match(m, /autoMerge must be true or false/);
+        assert.match(m, /maxCostUsd must be a positive number/);
+        assert.match(m, /backups\[0\]: must look like provider\/model/);
+        assert.match(m, /phases\[0\]\.backups\[1\]: duplicate model x\/y/);
+        assert.match(m, /phases\[1\]\.reviewers\[0\]\.backups: must be a list/);
+        return true;
+      });
+      await assert.rejects(start(w, { workflow: "badnew", title: "Bad" }), /badnew|backups/);
+    } finally { await w.close(); }
+  });
+});

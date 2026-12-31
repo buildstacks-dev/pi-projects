@@ -26,7 +26,7 @@ import { parseAction, WorktreeManager, worktreeOf } from "./worktree-manager.js"
 const COORDINATOR_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "record_chat_message", "start_task", "route_message", "reply_thread",
     "answer_decision", "decision_text", "stop_task", "retry_task", "set_thread_model", "resolve_task", "inspect_task", "list_tasks", "list_messages", "stop_job", "job_output",
     "attach_context", "pin_artifact", "update_memory", "retire_memory", "update_progress", "open_rex_view", "close_overview", "close_viewers", "ack_events", "ack_wakes", "set_palette", "set_project", "set_model_catalog", "shutdown", "restart_now", "check_worktree", "init_repo", "finish_worktree", "write_logs",
-    "preview_delivery", "deliver", "update_delivery", "delivery_status", "deliver_pause", "deliver_resume", "deliver_stop"]);
+    "preview_delivery", "deliver", "update_delivery", "delivery_status", "deliver_pause", "deliver_resume", "deliver_stop", "deliver_merge"]);
 const WORKER_OPS = new Set(["worker_checklist", "worker_post", "worker_decision", "worker_react", "worker_list_peers", "worker_peer_send",
     "worker_publish_artifact", "worker_resolve", "worker_no_reply", "worker_close_decision", "worker_update_memory", "worker_retire_memory", "worker_start_job", "worker_list_jobs",
     "worker_job_output", "worker_stop_job", "worker_dialog", "worker_unshowable", "worker_screen", "get_worker_context", "worker_submit_work", "worker_submit_review"]);
@@ -505,6 +505,11 @@ export class Daemon {
                 if (role !== "coordinator")
                     throw new WireError("BAD_REQUEST", "Only the coordinator can stop a delivery");
                 return this.deliver.stop(b.workOrderId);
+            }
+            case "deliver_merge": {
+                if (role !== "coordinator")
+                    throw new WireError("BAD_REQUEST", "Only the coordinator can merge a delivery");
+                return this.deliver.mergeWithConsent(b.workOrderId, null);
             }
             case "get_thread": return this.detail(store.requireThread(b.threadId).id);
             case "set_stream_detail": {
