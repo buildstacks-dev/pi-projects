@@ -866,6 +866,12 @@ export class Router {
       items.push({ at: p.created_at, id: p.id, kind: "peer_out", peer: p.to_thread_id, summary: p.summary, text: p.body });
     for (const d of this.store.all("SELECT * FROM decisions WHERE thread_id=? ORDER BY created_at DESC LIMIT ?", threadId, limit))
       items.push({ ...this.store.decisionView(d), kind: "decision", decisionKind: d.kind, at: d.created_at });
+    // Tool calls, capped so a busy thread cannot bury its updates and decisions.
+    for (const e of this.store.all("SELECT seq, created_at, payload_json FROM events WHERE thread_id=? AND type='tool_call' ORDER BY seq DESC LIMIT ?", threadId, Math.min(limit, 100))) {
+      let p: Row = {};
+      try { p = JSON.parse(e.payload_json); } catch {}
+      items.push({ at: e.created_at, id: `TC${e.seq}`, kind: "tool", tool: p.tool, ok: p.ok !== false, durationMs: p.durationMs, bytes: p.bytes });
+    }
     return items.sort((a, b) => a.at - b.at || a.id.localeCompare(b.id)).slice(-limit);
   }
 }

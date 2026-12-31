@@ -46,6 +46,8 @@ class Worker {
     greeted = false;
     inflight = new Set();
     sendChain = Promise.resolve();
+    /** Start times of running tool calls, to time the ones Pi does not report a duration for. */
+    toolStarts = new Map();
     constructor(threadId) {
         this.threadId = threadId;
     }
@@ -671,17 +673,32 @@ export class WorkerRunner {
             if (e.type === "thinking_delta")
                 send("stream_thinking_delta", { kind: "thinking", id, text: e.delta }, true);
         }
-        else if (event.type === "tool_execution_start")
+        else if (event.type === "tool_execution_start") {
+            w.toolStarts.set(event.toolCallId, Date.now());
             send("stream_tool_start", { kind: "tool", id: event.toolCallId, tool: event.toolName, args: clip(toolArgs(event.args), 2000), text: "", done: false });
+        }
         else if (event.type === "tool_execution_update")
             send("stream_tool_update", { kind: "tool", id: event.toolCallId, tool: event.toolName, args: clip(toolArgs(event.args), 2000), text: clip(contentText(event.partialResult?.content)), done: false });
         else if (event.type === "tool_execution_end") {
             const diff = event.result?.details?.diff;
             const args = this.streams.get(w.threadId)?.find((i) => i.id === event.toolCallId)?.args ?? "";
             send("stream_tool_end", { kind: "tool", id: event.toolCallId, tool: event.toolName, args, text: clip(typeof diff === "string" ? diff : contentText(event.result?.content)), done: true, error: !!event.isError });
+            this.recordToolCall(w, event);
         }
         else if (event.type === "turn_end" && this.core.hasDetailedViewer(w.threadId))
             void this.sendStats(w.threadId);
+    }
+    /** Records one finished tool call in the ledger: name, duration, outcome and result size, never arguments.
+     * The supervisor sees every execution over the worker's RPC stream (extensions have already had their say on
+     * the result, so a classifier block counts as failed), so no extra socket op is needed and only the supervisor writes. */
+    recordToolCall(w, event) {
+        const started = w.toolStarts.get(event.toolCallId);
+        w.toolStarts.delete(event.toolCallId);
+        const ms = typeof event.durationMs === "number" && event.durationMs >= 0 ? event.durationMs : started === undefined ? 0 : Date.now() - started;
+        this.store.tx(() => this.store.emit("tool_call", w.threadId, {
+            tool: String(event.toolName ?? "").slice(0, 80), callId: String(event.toolCallId ?? "").slice(0, 120),
+            durationMs: Math.round(ms), ok: event.isError !== true, bytes: contentBytes(event.result?.content),
+        }, w.runId));
     }
     turn = 0;
     async sendStats(threadId) {
@@ -794,6 +811,19 @@ export function contentText(content) {
     if (!Array.isArray(content))
         return "";
     return content.filter((c) => c?.type === "text").map((c) => c.text).join("\n");
+}
+/** Result size in bytes without keeping the content: text as UTF-8, images approximated from their base64 data. */
+function contentBytes(content) {
+    if (!Array.isArray(content))
+        return 0;
+    let bytes = 0;
+    for (const part of content) {
+        if (part?.type === "text" && typeof part.text === "string")
+            bytes += Buffer.byteLength(part.text);
+        else if (part?.type === "image" && typeof part.data === "string")
+            bytes += Math.round(part.data.length * 0.75);
+    }
+    return bytes;
 }
 function toolArgs(args) {
     if (typeof args?.command === "string")

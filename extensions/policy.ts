@@ -185,7 +185,7 @@ Project
   /project open [name or id]    Open this folder's project, or another one, in its last conversation
   /project list                 Show every project with its ID and folder
   /project status               Summary of threads, questions and jobs
-  /project report               Write a Markdown report of the project so far (cost, tokens, caching, timeline) and save it as an artifact
+  /project report               Write a Markdown report of the project so far (cost, tokens, caching, tool activity, timeline) and save it as an artifact
   /project goal <text>          Describe what the project is for
   /project add <path> [--pin]   Add a file, or link a folder
   /project overview             Open or focus the Overview pane

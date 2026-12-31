@@ -320,7 +320,12 @@ export class Daemon {
       e.type !== "decision_requested" || e.payload.source !== "worktree" || this.store.get("SELECT status FROM decisions WHERE id=?", e.payload.id)?.status === "pending") };
   }
   private broadcast(events: DurableEvent[]): void {
-    const frames = events.map((event) => JSON.stringify({ v: PROTOCOL, ...event }) + "\n").join("");
+    // tool_call records are high-frequency and record-only: broadcasting each would refresh every connected
+    // client's whole snapshot per call. The thread tab's live stream already shows calls as they happen; the
+    // records reach panes on their next refresh and in /project report.
+    const live = events.filter((event) => event.type !== "tool_call");
+    if (!live.length) return;
+    const frames = live.map((event) => JSON.stringify({ v: PROTOCOL, ...event }) + "\n").join("");
     for (const client of this.clients) if (client.role === "coordinator" || client.role === "viewer") client.socket.write(frames);
     this.scheduler?.wake();
   }
