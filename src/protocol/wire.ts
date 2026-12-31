@@ -28,7 +28,7 @@ export type WorkflowOutput = "files" | "commit";
 export interface WorkflowPhaseView {
   name: string; description: string; type: WorkflowPhaseType;
   instructions?: string | null; output?: WorkflowOutput | null; check?: string | null;
-  reviewers?: number; rounds?: number; model?: string | null; models?: string[]; thinkingLevel?: string | null; askBeforeNext?: boolean;
+  reviewers?: number; rounds?: number; model?: string | null; models?: string[]; thinkingLevel?: string | null; askBeforeNext?: boolean; backups?: string[];
 }
 export interface WorkflowCatalogEntry { name: string; description: string; source: "project" | "user" | "built-in"; phases: WorkflowPhaseView[]; errors?: string[] }
 export type Role = "coordinator" | "viewer" | "worker";
@@ -91,6 +91,8 @@ export interface WorkOrderView {
   version: string | null; checkStatus: string | null; checkSummary: string | null;
   implementerThreadIds: string[]; reviewerThreadIds: string[];
   reviewsIn: number; reviewsTotal: number; blockingFindings: number;
+  costUsd: number; maxCostUsd: number | null; autoMerge: boolean;
+  mergeState: string | null; mergeMessage: string | null;
   createdAt: number; updatedAt: number; endedAt: number | null;
 }
 export interface Snapshot {
