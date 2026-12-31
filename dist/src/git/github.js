@@ -18,6 +18,10 @@ export class GithubError extends Error {
         this.name = "GithubError";
     }
 }
+/** Growing pauses between retries/polls: base, 2x base, 4x base, capped at max. */
+export function retryDelayMs(step, base, max) {
+    return Math.min(max, base * 2 ** Math.max(0, Math.min(step - 1, 10)));
+}
 const NETWORK = /\b(?:network|dial tcp|no such host|i\/o timeout|timeout|timed out|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|TLS|temporary failure|could not resolve|bad gateway|service unavailable|gateway timeout|connection reset|connection refused|unexpected EOF|rate limit|secondary rate|HTTP 5\d\d)\b|^5\d\d\b/i;
 const AUTH = /\b(?:not logged in|authentication|auth login|bad credentials|401|unauthorized|token expired|HTTP 401|HTTP 403|forbidden)\b/i;
 const NO_CHECKS = /no checks reported|no check runs found|no status checks/i;
@@ -35,8 +39,7 @@ function ghEnv() {
 /** Runs gh with fixed arguments. Text goes through stdin only. Tokens stay with gh. */
 export function gh(cwd, args, options = {}) {
     return new Promise((resolve, reject) => {
-        const fixed = ["--no-pager", ...args];
-        const child = execFile("gh", fixed, { cwd, env: ghEnv(), timeout: options.timeout ?? 120_000, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
+        const child = execFile("gh", args, { cwd, env: ghEnv(), timeout: options.timeout ?? 120_000, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
             const out = String(stdout ?? ""), err = String(stderr ?? "");
             if (!error)
                 return resolve({ stdout: out, stderr: err, code: 0 });
@@ -87,6 +90,12 @@ export async function resolveGithubRemote(repo) {
     const parsed = parseGithubRepoUrl(remoteUrl);
     if (!parsed)
         throw new GithubError(`Remote ${remote} is not a GitHub repository (${remoteUrl}). Only github.com is supported.`, "remote");
+    const pushRaw = await git(repo, ["config", "--get-all", `remote.${remote}.pushurl`]).catch(() => "");
+    for (const pushUrl of pushRaw.split("\n").map((line) => line.trim()).filter(Boolean)) {
+        const pushRepo = parseGithubRepoUrl(pushUrl);
+        if (!pushRepo || pushRepo.toLowerCase() !== parsed.toLowerCase())
+            throw new GithubError(`Remote ${remote} has a pushurl (${pushUrl}) that is not the same GitHub repository (${parsed}). Remove that pushurl or point it at the same repository before using GitHub deliveries.`, "unclear");
+    }
     return { remote, remoteUrl, repo: parsed };
 }
 export async function currentRemoteUrl(repo, remote) {
@@ -166,9 +175,74 @@ export async function createPr(cwd, repo, payload) {
     // gh api accepts JSON through stdin, so title and body never enter argv.
     await gh(cwd, ["api", `repos/${repo}/pulls`, "--method", "POST", "--input", "-"], { input: JSON.stringify(payload) });
 }
-export async function listCommentBodies(cwd, repo, number) {
-    const { stdout } = await gh(cwd, ["api", `repos/${repo}/issues/${number}/comments`, "--paginate", "--jq", ".[].body"]);
-    return stdout;
+/** Parses one or more JSON values from gh --paginate output, including concatenated JSON arrays. */
+export function parseJsonValues(text) {
+    const values = [];
+    let i = 0;
+    while (i < text.length) {
+        while (i < text.length && /\s/.test(text[i]))
+            i++;
+        if (i >= text.length)
+            break;
+        if (text[i] !== "[" && text[i] !== "{") {
+            i++;
+            continue;
+        }
+        const start = i;
+        let depth = 0, inString = false, escaped = false;
+        for (; i < text.length; i++) {
+            const ch = text[i];
+            if (inString) {
+                if (escaped)
+                    escaped = false;
+                else if (ch === "\\")
+                    escaped = true;
+                else if (ch === '"')
+                    inString = false;
+            }
+            else if (ch === '"')
+                inString = true;
+            else if (ch === "[" || ch === "{")
+                depth++;
+            else if (ch === "]" || ch === "}") {
+                depth--;
+                if (depth === 0) {
+                    i++;
+                    break;
+                }
+            }
+        }
+        try {
+            const parsed = JSON.parse(text.slice(start, i));
+            if (Array.isArray(parsed))
+                values.push(...parsed);
+            else
+                values.push(parsed);
+        }
+        catch { }
+    }
+    return values;
+}
+export async function listPrComments(cwd, repo, number) {
+    const { stdout } = await gh(cwd, ["api", `repos/${repo}/issues/${number}/comments`, "--paginate"]);
+    return parseJsonValues(stdout).map((raw) => ({
+        id: typeof raw?.id === "number" ? raw.id : undefined,
+        body: String(raw?.body ?? ""),
+        author: typeof raw?.user?.login === "string" ? raw.user.login : undefined,
+    })).filter((c) => c.body !== "" || c.id !== undefined);
+}
+/** Exact posted-comment check: marker text quoted inside another comment never counts as the review; ambiguity fails closed. */
+export function matchPostedComment(comments, expectedBody, marker) {
+    const norm = (value) => value.replace(/\r\n/g, "\n").replace(/\s+$/, "");
+    const expected = norm(expectedBody);
+    const bodies = comments.map((c) => norm(c.body));
+    const exact = bodies.filter((b) => b === expected).length;
+    if (exact === 1)
+        return "found";
+    if (exact > 1)
+        return "ambiguous";
+    const markerClaims = bodies.filter((b) => b.split("\n").some((line) => line.trim() === marker));
+    return markerClaims.length ? "ambiguous" : "missing";
 }
 export async function postPrComment(cwd, repo, number, body) {
     await gh(cwd, ["api", `repos/${repo}/issues/${number}/comments`, "--method", "POST", "--input", "-"], { input: JSON.stringify({ body }) });
@@ -294,16 +368,46 @@ function envValues() {
     }
     return [...new Set(values)].sort((a, b) => b.length - a.length);
 }
-/** Removes local absolute paths, known local folders, environment values and control codes before text becomes public. */
-export function sanitizePublicText(text, localPaths = []) {
-    let out = String(text ?? "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, " ");
-    const urls = [];
-    out = out.replace(URL_RE, (url) => { urls.push(url); return `\u0000URL${urls.length - 1}\u0000`; });
-    const roots = [...localPaths, homedir()].filter((p) => p && p.length > 1).sort((a, b) => b.length - a.length);
+function redactKnown(text, roots, secrets) {
+    let out = text;
     for (const root of roots)
         out = out.split(root).join("[local path]");
-    for (const value of envValues())
+    for (const value of secrets)
         out = out.split(value).join("[redacted]");
+    return out;
+}
+/** URLs keep a safe GitHub path, but drop userinfo, queries, fragments and local paths/tokens everywhere. */
+function sanitizeUrl(raw, roots, secrets) {
+    let url;
+    try {
+        url = new URL(raw);
+    }
+    catch {
+        return "[link]";
+    }
+    if (url.protocol !== "https:" && url.protocol !== "http:")
+        return "[link]";
+    const rawHost = url.host.toLowerCase();
+    const host = redactKnown(rawHost, roots, secrets);
+    let pathPart = "";
+    if (url.pathname && url.pathname !== "/") {
+        const githubPath = /^(?:www\.)?github\.com$/.test(rawHost) && /^\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/(?:issues|pull)\/\d+|\/(?:tree|blob)\/[^\s?#]+)*\/?$/.test(url.pathname);
+        if (githubPath)
+            pathPart = redactKnown(url.pathname, roots, secrets);
+        else
+            pathPart = "/[link]";
+    }
+    const hadQuery = url.search && url.search !== "?";
+    return `${url.protocol}//${host}${pathPart}${hadQuery ? "?[redacted]" : ""}`;
+}
+/** Removes local absolute paths, known local folders, environment values, URL secrets/paths and control codes before text becomes public. */
+export function sanitizePublicText(text, localPaths = []) {
+    let out = String(text ?? "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, " ");
+    const roots = [...localPaths, homedir()].filter((p) => p && p.length > 1).sort((a, b) => b.length - a.length);
+    const secrets = envValues();
+    const urls = [];
+    out = out.replace(URL_RE, (url) => { urls.push(sanitizeUrl(url, roots, secrets)); return `\u0000URL${urls.length - 1}\u0000`; });
+    out = redactKnown(out, roots, secrets);
     out = out.replace(/(^|[\s"'`(=:,;\[])(?:~|\/)[^\s"'`<>()\[\]]+(?:\/[^\s"'`<>()\[\]]+)+\/?/g, "$1[local path]");
     out = out.replace(/(^|[\s"'`(=:,;\[])[A-Za-z]:\\[^\s"'`<>()]+/g, "$1[local path]");
     out = out.replace(/\u0000URL(\d+)\u0000/g, (_, index) => urls[Number(index)] ?? "");

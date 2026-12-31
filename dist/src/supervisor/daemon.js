@@ -1081,9 +1081,13 @@ export class Daemon {
             const works = await this.updates.works(this.options.script, now);
             if (!this.closing)
                 this.held();
-            // A Pi can have ended the project meanwhile, or an extension can have started a turn by itself.
-            if (!works || this.closing || this.ending || (!now && (this.runner.activeCount() > 0 || this.worktrees.busy || this.deliver.blocksUpdate())))
+            const busy = this.runner.activeCount() > 0 || this.worktrees.busy || this.deliver.blocksUpdate();
+            // A Pi can have ended the project meanwhile, or an extension can have started a turn/check/GitHub poll during the probe.
+            if (!works || this.closing || this.ending || (!now && busy)) {
+                if (works && !now && busy)
+                    this.updates.forgetTry();
                 return false;
+            }
             check();
             this.scheduler.dispose();
             // The reply to the user's request goes out first.

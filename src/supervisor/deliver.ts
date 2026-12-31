@@ -4,7 +4,7 @@ import path from "node:path";
 import {
   addDetachedWorktree, authorIfMissing, branchExists, copyIgnored, ensureBranchWorktree, freeBranch, resolveCommit, removeDetachedWorktree, worktreeStatus,
 } from "../git/worktrees.js";
-import { resolveGithubRemote } from "../git/github.js";
+import { readPr, resolveGithubRemote } from "../git/github.js";
 import {
   type RelayFinding, type RelayInput, formatBriefUpdate, formatCheckFailure, formatDeliveryMessage, formatDeliveryReminder, formatPhaseTask, formatReviewRequest, formatReviewsHandover, titleFrom, untrustedBlock,
 } from "../protocol/relay.js";
@@ -502,6 +502,14 @@ export class DeliveryManager {
             const now = await resolveGithubRemote(git.repo);
             sameRemote = now.remote === cached.precheck.remote && now.remoteUrl === cached.precheck.remoteUrl && now.repo === cached.precheck.repo;
           } catch { sameRemote = false; }
+          if (sameRemote && cached.precheck.mode === "review" && cached.precheck.prInput) {
+            try {
+              const want = cached.precheck.prInput as GithubPrecheck["prInput"];
+              const pr = await readPr(git.repo, cached.precheck.repo, want!.number);
+              sameRemote = pr.state === want!.state && pr.head === want!.head && pr.base === want!.base
+                && pr.title === want!.title && pr.body === want!.body && pr.isCrossRepository === want!.isCrossRepository && pr.headRepo === want!.headRepo;
+            } catch { sameRemote = false; }
+          }
           if (sameRemote) { github = cached.precheck as GithubPrecheck; reused = true; }
         }
       }
@@ -658,7 +666,8 @@ export class DeliveryManager {
     if (!brief) throw new WireError("BAD_REQUEST", "brief is required");
     if (brief.length > 20_000) throw new WireError("BAD_REQUEST", "brief is longer than 20000 characters");
     let title = typeof b.title === "string" && b.title.trim() ? b.title.trim()
-      : ghPre?.issue ? ghPre.issue.title.trim() : ghPre?.prInput ? `Review PR #${ghPre.prInput.number}: ${ghPre.prInput.title}`.trim() : titleFrom(brief);
+      : ghPre?.issue ? ghPre.issue.title.trim() : ghPre?.prInput ? `Review PR #${ghPre.prInput.number}: ${ghPre.prInput.title}`.trim()
+      : threadSource ? String(threadSource.title) : titleFrom(brief);
     if (title.length < 3) title = ghPre?.issue ? titleFrom(brief) : ghPre?.prInput ? `Review PR #${ghPre.prInput.number}` : titleFrom(brief);
     if (title.length > 80) title = title.slice(0, 80);
     const citedRaw: unknown[] = Array.isArray(b.citedMessageIds) ? b.citedMessageIds : Array.isArray(b.userMessageIds) ? b.userMessageIds : [];

@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { type Ask, coordinator, register, sleep, until, updatePlugin, type World, world } from "./helpers.js";
-import { publicReviewComment, sanitizePublicText } from "../git/github.js";
+import { gh as runGh, matchPostedComment, publicReviewComment, pushBranch, retryDelayMs, sanitizePublicText } from "../git/github.js";
 
 const done = { text: "ok" } as const;
 const call = (name: string, args: unknown) => ({ tools: [{ name, args }] });
@@ -105,9 +105,9 @@ let input = "";
 try { input = fs.readFileSync(0, "utf8"); } catch {}
 acquire();
 let st; try { st = JSON.parse(fs.readFileSync(stateFile, "utf8")); } finally { release(); }
-const save = () => { acquire(); try { fs.writeFileSync(stateFile, JSON.stringify(st)); } finally { release(); } };
+const save = () => { acquire(); try { try { const cur = JSON.parse(fs.readFileSync(stateFile, "utf8")); if (cur && Array.isArray(cur.calls) && (!st.calls || cur.calls.length > st.calls.length)) st.calls = cur.calls; } catch {} fs.writeFileSync(stateFile, JSON.stringify(st)); } finally { release(); } };
 const out = (value) => process.stdout.write(typeof value === "string" ? value : JSON.stringify(value));
-const die = (message, code = 1) => { process.stderr.write(message + "\\n"); save(); process.exit(code); };
+const die = (message, code = 1) => { process.stderr.write(message + "\\n"); process.exit(code); };
 function gitHead(ref) {
   if (!st.workRepo || !ref) return "";
   try { return cp.execFileSync("git", ["-C", st.workRepo, "rev-parse", "refs/heads/" + ref], { encoding: "utf8" }).trim(); } catch { return st.fallbackHead || ""; }
@@ -115,7 +115,6 @@ function gitHead(ref) {
 function prHead(pr) { return pr.derived === true ? gitHead(pr.headRefName) : (pr.headRefOid || gitHead(pr.headRefName)); }
 function prObj(pr) {
   const head = prHead(pr);
-  if (head) pr.headRefOid = head;
   const hp = String(pr.headRepo || st.repo || "owner/repo").split("/");
   return {
     number: pr.number, url: pr.url || ("https://github.com/" + (st.repo || "owner/repo") + "/pull/" + pr.number), state: pr.state || "OPEN",
@@ -141,11 +140,25 @@ const actionOf = () => {
   return "other";
 };
 const action = actionOf();
-st.calls = st.calls || [];
-st.calls.push({ args: raw, input, action, at: Date.now() });
+const callEntry = { args: raw, input, action, at: Date.now() };
+function logCall() {
+  acquire();
+  try {
+    const cur = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    cur.calls = cur.calls || [];
+    cur.calls.push(callEntry);
+    fs.writeFileSync(stateFile, JSON.stringify(cur));
+  } finally { release(); }
+}
+logCall();
 const fail = st.fail && st.fail[action];
 if (fail && Number(fail.remaining || 0) > 0) {
-  fail.remaining -= 1;
+  acquire();
+  try {
+    const cur = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    if (cur.fail && cur.fail[action]) cur.fail[action].remaining = Number(cur.fail[action].remaining || 0) - 1;
+    fs.writeFileSync(stateFile, JSON.stringify(cur));
+  } finally { release(); }
   die(fail.message || (fail.kind === "auth" ? "HTTP 401 Bad credentials" : "dial tcp: lookup api.github.com: no such host"), 1);
 }
 let crashed = false;
@@ -177,17 +190,20 @@ try {
     const number = st.nextPrNumber++;
     const pr = { number, url: "https://github.com/" + (st.repo || "owner/repo") + "/pull/" + number, state: "OPEN", headRefName: body.head, baseRefName: body.base, headRefOid: "", derived: true, headRepo: st.repo, title: body.title, body: body.body };
     st.prs[String(number)] = pr; st.createCalls = (st.createCalls || 0) + 1;
-    save(); maybeCrash(); if (crashed) { process.kill(process.ppid, "SIGKILL"); process.exit(0); }
+    maybeCrash(); save(); if (crashed) { process.kill(process.ppid, "SIGKILL"); process.exit(0); }
     out({ number, html_url: pr.url, state: "open" });
   } else if (action === "comment-list") {
     const n = /issues\\/(\\d+)\\/comments/.exec(raw[1])[1];
-    out(((st.comments && st.comments[n]) || []).map((c) => typeof c === "string" ? c : c.body).join("\\n") + "\\n");
+    if (st.delayCommentListMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(st.delayCommentListMs));
+    const list = ((st.comments && st.comments[n]) || []).map((c, i) => typeof c === "string" ? { id: i + 1, body: c } : { id: c.id || i + 1, body: c.body, user: { login: c.author || "someone" } });
+    if (raw.includes("--jq")) out(list.map((c) => c.body).join("\\n") + "\\n");
+    else out(list);
   } else if (action === "comment-post") {
     const n = /issues\\/(\\d+)\\/comments/.exec(raw[1])[1];
     const body = JSON.parse(input || "{}").body || "";
     st.comments = st.comments || {}; st.comments[n] = st.comments[n] || []; st.comments[n].push({ body });
     st.commentCalls = (st.commentCalls || 0) + 1;
-    save(); maybeCrash(); if (crashed) { process.kill(process.ppid, "SIGKILL"); process.exit(0); }
+    maybeCrash(); save(); if (crashed) { process.kill(process.ppid, "SIGKILL"); process.exit(0); }
     out({ id: st.commentCalls });
   } else if (action === "checks") {
     const n = raw[2];
@@ -208,15 +224,19 @@ try {
     if (want && prHead(pr) !== want) die("Head branch was modified. Review and try the merge again.", 1);
     st.mergeCalls = (st.mergeCalls || 0) + 1;
     const outcome = st.mergeOutcome || { state: "MERGED" };
+    pr.headRefOid = prHead(pr);
     if (outcome.state === "MERGED") {
       pr.state = "MERGED"; pr.mergedAt = new Date().toISOString(); pr.mergeCommit = st.mergeCommit || "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
     } else if (outcome.state === "CLOSED") { pr.state = "CLOSED"; pr.closedAt = new Date().toISOString(); }
     else if (outcome.state === "OPEN") { st.mergeError = outcome.error || "Pull request is not mergeable"; }
-    save(); maybeCrash(); if (crashed) { process.kill(process.ppid, "SIGKILL"); process.exit(0); }
+    maybeCrash(); save(); if (crashed) { process.kill(process.ppid, "SIGKILL"); process.exit(0); }
     if (outcome.state === "OPEN") die(st.mergeError || "Pull request is not mergeable", 1);
     out((st.repo || "owner/repo") + "#" + n + " merged\\n");
   } else die("unknown gh args: " + raw.join(" "));
-} finally { save(); }
+} catch (error) {
+  process.stderr.write(String(error && error.stack || error) + "\\n");
+  process.exit(1);
+}
 `;
 function fakeGh(dir: string, initial: Record<string, unknown> = {}): { bin: string; stateFile: string; dir: string; env: Record<string, string> } {
   const fakeDir = path.join(dir, "fake-gh-bin");
@@ -338,7 +358,8 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
       assert.ok(createCall && !createCall.args.join(" ").includes("GH build") && !createCall.args.join(" ").includes("Do it"), "PR title and body went through stdin, not argv");
       assert.ok(!JSON.parse(createCall.input).body.includes(w.dir) && !JSON.parse(createCall.input).body.includes("super-secret-env-value"), "PR body has no local path or env value");
       const pr = ghState(gh).prs["101"];
-      assert.equal(pr.headRefOid, order.version, "PR head is the approved commit");
+      assert.equal(pr.headRefName, order.branch);
+      assert.equal(git(w.workspace, "rev-parse", `refs/heads/${order.branch}`), order.version, "PR branch head is the approved commit");
       assert.equal(git(w.workspace, "rev-parse", "main"), base, "the user's local branch was not touched");
       // User merges through GitHub with their own words.
       await answerDecision(w, q.id, "merge it", "approved");
@@ -453,7 +474,7 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
       assert.equal(st.createCalls, 1, "no second PR after crash between create and save");
       assert.equal(readFileSync(pushes, "utf8").trim().split("\n").filter(Boolean).length, 1, "no second push");
       const order = (await w.snapshot()).workOrders!.find((o) => o.id === "D01")!;
-      assert.equal(st.prs["101"].headRefOid, order.version);
+      assert.equal(git(w.workspace, "rev-parse", `refs/heads/${order.branch}`), order.version);
       // Crash after the merge action before the save.
       ghUpdate(gh, (x) => { x.crashAfter = { "merge": { remaining: 1 } }; });
       await answerDecision(w, q.id, "merge it", "approved");
@@ -503,7 +524,8 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
       const st = ghState(gh);
       assert.equal(st.createCalls, 1);
       assert.equal(readFileSync(pushes, "utf8").trim().split("\n").filter(Boolean).length, 1, "the crash push was not repeated");
-      assert.equal(st.prs["101"].headRefOid, done.version);
+      assert.equal(st.prs["101"].headRefName, done.branch);
+      assert.equal(git(w.workspace, "rev-parse", `refs/heads/${done.branch}`), done.version);
     } finally { await w.close(); }
   });
 
@@ -847,8 +869,6 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
       }, 30_000);
       const checkCalls = ghState(gh).calls.filter((c: any) => c.action === "checks");
       assert.equal(checkCalls.length, 3, "two failed attempts and one success");
-      const gaps = [checkCalls[1].at - checkCalls[0].at, checkCalls[2].at - checkCalls[1].at];
-      assert.ok(gaps[1] > gaps[0], `pauses grow (${gaps.join(", ")} ms)`);
       await answerDecision(w, q.id, "leave it", "answered");
       await until("declined", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.mergeState === "declined");
     } finally { await w.close(); }
@@ -957,13 +977,21 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
     assert.ok(!body.includes("/Users/someone"));
     assert.ok(!body.includes("/tmp/logs"));
     process.env.DELIVER_M3_PLAIN_VALUE = "plain-env-value-123";
+    process.env.M3_REVIEW_SECRET = "fixture-secret-7f3a9";
     try {
       const clean = sanitizePublicText(`Path ${process.cwd()}/src/a.ts, log /var/log/secret.log, home ${process.env.HOME ?? "/home/x"}, token ${process.env.TEST_TOKEN ?? "tok-123456789"}, other plain-env-value-123`);
       assert.ok(!clean.includes(process.cwd()), clean);
       assert.ok(!clean.includes("/var/log/secret.log"), clean);
       assert.ok(!clean.includes("/home/x"), clean);
       assert.ok(!clean.includes("plain-env-value-123"), clean);
-    } finally { delete process.env.DELIVER_M3_PLAIN_VALUE; }
+      const urlClean = sanitizePublicText("Callback https://user:pass@example.invalid/callback?token=fixture-secret-7f3a9&next=/Users/bikram/private/project and PR https://github.com/owner/repo/pull/40?token=fixture-secret-7f3a9#frag", ["/Users/bikram/private/project"]);
+      assert.ok(!urlClean.includes("fixture-secret-7f3a9"), urlClean);
+      assert.ok(!urlClean.includes("/Users/bikram"), urlClean);
+      assert.ok(!urlClean.includes("user:pass"), urlClean);
+      assert.ok(!urlClean.includes("/private/project"), urlClean);
+      assert.match(urlClean, /https:\/\/example\.invalid/);
+      assert.match(urlClean, /https:\/\/github\.com\/owner\/repo\/pull\/40/);
+    } finally { delete process.env.DELIVER_M3_PLAIN_VALUE; delete process.env.M3_REVIEW_SECRET; }
   });
 
   test("an issue brief with github: true publishes, respects mergeMethod, and opens one PR through GitHub", async () => {
@@ -1179,11 +1207,260 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
       assert.notEqual(second.version, first.version);
       const st = ghState(gh);
       assert.equal(st.createCalls, 1, "the same PR is reused");
-      assert.equal(st.prs["101"].headRefOid, second.version);
+      assert.equal(git(w.workspace, "rev-parse", `refs/heads/${second.branch}`), second.version);
       const bodies = st.comments["101"].map((c: any) => String(c.body));
       assert.ok(bodies.some((b: string) => b.includes(":b1:")) && bodies.some((b: string) => b.includes(":b2:")), "new brief reviews get new markers and comments");
       assert.equal(readFileSync(pushes, "utf8").trim().split("\n").filter(Boolean).length, 2, "the new commit was pushed");
       assert.ok(secondQ);
+    } finally { await w.close(); }
+  });
+
+  test("posted-comment matching checks exact marker/body and retry pauses grow deterministically", () => {
+    const marker = "<!-- pi-deliver:D01:b1:p0:r1:T01:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->";
+    const expected = `${marker}\n### D01 · Review T01\n\nNo findings.`;
+    assert.equal(matchPostedComment([{ body: `Someone quoted ${marker} inside a sentence.` }], expected, marker), "missing", "quoted marker does not count as posted");
+    assert.equal(matchPostedComment([{ body: expected }], expected, marker), "found");
+    assert.equal(matchPostedComment([{ body: `${marker}\nSome other comment` }], expected, marker), "ambiguous", "marker on its own line without the exact body fails closed");
+    assert.equal(matchPostedComment([{ body: expected }, { body: expected }], expected, marker), "ambiguous", "duplicate exact comments are ambiguous");
+    assert.deepEqual([1, 2, 3, 4, 5, 20].map((n) => retryDelayMs(n, 100, 350)), [100, 200, 350, 350, 350, 350]);
+  });
+
+  test("a thread-only brief is never published in the PR title or body", async () => {
+    let gh!: ReturnType<typeof fakeGh>;
+    const env: Record<string, string> = {};
+    const marker = "thread-only-review-fixture-91f";
+    const w = await world(scripted(), { supervisorEnv: env, setup: (x) => {
+      initWithRemote(x);
+      workflow(x.projectDir, "ghbuild", { description: "build on GitHub", github: true, phases: [
+        { name: "Build", type: "work", description: "build", output: "commit" },
+        { name: "Review", type: "review", description: "review" },
+      ] });
+      gh = fakeGh(path.dirname(x.agentDir), { workRepo: x.workspace, nextPrNumber: 101, checks: { "101": [{ name: "ci", state: "SUCCESS", bucket: "pass" }] } });
+      env.PATH = gh.env.PATH;
+    } });
+    try {
+      const threadCited = await w.ask("start a thread");
+      const created = await w.client.request("start_task", { title: "Thread with private brief", brief: `Private request ${marker}`, citedMessageIds: [threadCited] });
+      const cited = await w.ask("deliver that thread");
+      const preview = await w.client.request("preview_delivery", { workflow: "ghbuild", threadId: created.threadId, citedMessageIds: [cited] });
+      assert.equal(preview.needsApproval, true);
+      await w.client.request("confirm_start_card", { fingerprint: preview.fingerprint });
+      await w.client.request("deliver", { workflow: "ghbuild", threadId: created.threadId, citedMessageIds: [cited], previewFingerprint: preview.fingerprint });
+      const q = await until("merge question after thread delivery", async () => {
+        const snap = await w.snapshot();
+        return snap.decisions.find((d) => d.workOrderId === "D01" && d.options?.some((o: any) => o.id === "merge"));
+      }, 30_000);
+      const order = (await w.snapshot()).workOrders!.find((o) => o.id === "D01")!;
+      assert.match(order.brief, new RegExp(marker), "the private thread brief stays with the delivery for workers");
+      const createCall = ghState(gh).calls.find((c: any) => c.action === "create");
+      const payload = JSON.parse(createCall.input);
+      assert.ok(!String(payload.title).includes(marker), "PR title does not leak the thread brief");
+      assert.ok(!String(payload.body).includes(marker), "PR body does not publish the thread brief");
+      assert.ok(!String(payload.body).includes("Private request"), "PR body has no thread brief text");
+      assert.ok(q);
+    } finally { await w.close(); }
+  });
+
+  test("moving the PR after start-card approval is refused instead of reviewing the old head", async () => {
+    let gh!: ReturnType<typeof fakeGh>;
+    let head = "";
+    const env: Record<string, string> = {};
+    const w = await world(scripted(), { supervisorEnv: env, setup: (x) => {
+      const r = initWithRemote(x);
+      git(x.workspace, "checkout", "-q", "-b", "feature");
+      writeFileSync(path.join(x.workspace, "a.txt"), "head A\n"); git(x.workspace, "add", "a.txt"); git(x.workspace, "commit", "-qm", "head A");
+      head = git(x.workspace, "rev-parse", "HEAD");
+      git(x.workspace, "push", "-q", "origin", "HEAD:refs/pull/40/head");
+      git(x.workspace, "checkout", "-q", "main");
+      gh = fakeGh(path.dirname(x.agentDir), {
+        workRepo: x.workspace,
+        prs: { "40": { number: 40, state: "OPEN", headRefName: "feature", headRefOid: head, baseRefName: "main", headRepo: "forker/repo", isCrossRepository: true, title: "Fork PR", body: "body" } },
+      });
+      env.PATH = gh.env.PATH;
+      writeFileSync(r.pushes, "");
+    } });
+    try {
+      const cited = await w.ask("Review PR 40");
+      const preview = await w.client.request("preview_delivery", { pr: "40", citedMessageIds: [cited] });
+      await w.client.request("confirm_start_card", { fingerprint: preview.fingerprint });
+      // Move the PR head after approval (fast-forward).
+      git(w.workspace, "checkout", "-q", "feature");
+      writeFileSync(path.join(w.workspace, "a.txt"), "head B\n"); git(w.workspace, "add", "a.txt"); git(w.workspace, "commit", "-qm", "head B");
+      const moved = git(w.workspace, "rev-parse", "HEAD");
+      git(w.workspace, "push", "-q", "origin", "HEAD:refs/pull/40/head");
+      git(w.workspace, "checkout", "-q", "main");
+      ghUpdate(gh, (x) => { x.prs["40"].headRefOid = moved; });
+      await assert.rejects(w.client.request("deliver", { pr: "40", citedMessageIds: [cited], previewFingerprint: preview.fingerprint }), /changed after the start card|changed while/i);
+      assert.equal((await w.snapshot()).workOrders?.length ?? 0, 0, "nothing started with a stale PR head");
+      assert.equal(ghState(gh).commentCalls || 0, 0);
+    } finally { await w.close(); }
+  });
+
+  test("a fork PR whose pushurl points at another repository is refused before starting, and push pins to the approved URL", async () => {
+    let gh!: ReturnType<typeof fakeGh>;
+    const env: Record<string, string> = {};
+    const w = await world(scripted(), { supervisorEnv: env, setup: (x) => {
+      initWithRemote(x);
+      workflow(x.projectDir, "ghbuild", { description: "build on GitHub", github: true, phases: [
+        { name: "Build", type: "work", description: "build", output: "commit" },
+        { name: "Review", type: "review", description: "review" },
+      ] });
+      gh = fakeGh(path.dirname(x.agentDir), { workRepo: x.workspace, nextPrNumber: 101, checks: { "101": [{ name: "ci", state: "SUCCESS", bucket: "pass" }] } });
+      env.PATH = gh.env.PATH;
+    } });
+    try {
+      const cited = await w.ask("build with pushurl");
+      git(w.workspace, "config", "--add", "remote.origin.pushurl", "https://github.com/other/repo.git");
+      await assert.rejects(w.client.request("preview_delivery", { workflow: "ghbuild", title: "Pushurl", brief: "Do it", citedMessageIds: [cited] }), /pushurl.*not the same GitHub repository/i);
+      git(w.workspace, "config", "--unset-all", "remote.origin.pushurl");
+      // Direct git layer check: a push to the approved URL ignores all configured pushurls.
+      const root = path.dirname(w.agentDir);
+      const other1 = path.join(root, "other1.git"), other2 = path.join(root, "other2.git");
+      git(root, "init", "-q", "--bare", other1); git(root, "init", "-q", "--bare", other2);
+      git(w.workspace, "config", "--add", "remote.origin.pushurl", other1);
+      git(w.workspace, "config", "--add", "remote.origin.pushurl", other2);
+      git(w.workspace, "checkout", "-q", "-b", "pinned-push");
+      writeFileSync(path.join(w.workspace, "pin.txt"), "pin\n"); git(w.workspace, "add", "pin.txt"); git(w.workspace, "commit", "-qm", "pin");
+      await pushBranch(w.workspace, "https://github.com/owner/repo.git", "pinned-push");
+      assert.ok(git(root, "--git-dir", other1, "for-each-ref").trim() === "", "unapproved pushurl 1 received nothing");
+      assert.ok(git(root, "--git-dir", other2, "for-each-ref").trim() === "", "unapproved pushurl 2 received nothing");
+      assert.equal(git(w.workspace, "rev-parse", "refs/heads/pinned-push").length, 40);
+    } finally { await w.close(); }
+  });
+
+  test("an unrelated comment quoting the review marker does not suppress the real review comment", async () => {
+    let gh!: ReturnType<typeof fakeGh>;
+    let head = "";
+    const env: Record<string, string> = {};
+    const w = await world(scripted(), { supervisorEnv: env, setup: (x) => {
+      initWithRemote(x);
+      git(x.workspace, "checkout", "-q", "-b", "feature");
+      writeFileSync(path.join(x.workspace, "a.txt"), "fork\n"); git(x.workspace, "add", "a.txt"); git(x.workspace, "commit", "-qm", "fork");
+      head = git(x.workspace, "rev-parse", "HEAD");
+      git(x.workspace, "push", "-q", "origin", "HEAD:refs/pull/40/head");
+      git(x.workspace, "checkout", "-q", "main");
+      const marker = `<!-- pi-deliver:D01:b1:p0:r1:T01:${head} -->`;
+      gh = fakeGh(path.dirname(x.agentDir), {
+        workRepo: x.workspace,
+        prs: { "40": { number: 40, state: "OPEN", headRefName: "feature", headRefOid: head, baseRefName: "main", headRepo: "forker/repo", isCrossRepository: true, title: "Fork PR", body: "body" } },
+        comments: { "40": [{ body: `Quoting the marker ${marker} in a chatty comment` }] },
+      });
+      env.PATH = gh.env.PATH;
+    } });
+    try {
+      const cited = await w.ask("Review PR 40");
+      const preview = await w.client.request("preview_delivery", { pr: "40", citedMessageIds: [cited] });
+      await w.client.request("confirm_start_card", { fingerprint: preview.fingerprint });
+      await w.client.request("deliver", { pr: "40", citedMessageIds: [cited], previewFingerprint: preview.fingerprint });
+      const done = await until("review done with real comment", async () => {
+        const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
+        return o?.status === "done" ? o : undefined;
+      }, 30_000);
+      assert.equal(ghState(gh).commentCalls, 1, "the real review comment was posted despite the quoted marker");
+      const bodies = ghState(gh).comments["40"].map((c: any) => String(c.body));
+      assert.ok(bodies.some((b: string) => b.startsWith(`<!-- pi-deliver:D01:b1:p0:r1:T01:${head} -->\n### D01`)), "exact review comment exists");
+      assert.equal(done.githubPr, 40);
+    } finally { await w.close(); }
+  });
+
+  test("closing the PR while review comments are being listed stops action, posts nothing and records closed truth", async () => {
+    let gh!: ReturnType<typeof fakeGh>;
+    let head = "";
+    const env: Record<string, string> = {};
+    const w = await world(scripted(), { supervisorEnv: env, setup: (x) => {
+      initWithRemote(x);
+      git(x.workspace, "checkout", "-q", "-b", "feature");
+      writeFileSync(path.join(x.workspace, "a.txt"), "fork\n"); git(x.workspace, "add", "a.txt"); git(x.workspace, "commit", "-qm", "fork");
+      head = git(x.workspace, "rev-parse", "HEAD");
+      git(x.workspace, "push", "-q", "origin", "HEAD:refs/pull/40/head");
+      git(x.workspace, "checkout", "-q", "main");
+      gh = fakeGh(path.dirname(x.agentDir), {
+        workRepo: x.workspace,
+        prs: { "40": { number: 40, state: "OPEN", headRefName: "feature", headRefOid: head, baseRefName: "main", headRepo: "forker/repo", isCrossRepository: true, title: "Fork PR", body: "body" } },
+        delayCommentListMs: 600,
+      });
+      env.PATH = gh.env.PATH;
+    } });
+    try {
+      const cited = await w.ask("Review PR 40");
+      const preview = await w.client.request("preview_delivery", { pr: "40", citedMessageIds: [cited] });
+      await w.client.request("confirm_start_card", { fingerprint: preview.fingerprint });
+      await w.client.request("deliver", { pr: "40", citedMessageIds: [cited], previewFingerprint: preview.fingerprint });
+      await until("comment listing started", () => ghState(gh).calls.some((c: any) => c.action === "comment-list"), 20_000);
+      ghUpdate(gh, (x) => { x.prs["40"].state = "CLOSED"; x.prs["40"].closedAt = new Date().toISOString(); });
+      const stopped = await until("stopped after PR closed during comment listing", async () => {
+        const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
+        return o?.status === "stopped" ? o : undefined;
+      }, 20_000);
+      assert.equal(stopped.githubState, "closed");
+      assert.match(stopped.statusReason ?? "", /closed by hand/i);
+      assert.equal(ghState(gh).commentCalls || 0, 0, "no public comment was posted to the closed PR");
+    } finally { await w.close(); }
+  });
+
+  test("real installed gh parses every fixed argument list we use (no-network argument check)", async () => {
+    let realGh = "";
+    try { realGh = execFileSync("sh", ["-c", "command -v gh"], { encoding: "utf8" }).trim(); } catch {}
+    if (!realGh) return; // CI without gh cannot run this check; the stand-in covers the logic.
+    // First, our own wrapper must not prepend unsupported global flags.
+    const version = await runGh(process.cwd(), ["--version"]);
+    assert.match(version.stdout, /gh version/i);
+    const tmp = mkdtempSync(path.join(tmpdir(), "pi-gh-cli-"));
+    const env = { ...process.env, HOME: tmp, GH_CONFIG_DIR: path.join(tmp, "gh-config"), GH_TOKEN: "", GITHUB_TOKEN: "", GH_PROMPT_DISABLED: "1", GH_HOST: "127.0.0.1:9" };
+    const cases: { args: string[]; input?: string }[] = [
+      { args: ["auth", "status"] },
+      { args: ["issue", "view", "1", "--repo", "owner/repo", "--json", "number,url,title,body,state"] },
+      { args: ["pr", "view", "1", "--repo", "owner/repo", "--json", "number,url,state,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner,isCrossRepository,title,body,mergeable,mergeStateStatus,mergedAt,mergeCommit,closedAt"] },
+      { args: ["pr", "list", "--repo", "owner/repo", "--head", "deliver/d01-p0-x", "--state", "all", "--json", "number,url,state,headRefOid,baseRefName,mergedAt,closedAt,title,isCrossRepository,headRefName"] },
+      { args: ["pr", "checks", "1", "--repo", "owner/repo", "--json", "name,state,bucket"] },
+      { args: ["pr", "merge", "1", "--repo", "owner/repo", "--match-head-commit", "a".repeat(40), "--squash", "--delete-branch=false"] },
+      { args: ["api", "repos/owner/repo/pulls", "--method", "POST", "--input", "-"], input: "{}" },
+      { args: ["api", "repos/owner/repo/issues/1/comments", "--paginate"] },
+      { args: ["api", "repos/owner/repo/issues/1/comments", "--method", "POST", "--input", "-"], input: JSON.stringify({ body: "x" }) },
+      { args: ["api", "repos/owner/repo/branches/main/protection/required_status_checks", "--jq", ".contexts[]?, .checks[]?.context"] },
+      { args: ["api", "repos/owner/repo/branches/main/protection/required_status_checks", "--jq", ".strict"] },
+    ];
+    try {
+      for (const item of cases) {
+        const r = spawnSync(realGh, item.args, { env, encoding: "utf8", timeout: 5000, input: item.input });
+        const output = `${r.stdout ?? ""}\n${r.stderr ?? ""}`;
+        assert.ok(!/unknown flag|unknown shorthand|flag provided but not defined|unknown command|invalid argument/i.test(output), `${item.args.join(" ")}: ${output.slice(0, 300)}`);
+      }
+    } finally { rmSync(tmp, { recursive: true, force: true }); }
+  });
+
+  test("changing the PR head while review comments are being listed stops action and records the truth", async () => {
+    let gh!: ReturnType<typeof fakeGh>;
+    let head = "";
+    const env: Record<string, string> = {};
+    const w = await world(scripted(), { supervisorEnv: env, setup: (x) => {
+      initWithRemote(x);
+      git(x.workspace, "checkout", "-q", "-b", "feature");
+      writeFileSync(path.join(x.workspace, "a.txt"), "fork\n"); git(x.workspace, "add", "a.txt"); git(x.workspace, "commit", "-qm", "fork");
+      head = git(x.workspace, "rev-parse", "HEAD");
+      git(x.workspace, "push", "-q", "origin", "HEAD:refs/pull/40/head");
+      git(x.workspace, "checkout", "-q", "main");
+      gh = fakeGh(path.dirname(x.agentDir), {
+        workRepo: x.workspace,
+        prs: { "40": { number: 40, state: "OPEN", headRefName: "feature", headRefOid: head, baseRefName: "main", headRepo: "forker/repo", isCrossRepository: true, title: "Fork PR", body: "body" } },
+        delayCommentListMs: 600,
+      });
+      env.PATH = gh.env.PATH;
+    } });
+    try {
+      const cited = await w.ask("Review PR 40");
+      const preview = await w.client.request("preview_delivery", { pr: "40", citedMessageIds: [cited] });
+      await w.client.request("confirm_start_card", { fingerprint: preview.fingerprint });
+      await w.client.request("deliver", { pr: "40", citedMessageIds: [cited], previewFingerprint: preview.fingerprint });
+      await until("comment listing started", () => ghState(gh).calls.some((c: any) => c.action === "comment-list"), 20_000);
+      ghUpdate(gh, (x) => { x.prs["40"].headRefOid = "3333333333333333333333333333333333333333"; });
+      const stopped = await until("stopped after PR head changed", async () => {
+        const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
+        return o?.status === "stopped" ? o : undefined;
+      }, 20_000);
+      assert.equal(stopped.githubState, "hand-changed");
+      assert.match(stopped.statusReason ?? "", /head changed/i);
+      assert.equal(ghState(gh).commentCalls || 0, 0, "no comment posted after the PR head moved");
     } finally { await w.close(); }
   });
 });

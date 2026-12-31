@@ -6,8 +6,8 @@ import { untrustedBlock, formatDeliveryMessage, type RelayFinding } from "../pro
 import { type WorkOrderStatus, WireError } from "../protocol/wire.js";
 import {
   GithubError, branchRequiresUpToDate, checkGhAuth, commentMarker, createPr, currentRemoteUrl, fetchPullHead,
-  listCommentBodies, listPrsForHead, lsRemoteBranch, mergePr, postPrComment, prChecks, publicReviewComment,
-  pushBranch, readIssue, readPr, requiredCheckNames, resolveGithubRemote, sanitizePublicText,
+  listPrComments, listPrsForHead, lsRemoteBranch, matchPostedComment, mergePr, postPrComment, prChecks, publicReviewComment,
+  pushBranch, readIssue, readPr, requiredCheckNames, resolveGithubRemote, retryDelayMs, sanitizePublicText,
   type GhCheck, type GithubIssueData, type GithubPrData,
 } from "../git/github.js";
 import { mergePlan, type MergeState } from "./deliver-merge.js";
@@ -45,7 +45,7 @@ export function githubFingerprintPart(pre: GithubPrecheck | undefined): any {
     mode: pre.mode, repo: pre.repo, remote: pre.remote, remoteUrl: pre.remoteUrl, base: pre.base ?? null,
     actions: pre.actions, public: pre.public, fork: pre.fork, headRepo: pre.headRepo ?? null, commit: pre.commit ?? null,
     issue: pre.issue ? { number: pre.issue.number, url: pre.issue.url, hash: hash(`${pre.issue.title}\n${pre.issue.body}`) } : null,
-    prInput: pre.prInput ? { number: pre.prInput.number, url: pre.prInput.url, head: pre.prInput.head, fork: pre.prInput.isCrossRepository, hash: hash(`${pre.prInput.title}\n${pre.prInput.body}`) } : null,
+    prInput: pre.prInput ? { number: pre.prInput.number, url: pre.prInput.url, head: pre.prInput.head, base: pre.prInput.base, state: pre.prInput.state, fork: pre.prInput.isCrossRepository, headRepo: pre.prInput.headRepo, hash: hash(`${pre.prInput.title}\n${pre.prInput.body}`) } : null,
   };
 }
 
@@ -106,8 +106,9 @@ export async function precheckGithub(input: PrecheckInput): Promise<GithubPreche
     let commit = "";
     try {
       pr = await readPr(git.repo, remote.repo, prRef.number);
+      if (pr.state !== "OPEN") throw new WireError("BAD_REQUEST", `PR #${prRef.number} is ${(pr.state || "not open").toLowerCase()}; Projects only reviews an open PR.`);
       for (let tries = 0; tries < 3; tries++) {
-        commit = await fetchPullHead(git.repo, remote.remote, prRef.number, pr.head);
+        commit = await fetchPullHead(git.repo, remote.remoteUrl, prRef.number, pr.head);
         if (commit === pr.head) break;
         const again = await readPr(git.repo, remote.repo, prRef.number);
         if (again.head === pr.head) break;
@@ -505,11 +506,8 @@ export class GithubManager {
     const rawTitle = `${order.id}: ${order.title}`;
     const title = (sanitizePublicText(rawTitle, paths).replace(/\s+/g, " ").trim() || `Delivery ${order.id}`).slice(0, 200);
     const phases = this.host.phases(order).map((p, i) => `${i + 1}. ${sanitizePublicText(p.name, paths)}`).join("\n");
-    const brief = sanitizePublicText(String(order.brief ?? ""), paths).slice(0, 1200);
     const body = [
       `Delivery ${order.id}`,
-      "",
-      brief || "(no brief)",
       "",
       `Workflow: ${sanitizePublicText(String(workflow.name ?? ""), paths)}`,
       `Base branch: ${state.base ?? ""}`,
@@ -517,7 +515,7 @@ export class GithubManager {
       "Phases:",
       phases,
       "",
-      "Created by Pi Projects. Local paths, logs, thread chat and environment values are left out.",
+      "Created by Pi Projects. The brief stays in the project; public text carries no local paths, logs, thread chat or environment values.",
     ].join("\n");
     return { title, body };
   }
@@ -546,7 +544,7 @@ export class GithubManager {
         state = { ...state, pr: this.toPr(fresh) };
       }
       // Remote branch truth.
-      const remoteSha = await lsRemoteBranch(repoPath, state.remote, branch);
+      const remoteSha = await lsRemoteBranch(repoPath, state.remoteUrl, branch);
       if (remoteSha && remoteSha !== commit && remoteSha !== state.pushedSha) {
         return this.stopActing(orderId, `A commit was pushed to ${state.remote}/${branch} by someone else (${remoteSha.slice(0, 12)}). Projects did not force-push and stopped acting.`, { state: "hand-changed", pushedSha: remoteSha }, briefVersion);
       }
@@ -554,15 +552,15 @@ export class GithubManager {
         const began = this.beginAction(orderId, briefVersion, "publishing");
         if (!began) return;
         attempt = began.attempt;
-        try { await pushBranch(repoPath, state.remote, branch); }
+        try { await pushBranch(repoPath, state.remoteUrl, branch); }
         catch (error) {
-          const after = await lsRemoteBranch(repoPath, state.remote, branch).catch(() => null);
+          const after = await lsRemoteBranch(repoPath, state.remoteUrl, branch).catch(() => null);
           if (after && after !== commit && after !== state.pushedSha)
             return this.stopActing(orderId, `A commit was pushed to ${state.remote}/${branch} by someone else (${after.slice(0, 12)}). Projects did not force-push and stopped acting.`, { state: "hand-changed", pushedSha: after }, briefVersion);
           throw error;
         }
         let verified: string | null;
-        verified = await lsRemoteBranch(repoPath, state.remote, branch);
+        verified = await lsRemoteBranch(repoPath, state.remoteUrl, branch);
         if (verified !== commit) {
           if (verified && verified !== state.pushedSha) return this.stopActing(orderId, `A commit was pushed to ${state.remote}/${branch} by someone else (${verified.slice(0, 12)}). Projects did not force-push and stopped acting.`, { state: "hand-changed", pushedSha: verified }, briefVersion);
           throw new GithubError(`The branch ${branch} was not at ${commit.slice(0, 12)} on ${state.remote} after the push.`, "network");
@@ -607,7 +605,7 @@ export class GithubManager {
       if (!pr) throw new GithubError("No pull request exists for the delivery branch.", "other");
       if (pr.base !== state.base) return this.stopActing(orderId, `PR #${pr.number} base is ${pr.base}, not ${state.base}. Projects stopped acting.`, { state: "hand-changed", pr: this.toPr(pr) }, briefVersion);
       if (pr.head !== commit) {
-        const remoteNow = await lsRemoteBranch(repoPath, state.remote, branch).catch(() => null);
+        const remoteNow = await lsRemoteBranch(repoPath, state.remoteUrl, branch).catch(() => null);
         if (remoteNow && remoteNow !== commit && remoteNow !== state.pushedSha)
           return this.stopActing(orderId, `PR #${pr.number} head is ${pr.head.slice(0, 12)}, not the delivery commit ${commit.slice(0, 12)}; someone pushed to the branch. Projects stopped acting.`, { state: "hand-changed", pr: this.toPr(pr), pushedSha: remoteNow }, briefVersion);
         throw new GithubError(`PR #${pr.number} head is ${pr.head.slice(0, 12)}, not ${commit.slice(0, 12)} yet.`, "network");
@@ -622,6 +620,57 @@ export class GithubManager {
   }
 
   // Review comments ------------------------------------------------------------------------------------------------------------
+  private expectedReviewBody(order: Row, review: Row): string {
+    const findings = JSON.parse(review.findings_json) as RelayFinding[];
+    return publicReviewComment({
+      orderId: order.id, briefVersion: Number(review.brief_version), phaseIndex: Number(review.phase_index), round: Number(review.round),
+      threadId: review.thread_id, verdict: review.verdict, version: review.version, findings, localPaths: this.localPaths(order),
+    });
+  }
+  /** Re-reads the PR before a public comment/handover; a closed, merged or moved PR stops action and records the truth. */
+  private async verifyReviewPr(orderId: string, briefVersion: number, state: GithubState, action: string): Promise<boolean> {
+    const prNumber = this.prNumber(state);
+    if (!prNumber) return false;
+    const order = this.host.readOrder(orderId);
+    const repoPath = this.repoCwd(order);
+    const pr = await readPr(repoPath, state.repo, prNumber);
+    const expectedHead = state.mode === "publish" ? (state.pr?.head ?? "") : (state.prInput?.head ?? "");
+    const expectedBase = state.base ?? (state.mode === "review" ? state.prInput?.base : state.pr?.base) ?? "";
+    if (pr.state === "MERGED") {
+      this.stopActing(orderId, `PR #${prNumber} was merged by hand while ${action}. Projects stopped acting.`, { state: "merged", pr: this.toPr(pr) }, briefVersion);
+      return false;
+    }
+    if (pr.state === "CLOSED") {
+      this.stopActing(orderId, `PR #${prNumber} was closed by hand while ${action}. Projects stopped acting and posted nothing more.`, { state: "closed", pr: this.toPr(pr) }, briefVersion);
+      return false;
+    }
+    if (pr.state !== "OPEN") {
+      this.stopActing(orderId, `PR #${prNumber} is ${pr.state || "not open"}; Projects stopped acting.`, { state: "hand-changed", pr: this.toPr(pr) }, briefVersion);
+      return false;
+    }
+    if (expectedHead && pr.head !== expectedHead) {
+      this.stopActing(orderId, `PR #${prNumber} head changed to ${pr.head.slice(0, 12)} (was ${expectedHead.slice(0, 12)}) while ${action}. Projects stopped acting.`, { state: "hand-changed", pr: this.toPr(pr) }, briefVersion);
+      return false;
+    }
+    if (expectedBase && pr.base !== expectedBase) {
+      this.stopActing(orderId, `PR #${prNumber} base changed to ${pr.base} (was ${expectedBase}) while ${action}. Projects stopped acting.`, { state: "hand-changed", pr: this.toPr(pr) }, briefVersion);
+      return false;
+    }
+    return true;
+  }
+  private stopForCommentAmbiguity(orderId: string, message: string, briefVersion: number): void {
+    const order = this.host.readOrder(orderId);
+    const current = this.state(order);
+    if (!current) return;
+    const saved = this.txSave(orderId, { briefVersion, status: "reviewing", attempt: Number(current.attempt ?? 0) }, (cur) => ({
+      ...cur, state: "hand-changed", message, retry: undefined, ci: undefined, publish: undefined,
+    }));
+    if (!saved.saved) return;
+    const latest = this.host.readOrder(orderId);
+    this.host.stopForGithub(orderId, message);
+    this.host.say(latest, message);
+    this.host.attention(latest, `${orderId}: ${message}`, "github");
+  }
   private async commentsStep(orderId: string): Promise<void> {
     const order = this.host.readOrder(orderId);
     const briefVersion = Number(order.brief_version);
@@ -632,34 +681,42 @@ export class GithubManager {
       if (!reviews.length) return;
       const prNumber = this.prNumber(state);
       if (!prNumber) return;
+      if (!await this.verifyReviewPr(orderId, briefVersion, state, "reviews were being posted")) return;
       const repoPath = this.repoCwd(order);
-      const bodies = await listCommentBodies(repoPath, state.repo, prNumber);
+      const comments = await listPrComments(repoPath, state.repo, prNumber);
       const found: string[] = [];
       for (const r of reviews) {
         const marker = commentMarker(orderId, Number(r.brief_version), Number(r.phase_index), Number(r.round), r.thread_id, r.version);
-        if (bodies.includes(marker)) found.push(marker);
+        const expected = this.expectedReviewBody(this.host.readOrder(orderId), r);
+        const match = matchPostedComment(comments, expected, marker);
+        if (match === "ambiguous") {
+          this.stopForCommentAmbiguity(orderId, `A PR #${prNumber} comment contains the delivery marker for review ${r.thread_id} but does not exactly match the expected review comment. Projects stopped rather than guess whether it was already posted.`, briefVersion);
+          return;
+        }
+        if (match === "found") found.push(marker);
       }
       if (found.length) {
         const saved = this.txSave(orderId, { briefVersion, status: "reviewing", attempt }, (cur) => ({ ...cur, comments: [...new Set([...(cur.comments ?? []), ...found])], retry: undefined }));
         if (!saved.saved) return;
         state = saved.state!;
+        attempt = Number(state.attempt ?? 0);
       }
       for (const r of reviews) {
         const marker = commentMarker(orderId, Number(r.brief_version), Number(r.phase_index), Number(r.round), r.thread_id, r.version);
         if ((state.comments ?? []).includes(marker)) continue;
-        const latest = this.host.readOrder(orderId);
-        const current = this.state(latest);
+        let latest = this.host.readOrder(orderId);
+        let current = this.state(latest);
         if (!current || Number(latest.brief_version) !== briefVersion || latest.status !== "reviewing" || current.retry?.asked) return;
+        if (!await this.verifyReviewPr(orderId, briefVersion, current, "a review comment was about to be posted")) return;
+        latest = this.host.readOrder(orderId);
+        current = this.state(latest);
+        if (!current || Number(latest.brief_version) !== briefVersion || latest.status !== "reviewing") return;
         const began = this.beginAction(orderId, briefVersion, "reviewing");
         if (!began) return;
         attempt = began.attempt;
         const pr = this.prNumber(began.state);
         if (!pr) return;
-        const findings = JSON.parse(r.findings_json) as RelayFinding[];
-        const body = publicReviewComment({
-          orderId, briefVersion: Number(r.brief_version), phaseIndex: Number(r.phase_index), round: Number(r.round),
-          threadId: r.thread_id, verdict: r.verdict, version: r.version, findings, localPaths: this.localPaths(latest),
-        });
+        const body = this.expectedReviewBody(latest, r);
         await postPrComment(repoPath, began.state.repo, pr, body);
         const saved = this.txSave(orderId, { briefVersion, status: "reviewing", attempt }, (cur) => ({ ...cur, comments: [...new Set([...(cur.comments ?? []), marker])], retry: undefined }));
         if (!saved.saved) return;
@@ -672,6 +729,9 @@ export class GithubManager {
         const saved = this.txSave(orderId, { briefVersion, status: "reviewing", attempt: Number(afterState.attempt ?? 0) }, (cur) => ({ ...cur, retry: undefined }));
         if (!saved.saved) return;
       }
+      if (!await this.verifyReviewPr(orderId, briefVersion, afterState, "reviews were being handed over")) return;
+      const finalOrder = this.host.readOrder(orderId);
+      if (finalOrder.status !== "reviewing" || Number(finalOrder.brief_version) !== briefVersion) return;
       this.host.reviewsReady(orderId, briefVersion);
     } catch (error) {
       await this.failAction(orderId, "comments", error, attempt, briefVersion, "reviewing");
@@ -750,7 +810,7 @@ export class GithubManager {
         return;
       }
       const polls = Number(ci.polls ?? 0) + 1;
-      const delay = Math.min(this.timings.githubPollMaxMs, this.timings.githubPollMs * 2 ** Math.min(polls - 1, 10));
+      const delay = retryDelayMs(polls, this.timings.githubPollMs, this.timings.githubPollMaxMs);
       const saved = this.txSave(orderId, { briefVersion, status: "ci", attempt }, (cur) => ({ ...cur, ci: { ...(cur.ci ?? ci), status: "waiting", detail: result.detail, polls, nextAt: now + delay }, retry: undefined }));
       if (!saved.saved) return;
       this.schedule(orderId, delay);
@@ -834,7 +894,7 @@ export class GithubManager {
       }
       if (check.status !== "passed") {
         const polls = Number(state.ci?.polls ?? 0) + 1;
-        const wait = Math.min(this.timings.githubPollMaxMs, this.timings.githubPollMs * 2 ** Math.min(polls - 1, 10));
+        const wait = retryDelayMs(polls, this.timings.githubPollMs, this.timings.githubPollMaxMs);
         this.txSave(orderId, { briefVersion, status: "done", attempt }, (cur) => ({ ...cur, ci: { commit, status: "waiting", detail: check.detail, polls, nextAt: Date.now() + wait } }));
         this.schedule(orderId, wait);
         return;
@@ -945,7 +1005,7 @@ export class GithubManager {
     const attempts = Number(state.retry?.attempts ?? 0) + 1;
     const maxAttempts = Math.max(1, Math.round(this.timings.githubRetryAttempts));
     if (attempts <= maxAttempts) {
-      const wait = Math.min(this.timings.githubRetryMaxMs, this.timings.githubRetryMs * 2 ** Math.min(attempts - 1, 10));
+      const wait = retryDelayMs(attempts, this.timings.githubRetryMs, this.timings.githubRetryMaxMs);
       const saved = this.txSave(orderId, { briefVersion, status, attempt }, (cur) => ({ ...cur, retry: { action, attempts, nextAt: Date.now() + wait, lastError } }));
       if (saved.saved) this.schedule(orderId, wait);
       return;

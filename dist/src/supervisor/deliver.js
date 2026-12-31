@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { addDetachedWorktree, authorIfMissing, branchExists, copyIgnored, ensureBranchWorktree, freeBranch, resolveCommit, removeDetachedWorktree, worktreeStatus, } from "../git/worktrees.js";
-import { resolveGithubRemote } from "../git/github.js";
+import { readPr, resolveGithubRemote } from "../git/github.js";
 import { formatCheckFailure, formatDeliveryMessage, formatDeliveryReminder, formatPhaseTask, formatReviewRequest, formatReviewsHandover, titleFrom, untrustedBlock, } from "../protocol/relay.js";
 import { WireError } from "../protocol/wire.js";
 import { isInside, realOrSelf } from "../config/paths.js";
@@ -607,6 +607,17 @@ export class DeliveryManager {
                     catch {
                         sameRemote = false;
                     }
+                    if (sameRemote && cached.precheck.mode === "review" && cached.precheck.prInput) {
+                        try {
+                            const want = cached.precheck.prInput;
+                            const pr = await readPr(git.repo, cached.precheck.repo, want.number);
+                            sameRemote = pr.state === want.state && pr.head === want.head && pr.base === want.base
+                                && pr.title === want.title && pr.body === want.body && pr.isCrossRepository === want.isCrossRepository && pr.headRepo === want.headRepo;
+                        }
+                        catch {
+                            sameRemote = false;
+                        }
+                    }
                     if (sameRemote) {
                         github = cached.precheck;
                         reused = true;
@@ -814,7 +825,8 @@ export class DeliveryManager {
         if (brief.length > 20_000)
             throw new WireError("BAD_REQUEST", "brief is longer than 20000 characters");
         let title = typeof b.title === "string" && b.title.trim() ? b.title.trim()
-            : ghPre?.issue ? ghPre.issue.title.trim() : ghPre?.prInput ? `Review PR #${ghPre.prInput.number}: ${ghPre.prInput.title}`.trim() : titleFrom(brief);
+            : ghPre?.issue ? ghPre.issue.title.trim() : ghPre?.prInput ? `Review PR #${ghPre.prInput.number}: ${ghPre.prInput.title}`.trim()
+                : threadSource ? String(threadSource.title) : titleFrom(brief);
         if (title.length < 3)
             title = ghPre?.issue ? titleFrom(brief) : ghPre?.prInput ? `Review PR #${ghPre.prInput.number}` : titleFrom(brief);
         if (title.length > 80)
