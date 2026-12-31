@@ -1437,4 +1437,27 @@ describe("viewer", { concurrency: 4 }, () => {
         assert.ok(frames >= 5 && frames <= elapsed * 15 / 1000 + 1, `${frames} frames in ${elapsed} ms`);
         t.dispose();
     });
+    test("thread tab: tool calls stay visible in the timeline after the run", async () => {
+        const w = await world((ask) => {
+            if (ask.turn === 0)
+                return call("bash", { command: "echo hello" });
+            if (ask.turn === 1)
+                return call("bash", { command: "exit 3" });
+            if (ask.turn === 2)
+                return call("post_update", { text: "Done" });
+            return done;
+        });
+        const id = await w.start("Traced");
+        const v = open(w, id);
+        try {
+            await w.state(id, "idle");
+            await v.shows(/✓ bash · /);
+            await v.shows(/✗ bash · /);
+            await v.shows(/✓ post_update · /);
+        }
+        finally {
+            v.app.quit();
+            await w.close();
+        }
+    });
 });

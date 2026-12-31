@@ -32,7 +32,7 @@ test("buildReport computes cache economics and all eight sections from the ledge
     const { markdown, summary } = buildReport(store);
     for (const section of ["## 1. Tokens, cost & prompt caching", "## 2. Thread leaderboard", "## 3. Model changes mid-project",
       "## 4. Reliability & failures", "## 5. Collaboration & coordination", "## 6. Where the wall-clock time went",
-      "## 7. Output produced", "## 8. Milestone timeline"])
+      "## 7. Output produced", "## 8. Milestone timeline", "## 9. Tool activity"])
       assert.ok(markdown.includes(section), `missing ${section}`);
     // 9000 cache reads over 2000 uncached input tokens.
     assert.match(markdown, /\*\*Cache hit ratio\*\*.*\| \*\*81\.8%\*\*/);
@@ -189,4 +189,35 @@ test("/project report writes a Markdown artifact and shows a summary in chat", a
     assert.equal(reports.length, 1);
     assert.equal(reports[0].id, artifact.id);
   } finally { await host.close(); await w.close(); }
+});
+
+test("buildReport summarizes tool activity per tool and per thread", () => {
+  const { store, dir } = seededStore();
+  try {
+    const trace = (tool: string, ok: boolean, ms: number, thread = "T01") =>
+      store.emit("tool_call", thread, { tool, callId: `call_${tool}_${ms}`, durationMs: ms, ok, bytes: 100 }, "R0001");
+    trace("bash", true, 1200); trace("bash", false, 300); trace("bash", true, 800);
+    trace("read", true, 50); trace("post_update", false, 100);
+    const { markdown, summary } = buildReport(store);
+    assert.match(markdown, /## 9\. Tool activity/);
+    assert.match(markdown, /5 tool calls, 2 failed \(40\.0%\)\. Names, durations and outcomes only — arguments are never recorded\./);
+    const bash = markdown.split("\n").find((l) => l.startsWith("| bash |"));
+    assert.match(bash!, /\| 3 \| 1 \| 33\.3% \| 2s \|/, "bash row: calls, failures, rate, total time");
+    const read = markdown.split("\n").find((l) => l.startsWith("| read |"));
+    assert.match(read!, /\| 1 \| 0 \| 0\.0% \| 0s \|/);
+    const thread = markdown.split("\n").find((l) => l.startsWith("| T01 ") && l.includes("| 5 | 2 |"));
+    assert.match(thread!, /\| 5 \| 2 \| 40\.0% \|/);
+    assert.ok(summary.some((l) => l.includes("Tools: 5 calls, 2 failed (40.0%)")), summary.join("\n"));
+    assert.ok(markdown.includes("- **Tool activity:** 5 tool calls, 2 failed (40.0%) — see section 9."));
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("buildReport says when no tool calls were recorded", () => {
+  const { store, dir } = seededStore();
+  try {
+    const { markdown, summary } = buildReport(store);
+    assert.match(markdown, /## 9\. Tool activity/);
+    assert.match(markdown, /No tool calls recorded yet\./);
+    assert.ok(!summary.some((l) => l.includes("Tools:")), summary.join("\n"));
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });

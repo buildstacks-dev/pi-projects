@@ -369,6 +369,45 @@ export function buildReport(store: Store): ProjectReport {
   }
   add();
 
+  // 9. Tool activity
+  add("## 9. Tool activity");
+  add();
+  const toolCalls = store.all<Row>(`SELECT thread_id, json_extract(payload_json,'$.tool') AS tool, json_extract(payload_json,'$.ok') AS ok,
+    json_extract(payload_json,'$.durationMs') AS ms FROM events WHERE type = 'tool_call'`);
+  const toolFailed = toolCalls.filter((c) => !c.ok).length;
+  if (!toolCalls.length) {
+    add("No tool calls recorded yet. Records appear for threads that ran with this version or later; earlier runs have none.");
+    add();
+  } else {
+    add(`${toolCalls.length} tool calls, ${toolFailed} failed (${pct(toolFailed, toolCalls.length)}). Names, durations and outcomes only — arguments are never recorded.`);
+    add();
+    add("| Tool | Calls | Failed | Failure rate | Total time |");
+    add("| --- | --- | --- | --- | --- |");
+    const byTool = new Map<string, { n: number; failed: number; ms: number }>();
+    for (const c of toolCalls) {
+      const key = plain(c.tool) || "?";
+      const agg = byTool.get(key) ?? { n: 0, failed: 0, ms: 0 };
+      agg.n++; if (!c.ok) agg.failed++; agg.ms += c.ms ?? 0;
+      byTool.set(key, agg);
+    }
+    for (const [tool, a] of [...byTool].sort((a, b) => b[1].failed - a[1].failed || b[1].n - a[1].n))
+      add(`| ${tool} | ${a.n} | ${a.failed} | ${pct(a.failed, a.n)} | ${fmtMs(a.ms)} |`);
+    add();
+    add("| Thread | Calls | Failed | Failure rate |");
+    add("| --- | --- | --- | --- |");
+    const byThread = new Map<string, { n: number; failed: number }>();
+    for (const c of toolCalls) {
+      const agg = byThread.get(c.thread_id) ?? { n: 0, failed: 0 };
+      agg.n++; if (!c.ok) agg.failed++;
+      byThread.set(c.thread_id, agg);
+    }
+    for (const [id, a] of [...byThread].sort((a, b) => b[1].failed - a[1].failed || b[1].n - a[1].n)) {
+      const t = threadById.get(id);
+      add(`| ${id}${t ? ` ${short(t.title, 40)}` : ""} | ${a.n} | ${a.failed} | ${pct(a.failed, a.n)} |`);
+    }
+    add();
+  }
+
   // Executive summary, spliced in right after the header.
   const resolved = threads.filter((t) => t.state === "resolved").length;
   const running = stateTotals.get("running") ?? 0;
@@ -392,6 +431,7 @@ export function buildReport(store: Store): ProjectReport {
   if (questionTimes.length || permissionTimes.length) exec.push(`- **Your answer times:** questions median ${median(questionTimes) ?? "—"}${permissionTimes.length ? `, permissions median ${median(permissionTimes)}` : ""}.`);
   if (rework.length) exec.push(`- **Rework:** ${rework.map((r) => `${r.t.id}${r.reopened > 1 ? ` (${r.reopened}×)` : ""}`).join(", ")} resolved and later reopened.`);
   if (failed.length) exec.push(`- **Failures:** ${failed.length} runs not settled (${fmtUsd(failed.reduce((a, r) => a + (r.cost_usd ?? 0), 0))}), mostly external — see section 4.`);
+  if (toolCalls.length) exec.push(`- **Tool activity:** ${toolCalls.length} tool calls, ${toolFailed} failed (${pct(toolFailed, toolCalls.length)}) — see section 9.`);
   exec.push("");
   L.splice(summaryAt, 0, ...exec);
 
@@ -403,6 +443,7 @@ export function buildReport(store: Store): ProjectReport {
     grand > 0 ? `Wall-clock: ${pct(queued, grand)} queued · ${pct(running, grand)} running · ${pct(waiting, grand)} waiting for you` : "",
     questionTimes.length ? `Your median answer time on questions: ${median(questionTimes)}` : "",
     failed.length ? `${failed.length} runs failed or were interrupted` : "No failed runs",
+    toolCalls.length ? `Tools: ${toolCalls.length} calls, ${toolFailed} failed (${pct(toolFailed, toolCalls.length)})` : "",
     rework.length ? `Rework: ${rework.map((r) => r.t.id).join(", ")} reopened` : "",
   ].filter(Boolean);
   return { markdown: L.join("\n"), summary };

@@ -4,7 +4,7 @@ import type { WireClient } from "../protocol/client.js";
 import type { DecisionView, JobView, ThreadDetail, ThreadView, TimelineItem } from "../protocol/wire.js";
 import { BaseApp, type Choice, type HelpGroup, type Hint, hintLine, Lines, type ViewerOptions } from "./base-app.js";
 import { formatSelectionComment, selectionLines } from "./comment.js";
-import { accent, added, age, bold, check, chip, clean, clip, cut, dim, duration, editorTheme, EMOJI, error, italic, markdownTheme, muted, oneLine, output, paint, panelBg, peer, removed, roomy, row, rule, scrollbar, STATE, styled, success, thinking, warning, wrap } from "./style.js";
+import { accent, added, age, bold, check, chip, clean, clip, cut, dim, duration, editorTheme, EMOJI, error, italic, markdownTheme, muted, oneLine, output, paint, panelBg, peer, removed, roomy, row, rule, scrollbar, size, STATE, styled, success, thinking, warning, wrap } from "./style.js";
 
 export { formatSelectionComment } from "./comment.js";
 
@@ -260,6 +260,11 @@ export class ThreadApp extends BaseApp {
       case "peer_in": return [row(peer(`↔ From ${i.peer} · ${oneLine(i.summary)}`), dim(age(item.at)), width), ...(this.expanded ? wrap(clean(i.text), width, "  ") : [])];
       case "peer_out": return [row(peer(`↔ Sent to ${i.peer} · ${oneLine(i.summary)}`), dim(age(item.at)), width), ...(this.expanded ? wrap(clean(i.text), width, "  ") : [])];
       case "job": return [row(muted(`⚙ ${oneLine(String(i.text ?? "Background job finished"))}`), dim(age(item.at)), width)];
+      case "tool": {
+        const ms = typeof i.durationMs === "number" ? i.durationMs : 0;
+        const span = ms < 1000 ? `${Math.round(ms)}ms` : duration(ms);
+        return [row(`${i.ok === false ? error("✗") : success("✓")} ${muted(oneLine(String(i.tool ?? "tool")))} · ${span}${i.bytes ? ` · ${size(i.bytes)}` : ""}`, dim(age(item.at)), width)];
+      }
       case "decision": return [
         row(warning(`? ${i.id}${i.status === "pending" ? "" : ` · ${i.outcome ?? i.status}`}`), dim(age(item.at)), width), ...wrap(clean(i.question), width, "  "),
         ...(i.answer ? wrap(styled(`→ ${clean(i.answer)}`, success), width, "  ") : []),
