@@ -6,6 +6,7 @@ import type { WorkflowCatalogEntry, WorkflowPhaseType, WorkflowOutput } from "..
 export const THINKING = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const MODEL = /^[^/\s]+\/.+$/;
 export type SettingSource = "workflow" | "user" | "coordinator" | "default";
+export type MergeMethod = "squash" | "merge" | "rebase";
 export interface ReviewerConfig { model: string | null; thinkingLevel: string | null; focus: string | null; backups: string[] | null; modelFrom?: SettingSource; thinkingFrom?: SettingSource }
 export interface PhaseOrigins { model: SettingSource; thinkingLevel: SettingSource; reviewers: SettingSource; rounds: SettingSource; reviewerModels?: SettingSource[]; reviewerThinking?: SettingSource[]; focus?: SettingSource[] }
 export interface WorkflowPhase {
@@ -25,11 +26,11 @@ export interface WorkflowPhase {
   backups?: string[];
   origins?: PhaseOrigins;
 }
-export interface WorkflowSnapshot { name: string; description: string; source: "project" | "user" | "built-in"; phases: WorkflowPhase[]; autoMerge: boolean; maxCostUsd: number | null; autoMergeApproved?: boolean }
+export interface WorkflowSnapshot { name: string; description: string; source: "project" | "user" | "built-in"; phases: WorkflowPhase[]; autoMerge: boolean; maxCostUsd: number | null; autoMergeApproved?: boolean; github: boolean; ciChecks: string[]; mergeMethod: MergeMethod; githubApproved?: boolean }
 export interface LoadedWorkflow {
   name: string; description: string; source: "project" | "user" | "built-in"; dir: string | null;
   phases: WorkflowPhase[]; errors: string[]; files: { name: string; text: string }[];
-  autoMerge: boolean; backups: string[]; maxCostUsd: number | null;
+  autoMerge: boolean; backups: string[]; maxCostUsd: number | null; github: boolean; ciChecks: string[]; mergeMethod: MergeMethod;
 }
 export interface DeliveryOutputPhase {
   phaseIndex: number; name: string; description: string; type: WorkflowPhaseType;
@@ -44,7 +45,7 @@ export interface ResolvedDeliveryWorkflow {
   phases: WorkflowPhase[];
   display: DeliveryOutputPhase[];
   needsApproval: boolean;
-  autoMerge: boolean; maxCostUsd: number | null;
+  autoMerge: boolean; maxCostUsd: number | null; github: boolean; ciChecks: string[]; mergeMethod: MergeMethod;
 }
 
 export const DEFAULT_WORK_PROMPT = `Complete the work for this phase.
@@ -119,7 +120,24 @@ const isObject = (v: unknown): v is Record<string, any> => !!v && typeof v === "
 const isString = (v: unknown): v is string => typeof v === "string";
 const PHASE_FIELDS = new Set(["name", "description", "type", "instructions", "output", "check", "reviewers", "rounds", "model", "thinkingLevel", "backups", "askBeforeNext"]);
 const REVIEWER_FIELDS = new Set(["model", "thinkingLevel", "focus", "backups"]);
-const WORKFLOW_FIELDS = new Set(["description", "phases", "autoMerge", "backups", "maxCostUsd"]);
+const WORKFLOW_FIELDS = new Set(["description", "phases", "autoMerge", "backups", "maxCostUsd", "github", "ciChecks", "mergeMethod"]);
+const MERGE_METHODS: MergeMethod[] = ["squash", "merge", "rebase"];
+function parseCiChecks(raw: unknown, at: string, errors: string[]): string[] | null {
+  if (!Array.isArray(raw)) { errors.push(`${at}: must be a list of check names`); return null; }
+  if (raw.length > 50) { errors.push(`${at}: must have at most 50 names`); return null; }
+  let ok = true; const list: string[] = [];
+  raw.forEach((entry, index) => {
+    if (!isString(entry) || !entry.trim()) { errors.push(`${at}[${index}]: must be a non-empty check name`); ok = false; }
+    else if (entry.trim().length > 200) { errors.push(`${at}[${index}]: must be at most 200 characters`); ok = false; }
+    else if (list.includes(entry.trim())) { errors.push(`${at}[${index}]: duplicate check ${entry.trim()}`); ok = false; }
+    else list.push(entry.trim());
+  });
+  return ok ? list : null;
+}
+function parseMergeMethod(raw: unknown, at: string, errors: string[]): MergeMethod | null {
+  if (!isString(raw) || !MERGE_METHODS.includes(raw as MergeMethod)) { errors.push(`${at}: must be squash, merge or rebase`); return null; }
+  return raw as MergeMethod;
+}
 
 function defaultPrompt(type: WorkflowPhaseType, output: WorkflowOutput | null): string {
   if (type === "review") return BUILTIN_REVIEW_PROMPT;
@@ -153,7 +171,7 @@ function builtin(name: "build" | "plan-build"): LoadedWorkflow {
   if (name === "build") {
     return {
       name, description: "Build a change on its own branch and review it", source: "built-in", dir: null, errors: [],
-      autoMerge: false, backups: [], maxCostUsd: null,
+      autoMerge: false, backups: [], maxCostUsd: null, github: false, ciChecks: [], mergeMethod: "squash",
       files: [{ name: "work.md", text: BUILTIN_WORK_PROMPT }, { name: "review.md", text: BUILTIN_REVIEW_PROMPT }],
       phases: [
         phaseBase({ name: "Build", description: "Build the change", type: "work", instructions: BUILTIN_WORK_PROMPT, instructionsFile: "work.md", output: "commit" }),
@@ -163,12 +181,22 @@ function builtin(name: "build" | "plan-build"): LoadedWorkflow {
   }
   return {
     name, description: "Plan first, wait for the user, then build and review", source: "built-in", dir: null, errors: [],
-    autoMerge: false, backups: [], maxCostUsd: null,
+    autoMerge: false, backups: [], maxCostUsd: null, github: false, ciChecks: [], mergeMethod: "squash",
     files: [{ name: "plan.md", text: BUILTIN_PLAN_PROMPT }, { name: "work.md", text: BUILTIN_WORK_PROMPT }, { name: "review.md", text: BUILTIN_REVIEW_PROMPT }],
     phases: [
       phaseBase({ name: "Plan", description: "Plan the work without changing the project", type: "work", instructions: BUILTIN_PLAN_PROMPT, instructionsFile: "plan.md", output: "files", askBeforeNext: true }),
       phaseBase({ name: "Build", description: "Build the planned change", type: "work", instructions: BUILTIN_WORK_PROMPT, instructionsFile: "work.md", output: "commit" }),
       phaseBase({ name: "Review", description: "Review the change independently", type: "review", instructions: BUILTIN_REVIEW_PROMPT, instructionsFile: "review.md", reviewers: 1, rounds: 3 }),
+    ],
+  };
+}
+function builtinReview(): LoadedWorkflow {
+  return {
+    name: "review", description: "Review an existing folder, commit or pull request", source: "built-in", dir: null, errors: [],
+    autoMerge: false, backups: [], maxCostUsd: null, github: false, ciChecks: [], mergeMethod: "squash",
+    files: [{ name: "review.md", text: BUILTIN_REVIEW_PROMPT }],
+    phases: [
+      phaseBase({ name: "Review", description: "Review the given version independently", type: "review", instructions: BUILTIN_REVIEW_PROMPT, instructionsFile: "review.md", reviewers: 1, rounds: 3 }),
     ],
   };
 }
@@ -205,7 +233,7 @@ export function parseReviewers(raw: unknown, at: string, errors: string[]): { re
 export function loadWorkflowDir(name: string, dir: string, source: "project" | "user"): LoadedWorkflow {
   const jsonFile = path.join(dir, "workflow.json");
   const errors: string[] = [];
-  const base: LoadedWorkflow = { name, description: "", source, dir, phases: [], errors, files: [], autoMerge: false, backups: [], maxCostUsd: null };
+  const base: LoadedWorkflow = { name, description: "", source, dir, phases: [], errors, files: [], autoMerge: false, backups: [], maxCostUsd: null, github: false, ciChecks: [], mergeMethod: "squash" };
   if (!existsSync(jsonFile)) { errors.push(`${jsonFile}: workflow.json is missing`); return base; }
   let raw: unknown;
   let text = "";
@@ -224,6 +252,12 @@ export function loadWorkflowDir(name: string, dir: string, source: "project" | "
     if (typeof raw.maxCostUsd !== "number" || !Number.isFinite(raw.maxCostUsd) || raw.maxCostUsd <= 0 || raw.maxCostUsd > 1_000_000) errors.push(`${jsonFile}: maxCostUsd must be a positive number`);
     else base.maxCostUsd = raw.maxCostUsd;
   }
+  if (raw.github !== undefined) {
+    if (typeof raw.github !== "boolean") errors.push(`${jsonFile}: github must be true or false`);
+    else base.github = raw.github;
+  }
+  if (raw.ciChecks !== undefined) { const parsed = parseCiChecks(raw.ciChecks, `${jsonFile}: ciChecks`, errors); if (parsed) base.ciChecks = parsed; }
+  if (raw.mergeMethod !== undefined) { const parsed = parseMergeMethod(raw.mergeMethod, `${jsonFile}: mergeMethod`, errors); if (parsed) base.mergeMethod = parsed; }
   if (!Array.isArray(raw.phases) || !raw.phases.length) { errors.push(`${jsonFile}: phases must be a non-empty list`); return base; }
   const names = new Set<string>();
   base.files.push({ name: "workflow.json", text });
@@ -324,6 +358,7 @@ export function loadWorkflows(paths: ProjectPaths): Map<string, LoadedWorkflow> 
   const map = new Map<string, LoadedWorkflow>();
   map.set("build", builtin("build"));
   map.set("plan-build", builtin("plan-build"));
+  map.set("review", builtinReview());
   const scan = (root: string, source: "project" | "user") => {
     let entries: import("node:fs").Dirent[] = [];
     try { entries = readdirSync(root, { withFileTypes: true }); } catch { return; }
@@ -339,7 +374,7 @@ export function loadWorkflows(paths: ProjectPaths): Map<string, LoadedWorkflow> 
 
 export function catalog(paths: ProjectPaths): WorkflowCatalogEntry[] {
   return [...loadWorkflows(paths).values()].map((w) => ({
-    name: w.name, description: w.description, source: w.source,
+    name: w.name, description: w.description, source: w.source, github: w.github, ciChecks: w.ciChecks, mergeMethod: w.mergeMethod,
     phases: w.phases.map((p) => ({ name: p.name, description: p.description, type: p.type, output: p.output, reviewers: p.reviewers || undefined, rounds: p.rounds || undefined, check: p.check, model: p.model, thinkingLevel: p.thinkingLevel, askBeforeNext: p.askBeforeNext || undefined })),
     ...(w.errors.length ? { errors: w.errors } : {}),
   })).sort((a, b) => a.name.localeCompare(b.name));
@@ -363,6 +398,9 @@ export interface DeliveryOverrides {
   focus?: string;
   autoMerge?: boolean;
   maxCostUsd?: number;
+  github?: boolean;
+  ciChecks?: string[];
+  mergeMethod?: MergeMethod;
   overrideSource?: "user" | "coordinator";
   phaseOverrides?: PhaseOverrideInput[];
 }
@@ -393,6 +431,14 @@ export function resolveDeliveryWorkflow(loaded: LoadedWorkflow, overrides: Deliv
   if (typeof autoMerge !== "boolean") throw new Error("autoMerge must be true or false");
   const maxCostUsd = overrides.maxCostUsd !== undefined ? overrides.maxCostUsd : loaded.maxCostUsd;
   if (maxCostUsd !== null && (typeof maxCostUsd !== "number" || !Number.isFinite(maxCostUsd) || maxCostUsd <= 0 || maxCostUsd > 1_000_000)) throw new Error("maxCostUsd must be a positive number");
+  const github = overrides.github !== undefined ? overrides.github : loaded.github;
+  if (typeof github !== "boolean") throw new Error("github must be true or false");
+  const ciErrors: string[] = [];
+  const ciChecks = overrides.ciChecks !== undefined ? parseCiChecks(overrides.ciChecks, "ciChecks", ciErrors) : loaded.ciChecks;
+  if (ciErrors.length) throw new Error(ciErrors.join("\n"));
+  const methodErrors: string[] = [];
+  const mergeMethod = overrides.mergeMethod !== undefined ? parseMergeMethod(overrides.mergeMethod, "mergeMethod", methodErrors) : loaded.mergeMethod;
+  if (methodErrors.length) throw new Error(methodErrors.join("\n"));
   const topSource = overrides.overrideSource === "user" ? "user" : "coordinator";
   const applyTop = (phase: WorkflowPhase) => {
     if (overrides.model !== undefined) {
@@ -487,7 +533,7 @@ export function resolveDeliveryWorkflow(loaded: LoadedWorkflow, overrides: Deliv
   // Resolve effective values and origins.
   const phases: WorkflowPhase[] = [];
   const display: DeliveryOutputPhase[] = [];
-  let needsApproval = autoMerge === true || overrides.maxCostUsd !== undefined;
+  let needsApproval = autoMerge === true || overrides.maxCostUsd !== undefined || overrides.github !== undefined || overrides.ciChecks !== undefined || overrides.mergeMethod !== undefined;
   for (const phase of basePhases) {
     const modelValue = phase.type === "work" ? phase.model : null;
     const modelFrom: SettingSource = phase.origins!.model;
@@ -526,13 +572,13 @@ export function resolveDeliveryWorkflow(loaded: LoadedWorkflow, overrides: Deliv
         output: null, check: null, askBeforeNext: phase.askBeforeNext, backups: phase.backups ?? [] });
     }
   }
-  return { name: loaded.name, description: loaded.description, source: loaded.source, phases, display, needsApproval, autoMerge, maxCostUsd };
+  return { name: loaded.name, description: loaded.description, source: loaded.source, phases, display, needsApproval, autoMerge, maxCostUsd, github, ciChecks: ciChecks ?? [], mergeMethod: mergeMethod ?? "squash" };
 }
 function indexOfPhase(phases: WorkflowPhase[], oneBased: number, fallback: number): number {
   if (!Number.isInteger(oneBased) || oneBased < 1 || oneBased > phases.length) return -1;
   return oneBased - 1;
 }
 export function snapshotWorkflow(resolved: ResolvedDeliveryWorkflow): WorkflowSnapshot {
-  return { name: resolved.name, description: resolved.description, source: resolved.source, autoMerge: resolved.autoMerge, maxCostUsd: resolved.maxCostUsd,
+  return { name: resolved.name, description: resolved.description, source: resolved.source, autoMerge: resolved.autoMerge, maxCostUsd: resolved.maxCostUsd, github: resolved.github, ciChecks: resolved.ciChecks, mergeMethod: resolved.mergeMethod,
     phases: resolved.phases.map((p) => ({ ...p, backups: p.backups ?? [], reviewerConfigs: p.reviewerConfigs.map((c) => ({ ...c, backups: c.backups ?? [] })), origins: undefined })) };
 }

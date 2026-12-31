@@ -84,6 +84,7 @@ env -u PI_THREAD_ID -u PI_PROJECT_ID -u PI_PROJECT_ROLE -u PI_SUPERVISOR_SOCK -u
 | Readable thread logs | `logs.test.ts` |
 | Opening files | `open-file.test.ts` |
 | Project progress | `progress.test.ts` |
+| Deliver M3 / GitHub | `deliver-m3.test.ts` |
 | `/project deliver` workflows, files/commit handover, checks, reviews, recovery | `deliver.test.ts` |
 
 ### Writing one

@@ -10,7 +10,7 @@ const clip = (value: string, max: number) => (value.length > max ? `${value.slic
 const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
 
 export interface MergeState {
-  state: "asked" | "pending" | "merging" | "merged" | "declined" | "blocked" | "reconfirm" | "impossible" | "discarded";
+  state: "asked" | "pending" | "merging" | "merged" | "declined" | "blocked" | "reconfirm" | "impossible" | "discarded" | "hand-changed";
   commit?: string; target?: string; briefVersion?: number; decisionId?: string; message?: string;
   consent?: boolean; auto?: boolean; workIndex?: number; reviewIndex?: number; mergedAt?: number; oldHead?: string;
   branchHeads?: Record<string, string>;

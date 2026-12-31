@@ -280,7 +280,7 @@ export class Daemon {
       if (!client.role) throw new WireError("BAD_REQUEST", "Send hello first");
       if (!(client.role === "worker" ? WORKER_OPS : COORDINATOR_OPS).has(op)) throw new WireError("BAD_REQUEST", `${op} is not available to a ${client.role}`);
       const git = await this.readGit(client, op, body);
-      const data = READ_OPS.has(op) ? await this.handle(client, op, body) : this.store.idempotent(reqId, op, body, () => this.handle(client, op, body, git));
+      const data = READ_OPS.has(op) ? await this.handle(client, op, body, git) : this.store.idempotent(reqId, op, body, () => this.handle(client, op, body, git));
       reply({ ok: true, data: data ?? null });
     } catch (error) {
       const wire = error instanceof WireError ? error : new WireError("INTERNAL_ERROR", (error as Error).message);
@@ -405,6 +405,7 @@ export class Daemon {
   /** Git takes a moment, so whatever an operation needs to know from it is read before the operation's transaction starts. */
   private async readGit(client: Client, op: string, b: Row): Promise<GitFacts> {
     if (op === "deliver") return { delivery: await this.deliver.precheckDelivery(b) };
+    if (op === "preview_delivery") return { delivery: await this.deliver.precheckPreview(b) };
     if (op === "worker_submit_work") return { workOrderFacts: await this.deliver.precheckSubmitWork(client.threadId!, b) };
     if (op === "worker_submit_review") return { workOrderFacts: await this.deliver.precheckSubmitReview(client.threadId!, b) };
     if (op === "start_task" && b.worktree) {
@@ -427,7 +428,10 @@ export class Daemon {
     const role = client.role as "coordinator" | "viewer";
     switch (op) {
       case "get_snapshot": return this.snapshot();
-      case "preview_delivery": return this.deliver.preview(b);
+      case "preview_delivery": {
+        if (!git.delivery) throw new WireError("INTERNAL_ERROR", "The delivery workflow was not checked");
+        return this.deliver.preview(b, git.delivery);
+      }
       case "confirm_start_card": {
         if (role !== "coordinator") throw new WireError("BAD_REQUEST", "Only the coordinator can approve a start card");
         return this.deliver.confirmStartCard(b);
@@ -907,8 +911,12 @@ export class Daemon {
     try {
       const works = await this.updates.works(this.options.script, now);
       if (!this.closing) this.held();
-      // A Pi can have ended the project meanwhile, or an extension can have started a turn by itself.
-      if (!works || this.closing || this.ending || (!now && (this.runner.activeCount() > 0 || this.worktrees.busy || this.deliver.blocksUpdate()))) return false;
+      const busy = this.runner.activeCount() > 0 || this.worktrees.busy || this.deliver.blocksUpdate();
+      // A Pi can have ended the project meanwhile, or an extension can have started a turn/check/GitHub poll during the probe.
+      if (!works || this.closing || this.ending || (!now && busy)) {
+        if (works && !now && busy) this.updates.forgetTry();
+        return false;
+      }
       check();
       this.scheduler.dispose();
       // The reply to the user's request goes out first.
