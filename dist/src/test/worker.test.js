@@ -574,19 +574,18 @@ export default (pi) => pi.registerProvider("outside", { name: "Outside", api: "o
         }
     });
     test("the silence watchdog ignores a worker whose tool calls keep succeeding", async () => {
-        // Wide margins for slow CI runners: every gap between successes (call duration plus model turn) stays
-        // well under watchdogMs, while the run as a whole spans several windows, so without the reset a
-        // reminder would fire mid-run.
+        // Each turn's gap is a bounded sleep plus model-turn latency; watchdogMs sits far above any plausible
+        // latency spike, while the run's span exceeds watchdogMs plus the watchdog's check interval
+        // (watchdogMs/4), so without the reset a reminder reliably fires mid-run and with it no gap reaches
+        // the window. (Calls in one turn run in parallel, so the span must come from sequential turns.)
         const w = await world((ask) => {
-            if (ask.turn <= 7)
-                return call("bash", { command: "sleep 0.5" });
-            if (ask.turn === 8)
-                return call("post_update", { text: "Done" });
+            if (ask.turn <= 6)
+                return call("bash", { command: "sleep 3" });
             return done;
-        }, { timings: { watchdogMs: 3000 } });
+        }, { timings: { watchdogMs: 10000 } });
         try {
             const id = await w.start("Busy");
-            await w.state(id, "idle");
+            await w.state(id, "idle", 60_000);
             assert.equal(w.store((s) => s.get("SELECT COUNT(*) AS n FROM deliveries WHERE origin='system'").n), 0, "successful tool calls reset the watchdog, so no reminder was sent");
         }
         finally {
