@@ -887,7 +887,8 @@ describe("deliver workflows", { concurrency: 4 }, () => {
                 assert.equal(reopened.threadRow("T01").title, "Old thread");
                 assert.ok(reopened.get("SELECT 1 AS x FROM work_orders LIMIT 1") === undefined);
                 reopened.run("UPDATE decisions SET work_order_id=NULL WHERE 1=0");
-                assert.equal(Number(reopened.get("SELECT MAX(version) AS version FROM schema_migrations").version), 6);
+                assert.equal(Number(reopened.get("SELECT MAX(version) AS version FROM schema_migrations").version), 7);
+                assert.ok(reopened.all("PRAGMA table_info(threads)").some((c) => c.name === "tool_calls" && c.notnull === 1 && c.dflt_value === "0"), "the v7 tool-call counters are back");
                 assert.equal(reopened.threadRow("T01").brief, "old brief");
                 const orderCols = reopened.all("PRAGMA table_info(work_orders)");
                 assert.ok(orderCols.some((c) => c.name === "merge_json"));
@@ -1345,7 +1346,8 @@ describe("deliver workflows", { concurrency: 4 }, () => {
             db.close();
             const reopened = new Store(paths.db, "P-m1db001");
             try {
-                assert.equal(Number(reopened.get("SELECT MAX(version) AS version FROM schema_migrations").version), 6);
+                assert.equal(Number(reopened.get("SELECT MAX(version) AS version FROM schema_migrations").version), 7);
+                assert.ok(reopened.all("PRAGMA table_info(threads)").some((c) => c.name === "tool_calls" && c.notnull === 1 && c.dflt_value === "0"), "the v7 tool-call counters are back");
                 const row = reopened.get("SELECT * FROM work_orders WHERE id='D01'");
                 assert.deepEqual([row.title, row.brief, row.status, row.merge_json, row.cost_ack], ["Old delivery", "old brief", "done", null, 0]);
                 const member = reopened.get("SELECT * FROM work_order_members WHERE work_order_id='D01' AND thread_id='T01'");

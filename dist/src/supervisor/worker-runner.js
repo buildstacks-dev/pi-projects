@@ -48,6 +48,8 @@ class Worker {
     sendChain = Promise.resolve();
     /** Start times of running tool calls, to time the ones Pi does not report a duration for; shell calls also keep a fingerprint of the command. */
     toolStarts = new Map();
+    /** The tool being executed right now, for the Overview's at-a-glance activity. */
+    currentTool = null;
     constructor(threadId) {
         this.threadId = threadId;
     }
@@ -73,6 +75,7 @@ export class WorkerRunner {
         return [...this.workers.values()].find((w) => w.token === token)?.threadId;
     }
     runId(threadId) { return this.workers.get(threadId)?.runId ?? null; }
+    currentTool(threadId) { return this.workers.get(threadId)?.currentTool ?? null; }
     activeCount() { return [...this.workers.values()].filter((w) => w.active).length; }
     activeThreads() { return [...this.workers.values()].filter((w) => w.active).map((w) => w.threadId).sort(); }
     /** Waiting for the user or for the screen, so it is not using a model and need not hold up other threads. */
@@ -675,6 +678,7 @@ export class WorkerRunner {
         }
         else if (event.type === "tool_execution_start") {
             w.toolStarts.set(event.toolCallId, { at: Date.now(), cmdHash: commandHash(this.store.projectId, event.toolName, event.args) });
+            w.currentTool = String(event.toolName ?? "");
             send("stream_tool_start", { kind: "tool", id: event.toolCallId, tool: event.toolName, args: clip(toolArgs(event.args), 2000), text: "", done: false });
         }
         else if (event.type === "tool_execution_update")
@@ -696,14 +700,20 @@ export class WorkerRunner {
     recordToolCall(w, event) {
         const started = w.toolStarts.get(event.toolCallId);
         w.toolStarts.delete(event.toolCallId);
+        if (!w.toolStarts.size)
+            w.currentTool = null;
         const ms = typeof event.durationMs === "number" && event.durationMs >= 0 ? event.durationMs : started === undefined ? 0 : Date.now() - started.at;
         const ok = event.isError !== true;
-        this.store.tx(() => this.store.emit("tool_call", w.threadId, {
-            tool: String(event.toolName ?? "").slice(0, 80), callId: String(event.toolCallId ?? "").slice(0, 120),
-            durationMs: Math.round(ms), ok, bytes: contentBytes(event.result?.content),
-            ...(ok ? {} : { errorKind: failureKind(event) }),
-            ...(started?.cmdHash ? { cmdHash: started.cmdHash } : {}),
-        }, w.runId));
+        this.store.tx(() => {
+            this.store.emit("tool_call", w.threadId, {
+                tool: String(event.toolName ?? "").slice(0, 80), callId: String(event.toolCallId ?? "").slice(0, 120),
+                durationMs: Math.round(ms), ok, bytes: contentBytes(event.result?.content),
+                ...(ok ? {} : { errorKind: failureKind(event) }),
+                ...(started?.cmdHash ? { cmdHash: started.cmdHash } : {}),
+            }, w.runId);
+            // Counters on the thread, so panes read activity without scanning the events table.
+            this.store.run("UPDATE threads SET tool_calls=tool_calls+1, tool_failures=tool_failures+? WHERE id=?", ok ? 0 : 1, w.threadId);
+        });
         // A successful call is progress and resets the silence watchdog; a failed one does not, so a worker
         // flailing in a failure loop is still nudged while a productive one is not.
         if (ok)

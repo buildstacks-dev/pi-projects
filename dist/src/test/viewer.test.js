@@ -267,8 +267,8 @@ describe("viewer", { concurrency: 4 }, () => {
             await v.shows(/No threads yet/);
             await w.start("Design workflow");
             await w.start("Add harnesses");
-            await v.shows(/! Needs you {3}1\n▌ {2}! T01 {2}Design workflow +now\n▌ +Run the data migration\?/);
-            await v.shows(/Working {2}1\n {3}● T02 {2}Add harnesses +1\/2 {2}now\n +Testing the sandbox/);
+            await v.shows(/! Needs you {3}1\n▌ {2}! T01 {2}Design workflow +(⚒ \d+ +)?now\n▌ +Run the data migration\?/);
+            await v.shows(/Working {2}1\n {3}● T02 {2}Add harnesses +(⚒ \d+ +)?1\/2 {2}now\n +(▶ \w+ · )?Testing the sandbox/);
             assert.deepEqual([v.terminal.status.state, v.terminal.status.kind], ["blocked", "question"]);
             await assert.rejects(w.client.request("resolve_task", { threadId: "T01", userInitiated: true }), /open questions/);
             await assert.rejects(w.client.request("resolve_task", { threadId: "T02", userInitiated: true }), /stop it first/);
@@ -1454,6 +1454,64 @@ describe("viewer", { concurrency: 4 }, () => {
             await v.shows(/✓ bash · /);
             await v.shows(/✗ bash · /);
             await v.shows(/✓ post_update · /);
+        }
+        finally {
+            v.app.quit();
+            await w.close();
+        }
+    });
+    test("thread tab: the tool-span waterfall and its drill-down to the run", async () => {
+        const w = await world((ask) => {
+            if (ask.turn === 0)
+                return call("bash", { command: "echo hello" });
+            if (ask.turn === 1)
+                return call("bash", { command: "exit 3" });
+            if (ask.turn === 2)
+                return call("post_update", { text: "Done" });
+            return done;
+        });
+        const id = await w.start("Traced");
+        const v = open(w, id);
+        try {
+            await w.state(id, "idle");
+            // The waterfall cursor starts on the last span the viewer has received when w is pressed;
+            // wait for the final tool record to arrive, or a lagging snapshot leaves the cursor on an older row.
+            await v.shows(/✓ post_update ·/);
+            v.terminal.type("w");
+            await v.shows(/R0001 · fake\/script · 3 calls · 1 failed/);
+            await v.shows(/› .*post_update/);
+            v.terminal.type("k");
+            await v.shows(/› .*bash/);
+            v.terminal.type(ENTER);
+            await v.shows(/✗ failed bash/);
+            await v.shows(/Duration \d+ms · result \d+ B · command error/);
+            await v.shows(/R0001 · fake\/script · settled/);
+            await v.shows(/Thread T01 · Traced/);
+            v.terminal.type(ESC);
+            await v.shows(/j k move · Enter opens the span/);
+            v.terminal.type("w");
+            await v.shows(/✓ bash · /);
+        }
+        finally {
+            v.app.quit();
+            await w.close();
+        }
+    });
+    test("overview: threads show tool activity at a glance", async () => {
+        const w = await world((ask) => {
+            if (ask.turn === 0)
+                return call("bash", { command: "echo hello" });
+            if (ask.turn === 1)
+                return call("bash", { command: "exit 3" });
+            if (ask.turn === 2)
+                return call("post_update", { text: "Done" });
+            return done;
+        });
+        const id = await w.start("Traced");
+        const v = open(w);
+        try {
+            await w.state(id, "idle");
+            await v.shows(/⚒ 3·1✗/);
         }
         finally {
             v.app.quit();

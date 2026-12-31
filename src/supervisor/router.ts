@@ -866,11 +866,16 @@ export class Router {
       items.push({ at: p.created_at, id: p.id, kind: "peer_out", peer: p.to_thread_id, summary: p.summary, text: p.body });
     for (const d of this.store.all("SELECT * FROM decisions WHERE thread_id=? ORDER BY created_at DESC LIMIT ?", threadId, limit))
       items.push({ ...this.store.decisionView(d), kind: "decision", decisionKind: d.kind, at: d.created_at });
-    // Tool calls, capped so a busy thread cannot bury its updates and decisions.
-    for (const e of this.store.all("SELECT seq, created_at, payload_json FROM events WHERE thread_id=? AND type='tool_call' ORDER BY seq DESC LIMIT ?", threadId, Math.min(limit, 100))) {
+    // Tool calls, capped so a busy thread cannot bury its updates and decisions. Run facts come along for
+    // the thread tab's waterfall and drill-down.
+    for (const e of this.store.all(`SELECT e.seq, e.created_at, e.payload_json, e.run_id, r.model AS run_model, r.started_at AS run_started,
+        r.tokens_in, r.tokens_out, r.cost_usd, r.status AS run_status FROM events e LEFT JOIN runs r ON e.run_id = r.id
+      WHERE e.thread_id=? AND e.type='tool_call' ORDER BY e.seq DESC LIMIT ?`, threadId, Math.min(limit, 100))) {
       let p: Row = {};
       try { p = JSON.parse(e.payload_json); } catch {}
-      items.push({ at: e.created_at, id: `TC${e.seq}`, kind: "tool", tool: p.tool, ok: p.ok !== false, durationMs: p.durationMs, bytes: p.bytes });
+      items.push({ at: e.created_at, id: `TC${e.seq}`, kind: "tool", tool: p.tool, ok: p.ok !== false, durationMs: p.durationMs, bytes: p.bytes,
+        errorKind: p.errorKind, cmdHash: p.cmdHash, runId: e.run_id, runModel: e.run_model, runStartedAt: e.run_started,
+        runTokensIn: e.tokens_in, runTokensOut: e.tokens_out, runCostUsd: e.cost_usd, runStatus: e.run_status });
     }
     return items.sort((a, b) => a.at - b.at || a.id.localeCompare(b.id)).slice(-limit);
   }

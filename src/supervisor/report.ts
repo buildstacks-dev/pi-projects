@@ -494,6 +494,32 @@ export function buildReport(store: Store): ProjectReport {
     for (const r of [...byModelKind.values()].sort((a, b) => a.model.localeCompare(b.model) || a.kind.localeCompare(b.kind)))
       add(`| ${r.model} | ${r.kind} | ${r.n} | ${r.failed} | ${pct(r.failed, r.n)} |`);
     add();
+
+    add("### Failure rate by model × task kind over time");
+    add();
+    add("Grouped by the week (starting Monday) the call was made, so models can be compared within the same kind of work as the project evolves.");
+    add();
+    add("| Week of | Model | Task kind | Calls | Failed | Failure rate |");
+    add("| --- | --- | --- | --- | --- | --- |");
+    const weekOf = (at: number): string => {
+      const d = new Date(at);
+      const monday = new Date(d.getFullYear(), d.getMonth(), d.getDate() - ((d.getDay() + 6) % 7));
+      return `${monday.getFullYear()}-${String(monday.getMonth() + 1).padStart(2, "0")}-${String(monday.getDate()).padStart(2, "0")}`;
+    };
+    const byWeek = new Map<string, { week: string; model: string; kind: string; n: number; failed: number }>();
+    for (const c of toolCalls) {
+      const week = weekOf(Number(c.created_at) || Date.now());
+      const model = typeof c.runModel === "string" && c.runModel ? plain(c.runModel) : "not recorded";
+      const kind = roleOf.get(c.thread_id) ?? "independent";
+      const key = `${week}${model}${kind}`;
+      const agg = byWeek.get(key) ?? { week, model, kind, n: 0, failed: 0 };
+      agg.n++; if (!c.ok) agg.failed++;
+      byWeek.set(key, agg);
+    }
+    const weeks = [...new Set([...byWeek.values()].map((r) => r.week))].sort().slice(-12);
+    for (const r of [...byWeek.values()].filter((r) => weeks.includes(r.week)).sort((a, b) => a.week.localeCompare(b.week) || a.model.localeCompare(b.model) || a.kind.localeCompare(b.kind)))
+      add(`| ${r.week} | ${r.model} | ${r.kind} | ${r.n} | ${r.failed} | ${pct(r.failed, r.n)} |`);
+    add();
   }
 
   // Executive summary, spliced in right after the header.
