@@ -13,7 +13,7 @@ import { checkedPath, isSensitive, stageArtifact } from "./artifacts.js";
 import { allowedRoots, type Core } from "./core.js";
 import { CheckRunner, type CheckResult } from "./check-runner.js";
 import { chooseBackup, classifyModelFailure, providerOf } from "./deliver-backups.js";
-import { checkMergeFolder, fastForward, inspectMergeTarget, lookAtMerge, mergePlan, mergeStateOf, requireMergeable, type MergePlan, type MergeState } from "./deliver-merge.js";
+import { checkMergeFolder, fastForward, inspectMergeTarget, lookAtMerge, mergePlan, mergeStateOf, requireMergeable, snapshotBranchHeads, type MergePlan, type MergeState } from "./deliver-merge.js";
 import {
   type DeliveryOverrides, type LoadedWorkflow, type PhaseOverrideInput, type WorkflowPhase,
   catalog, loadWorkflows, resolveDeliveryWorkflow, snapshotWorkflow,
@@ -1717,6 +1717,7 @@ export class DeliveryManager {
     if (!found || found.role !== "implementer") return;
     const order = this.store.get("SELECT * FROM work_orders WHERE id=?", found.orderId);
     if (!order || order.status !== "done") return;
+    if (this.mergeInfo(order)?.state === "merged") return; // a completed merge stays recorded as merged
     this.store.tx(() => {
       for (const d of this.store.pendingDecisions()) if (d.work_order_id === order.id) this.router.cancelDecision(d.id);
       this.saveMerge(order.id, { state: "discarded", briefVersion: Number(this.find(order.id).brief_version), message: "The worktree and branch were discarded; there is nothing left to merge." });
@@ -1907,7 +1908,7 @@ export class DeliveryManager {
       const target = readiness.target!, repo = readiness.repo!, commit = readiness.commit!;
       // A crash during the merge comes back here in state "merging": look at what is true and change nothing.
       if (info.state === "merging") {
-        const look = await lookAtMerge(repo, target, info.commit ?? commit, info.oldHead);
+        const look = await lookAtMerge(repo, target, info.commit ?? commit, info.oldHead, info.branchHeads);
         if (look.state === "merged") {
           const message = `Merged into ${target} at ${look.head.slice(0, 12)}. Nothing was pushed.`;
           this.store.tx(() => this.saveMerge(orderId, { ...info!, state: "merged", commit: look.head, target, mergedAt: Date.now(), message }));
@@ -1978,6 +1979,7 @@ export class DeliveryManager {
       const resolvedCommit = await resolveCommit(repo, commit).catch(() => commit);
       if (targetState.kind === "moved") return this.reworkForMovedTarget(orderId, briefVersion, info, target, plan, resolvedCommit);
       const oldHeadNow = targetState.kind === "contained" ? targetState.head : await resolveCommit(repo, `refs/heads/${target}`).catch(() => null);
+      const branchHeadsNow = await snapshotBranchHeads(repo);
       order = this.find(orderId);
       info = this.mergeInfo(order);
       if (!info || !["pending", "merging"].includes(info.state) || Number(order.brief_version) !== briefVersion) return { kind: "none" };
@@ -1988,7 +1990,7 @@ export class DeliveryManager {
         if (!cur || !["pending", "merging"].includes(cur.state) || Number(latest.brief_version) !== briefVersion) return;
         const ready = this.mergeReadiness(latest, mergePlan(this.phases(latest)));
         if (!ready.ok) return;
-        this.saveMerge(orderId, { ...cur, state: "merging", commit: resolvedCommit, target, briefVersion, consent: true, workIndex: ready.workIndex, reviewIndex: ready.reviewIndex, oldHead: oldHeadNow ?? resolvedCommit });
+        this.saveMerge(orderId, { ...cur, state: "merging", commit: resolvedCommit, target, briefVersion, consent: true, workIndex: ready.workIndex, reviewIndex: ready.reviewIndex, oldHead: oldHeadNow ?? resolvedCommit, branchHeads: branchHeadsNow });
         proceed = true;
       });
       if (!proceed) return { kind: "none" };
@@ -2002,6 +2004,15 @@ export class DeliveryManager {
           this.saveMerge(orderId, { ...cur, state: "merged", commit: result.head, target, briefVersion, consent: true, mergedAt: Date.now(), message });
         });
         return { kind: "merged", target, commit: result.head, already: false, message };
+      }
+      // If the target branch moved while Git was running, the work goes back to its thread for bring-in, recheck and re-review.
+      const targetAfter = await inspectMergeTarget(repo, target, resolvedCommit).catch(() => null);
+      if (targetAfter?.kind === "moved") {
+        const latest = this.find(orderId);
+        if (Number(latest.brief_version) === briefVersion) {
+          const cur = this.mergeInfo(latest) ?? info;
+          return this.reworkForMovedTarget(orderId, briefVersion, cur, target, mergePlan(this.phases(latest)), resolvedCommit);
+        }
       }
       const message = result.reason;
       this.store.tx(() => {

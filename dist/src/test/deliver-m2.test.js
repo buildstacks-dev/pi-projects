@@ -1318,6 +1318,118 @@ describe("deliver M2 review round 4", { concurrency: 4 }, () => {
         }
     });
 });
+describe("deliver M2 review round 5", { concurrency: 4 }, () => {
+    test("a release-branch race names only the branch Git actually moved and its previous head", async () => {
+        const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+        const bin = mkdtempSync(path.join(tmpdir(), "pi-git-release-"));
+        try {
+            let repoDir = "";
+            const trigger = path.join(bin, "trigger");
+            const wrapper = path.join(bin, "git");
+            writeFileSync(wrapper, `#!/bin/sh\nif [ "$1" = "merge" ] && [ -f ${JSON.stringify(trigger)} ]; then\n  rm -f ${JSON.stringify(trigger)}\n  ${JSON.stringify(realGit)} -C ${JSON.stringify("%REPO%")} checkout -q release\nfi\nexec ${JSON.stringify(realGit)} "$@"\n`);
+            chmodSync(wrapper, 0o755);
+            const w = await world(scripted(), { supervisorEnv: { PATH: `${bin}:${process.env.PATH}` }, setup: (x) => { repo(x.workspace); repoDir = x.workspace; } });
+            writeFileSync(wrapper, readFileSync(wrapper, "utf8").replaceAll(JSON.stringify("%REPO%"), JSON.stringify(repoDir)));
+            try {
+                const base = git(w.workspace, "rev-parse", "HEAD");
+                git(w.workspace, "branch", "release", base);
+                await start(w, { workflow: "build", title: "Release race" });
+                const q = await mergeQuestion(w, "D01");
+                const order = (await w.snapshot()).workOrders.find((o) => o.id === "D01");
+                const commit = order.version;
+                assert.equal(git(w.workspace, "rev-parse", order.branches[0]), commit, "delivery branch was already at the approved commit");
+                writeFileSync(trigger, "1");
+                await answerDecision(w, q.id, "merge", "approved");
+                const blocked = await until("blocked on release race", async () => {
+                    const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
+                    return o?.mergeState === "blocked" ? o : undefined;
+                }, 15_000);
+                assert.match(blocked.mergeMessage, /release/);
+                assert.match(blocked.mergeMessage, new RegExp(`branch -f '?release'? ${base}`));
+                assert.equal(blocked.mergeMessage.includes(order.branches[0]), false, "the unchanged delivery branch is not named as moved");
+                assert.equal(git(w.workspace, "rev-parse", "release"), commit);
+                assert.equal(git(w.workspace, "rev-parse", order.branches[0]), commit, "delivery branch untouched");
+                assert.equal(git(w.workspace, "rev-parse", "main"), base);
+                git(w.workspace, "checkout", "-q", "main");
+                git(w.workspace, "branch", "-f", "release", base);
+                await w.client.request("deliver_merge", { workOrderId: "D01" });
+                await until("merged after undo", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.mergeState === "merged", 15_000);
+                assert.equal(git(w.workspace, "rev-parse", "main"), commit);
+                assert.equal(git(w.workspace, "rev-parse", "release"), base);
+                assert.equal(git(w.workspace, "rev-parse", order.branches[0]), commit);
+            }
+            finally {
+                await w.close();
+            }
+        }
+        finally {
+            execFileSync("rm", ["-rf", bin]);
+        }
+    });
+    test("discarding the retained worktree after a merge preserves the merged record", async () => {
+        const w = await world(scripted(), { setup: (x) => { repo(x.workspace); } });
+        try {
+            await start(w, { workflow: "build", title: "Merged then discard" });
+            const q = await mergeQuestion(w, "D01");
+            const order = (await w.snapshot()).workOrders.find((o) => o.id === "D01");
+            const commit = order.version;
+            await answerDecision(w, q.id, "merge", "approved");
+            await until("merged", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.mergeState === "merged", 15_000);
+            const impl = order.implementerThreadIds[0];
+            const msg = await w.ask(`discard ${impl}`);
+            await w.client.request("finish_worktree", { threadId: impl, action: "discard", userMessageId: msg });
+            await until("worktree discarded", async () => (await w.snapshot()).threads.find((t) => t.id === impl)?.worktree?.status === "discarded", 10_000);
+            const after = (await w.snapshot()).workOrders.find((o) => o.id === "D01");
+            assert.equal(after.mergeState, "merged", "merged history is preserved");
+            assert.match(after.mergeMessage ?? "", /Merged into main/);
+            assert.equal(git(w.workspace, "rev-parse", "main"), commit);
+            const again = await w.client.request("deliver_merge", { workOrderId: "D01" });
+            assert.equal(JSON.parse(again.merge_json).state, "merged");
+            assert.equal(git(w.workspace, "rev-parse", "main"), commit);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("a target that moves while Git is running goes back through work, recheck and re-review before merging", async () => {
+        const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+        const bin = mkdtempSync(path.join(tmpdir(), "pi-git-move-"));
+        try {
+            let repoDir = "";
+            const trigger = path.join(bin, "trigger");
+            const wrapper = path.join(bin, "git");
+            writeFileSync(wrapper, `#!/bin/sh\nif [ "$1" = "merge" ] && [ -f ${JSON.stringify(trigger)} ]; then\n  rm -f ${JSON.stringify(trigger)}\n  printf 'moved\\n' > ${JSON.stringify("%REPO%")}/moved.txt\n  ${JSON.stringify(realGit)} -C ${JSON.stringify("%REPO%")} add moved.txt\n  ${JSON.stringify(realGit)} -C ${JSON.stringify("%REPO%")} commit -qm moved\nfi\nexec ${JSON.stringify(realGit)} "$@"\n`);
+            chmodSync(wrapper, 0o755);
+            const w = await world(scripted(), { supervisorEnv: { PATH: `${bin}:${process.env.PATH}` }, setup: (x) => { repo(x.workspace); repoDir = x.workspace; } });
+            writeFileSync(wrapper, readFileSync(wrapper, "utf8").replaceAll(JSON.stringify("%REPO%"), JSON.stringify(repoDir)));
+            try {
+                await start(w, { workflow: "build", title: "Move during merge" });
+                const q = await mergeQuestion(w, "D01");
+                const order = (await w.snapshot()).workOrders.find((o) => o.id === "D01");
+                const movedHead = git(w.workspace, "rev-parse", "HEAD");
+                const asksBefore = w.asks.length;
+                writeFileSync(trigger, "1");
+                await answerDecision(w, q.id, "merge", "approved");
+                await until("merged after move during Git", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.mergeState === "merged", 30_000);
+                const after = (await w.snapshot()).workOrders.find((o) => o.id === "D01");
+                assert.equal(Number(after.round), Number(order.round), "same review round used");
+                assert.ok(w.asks.slice(asksBefore).some((a) => role(a) === "implementer" && a.last.includes("kind=\"merge-target\"")), "merge-target request reached the implementer");
+                const head = git(w.workspace, "rev-parse", "HEAD");
+                assert.notEqual(head, movedHead);
+                assert.equal(existsSync(path.join(w.workspace, "moved.txt")), true, "moved target commit survives");
+                const st = await w.client.request("delivery_status", { workOrderId: "D01" });
+                assert.equal(st.reviews.every((r) => r.version === head && r.verdict === "approved"), true);
+                assert.equal(st.rounds.find((r) => r.phaseIndex === 0).check.version, head);
+            }
+            finally {
+                await w.close();
+            }
+        }
+        finally {
+            execFileSync("rm", ["-rf", bin]);
+        }
+    });
+});
 describe("deliver M2 config", { concurrency: 4 }, () => {
     test("new workflow fields report every mistake naming file and field", async () => {
         const w = await world(async () => done, { setup: (x) => {

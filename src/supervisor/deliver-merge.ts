@@ -13,6 +13,7 @@ export interface MergeState {
   state: "asked" | "pending" | "merging" | "merged" | "declined" | "blocked" | "reconfirm" | "impossible" | "discarded";
   commit?: string; target?: string; briefVersion?: number; decisionId?: string; message?: string;
   consent?: boolean; auto?: boolean; workIndex?: number; reviewIndex?: number; mergedAt?: number; oldHead?: string;
+  branchHeads?: Record<string, string>;
 }
 export function mergeStateOf(order: Row): MergeState | null {
   if (!order.merge_json) return null;
@@ -64,6 +65,16 @@ export async function inspectMergeTarget(repo: string, target: string, commit: s
 const branchName = (repo: string) => git(repo, ["symbolic-ref", "-q", "--short", "HEAD"]).then((out) => out.trim(), () => null);
 const revParse = (repo: string, ref: string) => git(repo, ["rev-parse", ref]).then((out) => out.trim(), () => null);
 const short = (value: string | null) => (value ? value.slice(0, 12) : "unknown");
+/** All local branch heads, for comparing what Git moved to what it did not. */
+export async function snapshotBranchHeads(repo: string): Promise<Record<string, string>> {
+  const out = await git(repo, ["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads"]).catch(() => "");
+  const heads: Record<string, string> = {};
+  for (const line of out.split("\n").filter(Boolean)) {
+    const i = line.indexOf(" ");
+    if (i > 0) heads[line.slice(0, i)] = line.slice(i + 1);
+  }
+  return heads;
+}
 
 export type MergeLook =
   | { state: "merged"; head: string }
@@ -74,7 +85,7 @@ export type MergeLook =
  * Only "target at the approved commit, folder on that branch at that commit and clean" counts as merged; every other state
  * is described exactly with what to do, including another branch moved by a branch-switch race and its undo command.
  */
-export async function lookAtMerge(repo: string, target: string, commit: string, oldHead?: string | null): Promise<MergeLook> {
+export async function lookAtMerge(repo: string, target: string, commit: string, oldHead?: string | null, branchHeadsBefore?: Record<string, string> | null): Promise<MergeLook> {
   let resolved: string;
   try { resolved = await resolveCommit(repo, commit); }
   catch (error) { return { state: "failed", reason: `The approved commit ${clip(commit, 12)} is no longer in ${repo}: ${(error as Error).message}. Nothing was merged.` }; }
@@ -85,21 +96,20 @@ export async function lookAtMerge(repo: string, target: string, commit: string, 
   const dirty = status?.dirty ?? [];
   if (targetRef === resolved && branch === target && head === resolved && dirty.length === 0)
     return { state: "merged", head: resolved };
-  // Name any other branch the fast-forward may have moved when the folder was switched to it.
-  const otherMoved: { name: string; undo: string }[] = [];
-  if (branch !== target && branch && head === resolved) {
-    const refs = await git(repo, ["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads"]).catch(() => "");
-    for (const line of refs.split("\n").filter(Boolean)) {
-      const [name, sha] = [line.slice(0, line.indexOf(" ")), line.slice(line.indexOf(" ") + 1)];
-      if (!name || name === target || sha !== resolved) continue;
-      const prev = await revParse(repo, `refs/heads/${name}@{1}`);
-      const back = prev ?? oldHead ?? resolved;
-      otherMoved.push({ name, undo: `git -C ${quote(repo)} checkout ${quote(target)} && git -C ${quote(repo)} branch -f ${quote(name)} ${back}` });
+  // Only branches that were present before and actually changed to the approved commit can be ones Git moved.
+  const otherMoved: { name: string; prev: string; undo: string }[] = [];
+  if (branchHeadsBefore) {
+    const after = await snapshotBranchHeads(repo);
+    for (const [name, prev] of Object.entries(branchHeadsBefore)) {
+      if (name === target) continue;
+      if (after[name] === resolved && prev !== resolved)
+        otherMoved.push({ name, prev, undo: `git -C ${quote(repo)} checkout ${quote(target)} && git -C ${quote(repo)} branch -f ${quote(name)} ${prev}` });
     }
   }
   const wrong = otherMoved.length
-    ? ` The folder was on branch ${branch} instead of ${target}, and ${otherMoved.map((m) => m.name).join(", ")} moved to the approved commit. Projects did not record a merge; undo with: ${otherMoved.map((m) => m.undo).join(" ; ")}. Then switch ${repo} back to ${target} and run /project deliver merge again.`
+    ? ` ${otherMoved.map((m) => m.name).join(", ")} moved from ${otherMoved.map((m) => short(m.prev)).join(", ")} to the approved commit. Projects did not record a merge; undo with: ${otherMoved.map((m) => m.undo).join(" ; ")}.`
     : "";
+  const branchNote = branch !== target ? ` The folder is on ${branch ? `branch ${branch}` : "no branch"} instead of ${target}.` : "";
   if (targetRef === resolved) {
     const parts = [`${target} is at ${short(resolved)}`];
     if (branch !== target) parts.push(`the folder is on ${branch ? `branch ${branch}` : "no branch"}`);
@@ -108,11 +118,11 @@ export async function lookAtMerge(repo: string, target: string, commit: string, 
     const todo = branch !== target
       ? `Switch ${repo} back to ${target} first, then run /project deliver merge again.`
       : dirty.length ? `Commit or stash those changes, then run /project deliver merge again.` : `Inspect ${repo} with git status, then run /project deliver merge again.`;
-    return { state: "failed", reason: `${parts.join("; ")}.${wrong} ${todo}` };
+    return { state: "failed", reason: `${parts.join("; ")}.${branchNote}${wrong} ${todo}` };
   }
   const unchanged = !!oldHead && targetRef === oldHead && branch === target && head === oldHead && dirty.length === 0;
   const noMove = !oldHead && branch === target && head === targetRef && dirty.length === 0;
-  if (unchanged || noMove)
+  if ((unchanged || noMove) && !otherMoved.length)
     return { state: "not-moved", reason: `${target} is still at ${short(targetRef)} and the folder is unchanged.` };
   const parts = [`${target} is at ${short(targetRef)} (not the approved ${short(resolved)})`];
   if (branch !== target) parts.push(`the folder is on ${branch ? `branch ${branch}` : "no branch"}`);
@@ -121,7 +131,7 @@ export async function lookAtMerge(repo: string, target: string, commit: string, 
   const todo = branch !== target
     ? `Switch ${repo} back to ${target}, check git status there, then run /project deliver merge again.`
     : dirty.length ? `Commit or stash those changes, then run /project deliver merge again.` : `Inspect ${repo} with git status, then run /project deliver merge again.`;
-  return { state: "failed", reason: `${parts.join("; ")}.${wrong} ${todo}` };
+  return { state: "failed", reason: `${parts.join("; ")}.${branchNote}${wrong} ${todo}` };
 }
 
 /**
@@ -134,16 +144,17 @@ export async function fastForward(repo: string, target: string, commit: string, 
   catch (error) { return { ok: false, reason: (error as Error).message, notMoved: false }; }
   const before = await branchName(repo);
   if (before !== target) {
-    const look = await lookAtMerge(repo, target, resolved, oldHead);
+    const look = await lookAtMerge(repo, target, resolved, oldHead, await snapshotBranchHeads(repo));
     return { ok: false, reason: look.state === "merged" ? "The folder changed branch during the merge." : look.reason, notMoved: look.state === "not-moved" };
   }
+  const headsBefore = await snapshotBranchHeads(repo);
   let gitError: string | null = null;
   try {
     await git(repo, ["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", resolved], { timeout: SLOW });
   } catch (error) {
     gitError = (error as Error).message;
   }
-  const look = await lookAtMerge(repo, target, resolved, oldHead);
+  const look = await lookAtMerge(repo, target, resolved, oldHead, headsBefore);
   if (look.state === "merged") return { ok: true, head: look.head };
   const detail = gitError ? ` Git said: ${clip(gitError.split("\n").slice(-6).join(" ").trim(), 400)}` : "";
   return { ok: false, reason: `${look.reason}${detail}`, notMoved: look.state === "not-moved" };
