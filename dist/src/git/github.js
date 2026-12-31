@@ -1,0 +1,351 @@
+// GitHub CLI and Git remote helpers for optional /project deliver GitHub actions.
+// Fixed argument arrays only, no shell. Issue, PR, review and comment text is sent through stdin and never in argv.
+import { execFile } from "node:child_process";
+import { homedir } from "node:os";
+import { git, resolveCommit } from "./worktrees.js";
+const SLOW = 10 * 60_000;
+export class GithubError extends Error {
+    kind;
+    code;
+    stderr;
+    stdout;
+    constructor(message, kind, code = null, stderr = "", stdout = "") {
+        super(message);
+        this.kind = kind;
+        this.code = code;
+        this.stderr = stderr;
+        this.stdout = stdout;
+        this.name = "GithubError";
+    }
+}
+const NETWORK = /\b(?:network|dial tcp|no such host|i\/o timeout|timeout|timed out|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|TLS|temporary failure|could not resolve|bad gateway|service unavailable|gateway timeout|connection reset|connection refused|unexpected EOF|rate limit|secondary rate|HTTP 5\d\d)\b|^5\d\d\b/i;
+const AUTH = /\b(?:not logged in|authentication|auth login|bad credentials|401|unauthorized|token expired|HTTP 401|HTTP 403|forbidden)\b/i;
+const NO_CHECKS = /no checks reported|no check runs found|no status checks/i;
+export function classifyGhError(prefix, code, stderr, stdout = "") {
+    const detail = (stderr.trim() || stdout.trim() || `exit ${String(code)}`).slice(0, 1200);
+    if (NETWORK.test(stderr) || NETWORK.test(stdout))
+        return new GithubError(`${prefix}: GitHub could not be reached (${detail})`, "network", code, stderr, stdout);
+    if (AUTH.test(stderr) || AUTH.test(stdout))
+        return new GithubError(`${prefix}: ${detail}`, "auth", code, stderr, stdout);
+    return new GithubError(`${prefix}: ${detail}`, "other", code, stderr, stdout);
+}
+function ghEnv() {
+    return { ...process.env, GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", NO_COLOR: "1", LC_ALL: "C" };
+}
+/** Runs gh with fixed arguments. Text goes through stdin only. Tokens stay with gh. */
+export function gh(cwd, args, options = {}) {
+    return new Promise((resolve, reject) => {
+        const fixed = ["--no-pager", ...args];
+        const child = execFile("gh", fixed, { cwd, env: ghEnv(), timeout: options.timeout ?? 120_000, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
+            const out = String(stdout ?? ""), err = String(stderr ?? "");
+            if (!error)
+                return resolve({ stdout: out, stderr: err, code: 0 });
+            const e = error;
+            if (e.code === "ENOENT")
+                return reject(new GithubError("GitHub CLI (gh) is not installed. Install gh and sign in before using GitHub deliveries.", "missing"));
+            if (e.killed || e.signal)
+                return reject(new GithubError("gh timed out talking to GitHub", "network", null, err, out));
+            const code = typeof e.code === "number" ? e.code : null;
+            reject(classifyGhError(`gh ${args[0] ?? ""} failed`, code, err, out));
+        });
+        child.stdin?.on("error", () => { });
+        child.stdin?.end(options.input ?? "");
+    });
+}
+export function parseGithubRepoUrl(url) {
+    const raw = url.trim();
+    const match = /^(?:https?:\/\/|ssh:\/\/|git:\/\/)(?:[^@/]+@)?(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(raw)
+        ?? /^(?:[^@/]+@)?(?:www\.)?github\.com:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(raw);
+    if (!match)
+        return null;
+    const owner = match[1], name = match[2];
+    if (!owner || !name || owner === "." || owner === ".." || name === "." || name === "..")
+        return null;
+    return `${owner}/${name}`;
+}
+/** The repository and remote are fixed from the project's Git remotes. Ambiguity is an error, never a silent choice. */
+export async function resolveGithubRemote(repo) {
+    let remotes;
+    try {
+        remotes = (await git(repo, ["remote"])).split("\n").map((s) => s.trim()).filter(Boolean);
+    }
+    catch (error) {
+        throw new GithubError(`Could not read the Git remotes in ${repo}: ${error.message}`, "remote");
+    }
+    if (!remotes.length)
+        throw new GithubError("This project has no Git remote. Add a GitHub remote before using GitHub deliveries.", "unclear");
+    const remote = remotes.includes("origin") ? "origin" : remotes.length === 1 ? remotes[0] : null;
+    if (!remote)
+        throw new GithubError(`The Git remote is unclear: this repository has several remotes (${remotes.join(", ")}) and no origin. Name the right one as origin before using GitHub deliveries.`, "unclear");
+    let remoteUrl;
+    try {
+        remoteUrl = (await git(repo, ["config", "--get", `remote.${remote}.url`])).trim();
+    }
+    catch {
+        throw new GithubError(`The URL of remote ${remote} is unclear.`, "unclear");
+    }
+    const parsed = parseGithubRepoUrl(remoteUrl);
+    if (!parsed)
+        throw new GithubError(`Remote ${remote} is not a GitHub repository (${remoteUrl}). Only github.com is supported.`, "remote");
+    return { remote, remoteUrl, repo: parsed };
+}
+export async function currentRemoteUrl(repo, remote) {
+    return git(repo, ["config", "--get", `remote.${remote}.url`]).then((s) => s.trim(), () => null);
+}
+/** Says before anything starts whether gh is installed and signed in. */
+export async function checkGhAuth(cwd) {
+    const result = await gh(cwd, ["auth", "status"]).catch((error) => {
+        if (error instanceof GithubError && error.kind === "missing")
+            throw error;
+        if (error instanceof GithubError && error.kind === "auth")
+            return null;
+        return error;
+    });
+    if (result === null)
+        throw new GithubError("GitHub CLI (gh) is not signed in. Run gh auth login before using GitHub deliveries.", "auth");
+    if (result instanceof GithubError)
+        throw result;
+}
+const ISSUE_FIELDS = "number,url,title,body,state";
+export async function readIssue(cwd, repo, number) {
+    const { stdout } = await gh(cwd, ["issue", "view", String(number), "--repo", repo, "--json", ISSUE_FIELDS]);
+    let data;
+    try {
+        data = JSON.parse(stdout);
+    }
+    catch {
+        throw new GithubError("gh returned an unreadable issue", "other");
+    }
+    return { number: Number(data.number ?? number), url: String(data.url ?? `https://github.com/${repo}/issues/${number}`), title: String(data.title ?? ""), body: String(data.body ?? ""), state: String(data.state ?? "OPEN"), repo };
+}
+const PR_FIELDS = "number,url,state,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner,isCrossRepository,title,body,mergeable,mergeStateStatus,mergedAt,mergeCommit,closedAt";
+export function parseGithubPr(raw, fallbackRepo) {
+    const owner = typeof raw?.headRepositoryOwner === "string" ? raw.headRepositoryOwner : raw?.headRepositoryOwner?.login ?? raw?.headRepositoryOwner?.name ?? "";
+    const name = typeof raw?.headRepository === "string" ? raw.headRepository : raw?.headRepository?.name ?? "";
+    const headRepo = raw?.isCrossRepository === true && owner && name ? `${owner}/${name}` : (owner && name ? `${owner}/${name}` : fallbackRepo);
+    const mergeCommit = typeof raw?.mergeCommit === "string" ? raw.mergeCommit : raw?.mergeCommit?.oid ?? null;
+    return {
+        number: Number(raw?.number ?? 0), url: String(raw?.url ?? ""), state: String(raw?.state ?? "").toUpperCase(),
+        headRefName: raw?.headRefName ? String(raw.headRefName) : undefined,
+        head: String(raw?.headRefOid ?? ""), base: String(raw?.baseRefName ?? ""),
+        headRepo, isCrossRepository: raw?.isCrossRepository === true, title: String(raw?.title ?? ""), body: String(raw?.body ?? ""),
+        mergeable: raw?.mergeable ? String(raw.mergeable).toUpperCase() : undefined,
+        mergeStateStatus: raw?.mergeStateStatus ? String(raw.mergeStateStatus).toUpperCase() : undefined,
+        mergedAt: raw?.mergedAt ? String(raw.mergedAt) : null, mergeCommit,
+    };
+}
+export async function readPr(cwd, repo, number) {
+    const { stdout } = await gh(cwd, ["pr", "view", String(number), "--repo", repo, "--json", PR_FIELDS]);
+    let data;
+    try {
+        data = JSON.parse(stdout);
+    }
+    catch {
+        throw new GithubError("gh returned an unreadable pull request", "other");
+    }
+    const pr = parseGithubPr(data, repo);
+    if (!pr.number)
+        pr.number = number;
+    if (!pr.url)
+        pr.url = `https://github.com/${repo}/pull/${number}`;
+    return pr;
+}
+export async function listPrsForHead(cwd, repo, branch) {
+    const { stdout } = await gh(cwd, ["pr", "list", "--repo", repo, "--head", branch, "--state", "all", "--json", "number,url,state,headRefOid,baseRefName,mergedAt,closedAt,title,isCrossRepository,headRefName"]);
+    let parsed;
+    try {
+        parsed = JSON.parse(stdout);
+    }
+    catch {
+        throw new GithubError("gh returned an unreadable pull request list", "other");
+    }
+    const data = Array.isArray(parsed) ? parsed : [];
+    return data.map((raw) => parseGithubPr(raw, repo));
+}
+export async function createPr(cwd, repo, payload) {
+    // gh api accepts JSON through stdin, so title and body never enter argv.
+    await gh(cwd, ["api", `repos/${repo}/pulls`, "--method", "POST", "--input", "-"], { input: JSON.stringify(payload) });
+}
+export async function listCommentBodies(cwd, repo, number) {
+    const { stdout } = await gh(cwd, ["api", `repos/${repo}/issues/${number}/comments`, "--paginate", "--jq", ".[].body"]);
+    return stdout;
+}
+export async function postPrComment(cwd, repo, number, body) {
+    await gh(cwd, ["api", `repos/${repo}/issues/${number}/comments`, "--method", "POST", "--input", "-"], { input: JSON.stringify({ body }) });
+}
+export async function prChecks(cwd, repo, number) {
+    const result = await gh(cwd, ["pr", "checks", String(number), "--repo", repo, "--json", "name,state,bucket"]).catch((error) => {
+        if (error instanceof GithubError && (error.kind === "network" || error.kind === "missing" || error.kind === "auth"))
+            throw error;
+        if (error instanceof GithubError && NO_CHECKS.test(error.stderr || error.stdout))
+            return { stdout: "[]", stderr: "", code: 0 };
+        return error;
+    });
+    if (result instanceof GithubError) {
+        if (result.stdout.trim().startsWith("[")) {
+            try {
+                return JSON.parse(result.stdout).map((c) => ({ name: String(c.name ?? ""), state: String(c.state ?? "").toUpperCase(), bucket: String(c.bucket ?? "").toLowerCase() }));
+            }
+            catch { }
+        }
+        if (NO_CHECKS.test(result.stderr || ""))
+            return [];
+        throw result;
+    }
+    try {
+        const list = JSON.parse(result.stdout || "[]");
+        return (Array.isArray(list) ? list : []).map((c) => ({ name: String(c.name ?? ""), state: String(c.state ?? "").toUpperCase(), bucket: String(c.bucket ?? "").toLowerCase() }));
+    }
+    catch {
+        throw new GithubError("gh returned unreadable check results", "other");
+    }
+}
+/** Required check names from branch protection, or null when none are marked (or protection is unreadable). Network errors still surface. */
+export async function requiredCheckNames(cwd, repo, base) {
+    const path = `repos/${repo}/branches/${encodeURIComponent(base)}/protection/required_status_checks`;
+    const result = await gh(cwd, ["api", path, "--jq", ".contexts[]?, .checks[]?.context"]).catch((error) => {
+        if (error instanceof GithubError && error.kind === "network")
+            throw error;
+        if (error instanceof GithubError && (error.kind === "other" || error.kind === "auth"))
+            return null;
+        return error;
+    });
+    if (result === null || result instanceof GithubError)
+        return null;
+    const names = result.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
+    return names.length ? [...new Set(names)] : null;
+}
+export async function branchRequiresUpToDate(cwd, repo, base) {
+    const path = `repos/${repo}/branches/${encodeURIComponent(base)}/protection/required_status_checks`;
+    const result = await gh(cwd, ["api", path, "--jq", ".strict"]).catch((error) => {
+        if (error instanceof GithubError && error.kind === "network")
+            throw error;
+        if (error instanceof GithubError)
+            return null;
+        return error;
+    });
+    if (!result || result instanceof GithubError)
+        return false;
+    return result.stdout.trim() === "true";
+}
+export async function mergePr(cwd, repo, number, commit, method) {
+    const flag = method === "merge" ? "--merge" : method === "rebase" ? "--rebase" : "--squash";
+    try {
+        return await gh(cwd, ["pr", "merge", String(number), "--repo", repo, "--match-head-commit", commit, flag, "--delete-branch=false"], { timeout: SLOW });
+    }
+    catch (error) {
+        if (error instanceof GithubError)
+            return { stdout: error.stdout, stderr: error.stderr || error.message, code: typeof error.code === "number" ? error.code : 1 };
+        throw error;
+    }
+}
+// Git actions against the fixed remote -----------------------------------------------------------------------------------------------
+export async function lsRemoteBranch(cwd, remote, branch) {
+    let out;
+    try {
+        out = await git(cwd, ["ls-remote", "--heads", remote, `refs/heads/${branch}`], { timeout: 120_000 });
+    }
+    catch (error) {
+        const message = error.message || error.message;
+        const kind = NETWORK.test(message) ? "network" : "other";
+        throw new GithubError(`git ls-remote failed: ${message.slice(0, 800)}`, kind);
+    }
+    const line = out.split("\n").find((l) => l.trim());
+    if (!line)
+        return null;
+    const sha = line.split(/\s+/)[0];
+    return /^[0-9a-f]{40,64}$/i.test(sha) ? sha : null;
+}
+export async function pushBranch(cwd, remote, branch) {
+    try {
+        await git(cwd, ["push", remote, `refs/heads/${branch}:refs/heads/${branch}`], { timeout: SLOW });
+    }
+    catch (error) {
+        const message = (error.stderr || error.message || "").slice(0, 1200);
+        const kind = NETWORK.test(message) ? "network" : /non-fast-forward|rejected|fetch first|failed to push/i.test(message) ? "other" : "other";
+        throw new GithubError(`git push failed: ${message}`, kind);
+    }
+}
+export async function fetchPullHead(cwd, remote, number, expectedHead) {
+    try {
+        await git(cwd, ["fetch", "--no-tags", remote, `refs/pull/${number}/head`], { timeout: SLOW });
+        const commit = await resolveCommit(cwd, "FETCH_HEAD");
+        if (expectedHead && commit !== expectedHead)
+            return commit;
+        return commit;
+    }
+    catch (error) {
+        if (error instanceof GithubError)
+            throw error;
+        const message = (error.stderr || error.message || "").slice(0, 1000);
+        throw new GithubError(`Could not fetch PR #${number} from ${remote}: ${message}`, NETWORK.test(message) ? "network" : "other");
+    }
+}
+// Public text ----------------------------------------------------------------------------------------------------------------------
+export const GITHUB_COMMENT_LIMIT = 65536;
+const URL_RE = /https?:\/\/[^\s<>"'`)]+/g;
+function envValues() {
+    const values = [];
+    const skip = new Set(["true", "false", "null", "none", "0", "1", "/", "C", "POSIX", "en_US.UTF-8", "C.UTF-8", "xterm-256color"]);
+    for (const value of Object.values(process.env)) {
+        if (!value || value.length < 4 || skip.has(value) || /^\d+$/.test(value))
+            continue;
+        values.push(value);
+    }
+    return [...new Set(values)].sort((a, b) => b.length - a.length);
+}
+/** Removes local absolute paths, known local folders, environment values and control codes before text becomes public. */
+export function sanitizePublicText(text, localPaths = []) {
+    let out = String(text ?? "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, " ");
+    const urls = [];
+    out = out.replace(URL_RE, (url) => { urls.push(url); return `\u0000URL${urls.length - 1}\u0000`; });
+    const roots = [...localPaths, homedir()].filter((p) => p && p.length > 1).sort((a, b) => b.length - a.length);
+    for (const root of roots)
+        out = out.split(root).join("[local path]");
+    for (const value of envValues())
+        out = out.split(value).join("[redacted]");
+    out = out.replace(/(^|[\s"'`(=:,;\[])(?:~|\/)[^\s"'`<>()\[\]]+(?:\/[^\s"'`<>()\[\]]+)+\/?/g, "$1[local path]");
+    out = out.replace(/(^|[\s"'`(=:,;\[])[A-Za-z]:\\[^\s"'`<>()]+/g, "$1[local path]");
+    out = out.replace(/\u0000URL(\d+)\u0000/g, (_, index) => urls[Number(index)] ?? "");
+    return out.replace(/[ \t]+\n/g, "\n").trim();
+}
+export function truncatePublicComment(body, limit = GITHUB_COMMENT_LIMIT) {
+    if (body.length <= limit)
+        return body;
+    const note = "\n\n(Review cut to fit GitHub's 65,536-character comment limit. The full review is stored in the project.)";
+    let max = limit - note.length;
+    let cut = body.slice(0, max);
+    // Avoid ending in the middle of a surrogate pair.
+    if (/[\uD800-\uDBFF]$/.test(cut))
+        cut = cut.slice(0, -1);
+    return cut + note;
+}
+export function commentMarker(orderId, briefVersion, phaseIndex, round, threadId, version) {
+    return `<!-- pi-deliver:${orderId}:b${briefVersion}:p${phaseIndex}:r${round}:${threadId}:${version} -->`;
+}
+export function publicReviewComment(input) {
+    const clean = (value, max = 4000) => value ? sanitizePublicText(value, input.localPaths).slice(0, max) : "";
+    const marker = commentMarker(input.orderId, input.briefVersion, input.phaseIndex, input.round, input.threadId, input.version);
+    const lines = [
+        marker,
+        `### ${input.orderId} · Review ${input.threadId} · Round ${input.round} · ${input.verdict}`,
+        "",
+        `Version: ${/^[0-9a-f]{7,64}$/i.test(input.version) ? input.version : sanitizePublicText(input.version, input.localPaths).slice(0, 100)}`,
+        "",
+    ];
+    if (!input.findings.length)
+        lines.push("No findings.", "");
+    for (const finding of input.findings) {
+        lines.push(`#### ${finding.id} · ${finding.blocking ? "blocking" : "optional"}${finding.title ? ` · ${clean(finding.title, 160)}` : ""}`, "", clean(finding.what));
+        if (finding.steps)
+            lines.push("", `Steps: ${clean(finding.steps)}`);
+        if (finding.expected)
+            lines.push("", `Expected: ${clean(finding.expected, 2000)}`);
+        if (finding.where)
+            lines.push("", `Where: ${clean(finding.where, 1000)}`);
+        if (finding.criterion)
+            lines.push("", `Criterion: ${clean(finding.criterion, 1000)}`);
+        lines.push("");
+    }
+    return truncatePublicComment(lines.join("\n").trimEnd());
+}

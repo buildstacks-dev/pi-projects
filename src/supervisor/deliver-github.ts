@@ -1,0 +1,1022 @@
+// Optional GitHub integration for /project deliver: issue briefs, PR review comments, pushing a delivery branch,
+// one PR, CI polling and merging through gh. Every action looks at the truth first, then acts, then saves.
+import { createHash } from "node:crypto";
+import path from "node:path";
+import { untrustedBlock, formatDeliveryMessage, type RelayFinding } from "../protocol/relay.js";
+import { type WorkOrderStatus, WireError } from "../protocol/wire.js";
+import {
+  GithubError, branchRequiresUpToDate, checkGhAuth, commentMarker, createPr, currentRemoteUrl, fetchPullHead,
+  listCommentBodies, listPrsForHead, lsRemoteBranch, mergePr, postPrComment, prChecks, publicReviewComment,
+  pushBranch, readIssue, readPr, requiredCheckNames, resolveGithubRemote, sanitizePublicText,
+  type GhCheck, type GithubIssueData, type GithubPrData,
+} from "../git/github.js";
+import { mergePlan, type MergeState } from "./deliver-merge.js";
+import type { WorkflowPhase } from "./deliver-config.js";
+import type { Core } from "./core.js";
+import type { Router } from "./router.js";
+import type { WorkerRunner } from "./worker-runner.js";
+import type { WorktreeManager } from "./worktree-manager.js";
+
+type Row = Record<string, any>;
+
+export type GithubMode = "read" | "review" | "publish";
+export interface GithubPr { number: number; url: string; head: string; base: string; state: string; mergeable?: string; mergeStateStatus?: string; mergeCommit?: string | null; mergedAt?: string | null }
+export interface GithubPrInput { number: number; url: string; head: string; base: string; headRepo: string; isCrossRepository: boolean; title: string; body: string; state: string }
+export interface GithubCi { commit: string; status: "waiting" | "passed" | "failed" | "none"; polls?: number; since?: number; nextAt?: number; detail?: string }
+export interface GithubRetry { action: string; attempts: number; nextAt?: number; lastError: string; decisionId?: string; asked?: boolean }
+export interface GithubPublish { commit: string; workIndex: number; round: number }
+export interface GithubState {
+  mode: GithubMode; repo: string; remote: string; remoteUrl: string; base?: string;
+  fork?: boolean; headRepo?: string; issue?: GithubIssueData; prInput?: GithubPrInput;
+  branch?: string; state: string; pushedSha?: string; pr?: GithubPr;
+  comments?: string[]; ci?: GithubCi; retry?: GithubRetry; publish?: GithubPublish;
+  attempt?: number; message?: string;
+}
+export interface GithubPrecheck {
+  mode: GithubMode; repo: string; remote: string; remoteUrl: string; base?: string;
+  actions: string[]; public: boolean; fork: boolean; headRepo?: string;
+  issue?: GithubIssueData; prInput?: GithubPrInput; commit?: string;
+  input?: { kind: "commit"; version: string; commit: string };
+}
+export function githubFingerprintPart(pre: GithubPrecheck | undefined): any {
+  if (!pre) return null;
+  const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+  return {
+    mode: pre.mode, repo: pre.repo, remote: pre.remote, remoteUrl: pre.remoteUrl, base: pre.base ?? null,
+    actions: pre.actions, public: pre.public, fork: pre.fork, headRepo: pre.headRepo ?? null, commit: pre.commit ?? null,
+    issue: pre.issue ? { number: pre.issue.number, url: pre.issue.url, hash: hash(`${pre.issue.title}\n${pre.issue.body}`) } : null,
+    prInput: pre.prInput ? { number: pre.prInput.number, url: pre.prInput.url, head: pre.prInput.head, fork: pre.prInput.isCrossRepository, hash: hash(`${pre.prInput.title}\n${pre.prInput.body}`) } : null,
+  };
+}
+
+function parseIssueRef(raw: unknown, localRepo: string): { number: number; repo: string } | null {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return null;
+  const text = String(raw).trim();
+  let number: number | null = null, repo = localRepo;
+  const url = /^https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/issues\/(\d+)(?:[/?#].*)?$/i.exec(text);
+  const short = /^#?(\d+)$/.exec(text) ?? /^issue\s+#?(\d+)$/i.exec(text);
+  if (url) { repo = `${url[1]}/${url[2]}`; number = Number(url[3]); }
+  else if (short) number = Number(short[1]);
+  if (number === null || !Number.isInteger(number) || number <= 0) throw new WireError("BAD_REQUEST", `Could not read issue "${text}". Give an issue number like #26 or a GitHub issue link.`);
+  if (repo.toLowerCase() !== localRepo.toLowerCase()) throw new WireError("BAD_REQUEST", `Issue ${repo}#${number} belongs to a different repository than this project's GitHub remote (${localRepo}). Switch the remote first.`);
+  return { number, repo };
+}
+function parsePrRef(raw: unknown, localRepo: string): { number: number } | null {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return null;
+  const text = String(raw).trim();
+  let number: number | null = null;
+  const url = /^https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)(?:[/?#].*)?$/i.exec(text);
+  const short = /^(?:review\s+)?(?:pr\s*#?|pull\s*#?|#)?(\d+)$/i.exec(text);
+  if (url) {
+    const repo = `${url[1]}/${url[2]}`;
+    if (repo.toLowerCase() !== localRepo.toLowerCase()) throw new WireError("BAD_REQUEST", `PR ${repo}#${url[3]} belongs to a different repository than this project's GitHub remote (${localRepo}). Switch the remote first.`);
+    number = Number(url[3]);
+  } else if (short) number = Number(short[1]);
+  if (number === null || !Number.isInteger(number) || number <= 0) throw new WireError("BAD_REQUEST", `Could not read pull request "${text}". Give a number like 40 or a GitHub PR link.`);
+  return { number };
+}
+
+export interface PrecheckInput {
+  b: Row; resolved: { phases: WorkflowPhase[]; github: boolean; ciChecks: string[]; mergeMethod: string };
+  git: { repo: string; head: string; branch: string | null } | null; firstPhaseReview: boolean; project: Row;
+}
+/** Validates gh, the fixed repository/remote and the issue or PR input before any delivery starts. Never falls back silently. */
+export async function precheckGithub(input: PrecheckInput): Promise<GithubPrecheck | undefined> {
+  const { b, resolved, git, firstPhaseReview } = input;
+  const issueRaw = b.issue;
+  const prRaw = b.pr ?? (firstPhaseReview && typeof b.input === "string" && /^(?:review\s+)?(?:pr\s*#?\d+|pull\s*#?\d+|https?:\/\/\S+\/pull\/\d+)/i.test(b.input.trim()) ? b.input : undefined);
+  const wantsPr = prRaw !== undefined && prRaw !== null && String(prRaw).trim() !== "";
+  const wantsIssue = issueRaw !== undefined && issueRaw !== null && String(issueRaw).trim() !== "";
+  if (!resolved.github && !wantsPr && !wantsIssue) return undefined;
+  if (wantsPr && resolved.github) throw new WireError("BAD_REQUEST", "Reviewing a PR never pushes or merges; use a review-first workflow without github: true.");
+  if (!git) throw new WireError("BAD_REQUEST", "GitHub deliveries need this project to be a Git repository with a commit.");
+  let remote: Awaited<ReturnType<typeof resolveGithubRemote>>;
+  try {
+    remote = await resolveGithubRemote(git.repo);
+    await checkGhAuth(git.repo);
+  } catch (error) {
+    if (error instanceof GithubError) throw new WireError("BAD_REQUEST", error.message);
+    throw error;
+  }
+  const issueRef = wantsIssue ? parseIssueRef(issueRaw, remote.repo) : null;
+  const prRef = wantsPr ? parsePrRef(prRaw ?? b.input, remote.repo) : null;
+  if (prRef) {
+    if (!firstPhaseReview) throw new WireError("BAD_REQUEST", `Reviewing PR #${prRef.number} needs a workflow that starts with a review phase (the built-in "review" workflow, or your own review-first workflow).`);
+    let pr: GithubPrData;
+    let commit = "";
+    try {
+      pr = await readPr(git.repo, remote.repo, prRef.number);
+      for (let tries = 0; tries < 3; tries++) {
+        commit = await fetchPullHead(git.repo, remote.remote, prRef.number, pr.head);
+        if (commit === pr.head) break;
+        const again = await readPr(git.repo, remote.repo, prRef.number);
+        if (again.head === pr.head) break;
+        pr = again;
+      }
+    } catch (error) {
+      if (error instanceof GithubError) throw new WireError("BAD_REQUEST", error.message);
+      throw error;
+    }
+    if (!commit || commit !== pr.head) throw new WireError("BAD_REQUEST", `PR #${prRef.number} changed while it was being read (head ${pr.head.slice(0, 12)}, fetched ${commit.slice(0, 12)}). Try again.`);
+    const isFork = pr.isCrossRepository || (!!pr.headRepo && pr.headRepo.toLowerCase() !== remote.repo.toLowerCase());
+    const prInput: GithubPrInput = {
+      number: pr.number, url: pr.url, head: commit, base: pr.base, headRepo: pr.headRepo || remote.repo,
+      isCrossRepository: isFork, title: pr.title, body: pr.body, state: pr.state,
+    };
+    return {
+      mode: "review", repo: remote.repo, remote: remote.remote, remoteUrl: remote.remoteUrl, base: pr.base,
+      actions: ["post review comments"], public: true, fork: isFork, headRepo: prInput.headRepo, prInput,
+      commit, input: { kind: "commit", version: commit, commit },
+    };
+  }
+  if (resolved.github) {
+    const plan = mergePlan(resolved.phases);
+    if (!plan.canMerge) throw new WireError("BAD_REQUEST", `github: true needs a workflow that ends with a review phase of a commit work phase. ${plan.reason}`);
+    if (!git.branch) throw new WireError("BAD_REQUEST", "GitHub publishing needs a branch checked out when the delivery starts, so the PR has a base branch.");
+  }
+  let issue: GithubIssueData | undefined;
+  if (issueRef) {
+    try { issue = await readIssue(git.repo, issueRef.repo, issueRef.number); }
+    catch (error) {
+      if (error instanceof GithubError) throw new WireError("BAD_REQUEST", error.message);
+      throw error;
+    }
+  }
+  if (resolved.github) {
+    const actions = ["push the delivery branch", "open one pull request", "post each review as a PR comment", "merge through GitHub after your consent"];
+    return { mode: "publish", repo: remote.repo, remote: remote.remote, remoteUrl: remote.remoteUrl, base: git.branch ?? undefined, actions, public: true, fork: false, issue };
+  }
+  return { mode: "read", repo: remote.repo, remote: remote.remote, remoteUrl: remote.remoteUrl, base: git.branch ?? undefined, actions: [], public: false, fork: false, issue };
+}
+
+export function issueBrief(issue: GithubIssueData, extra: string): string {
+  const text = untrustedBlock("github-issue", `${issue.title}${issue.body ? `\n\n${issue.body}` : ""}`);
+  const header = `GitHub issue ${issue.repo}#${issue.number} (${issue.url}) — text copied once from GitHub.\n\n`;
+  return `${extra.trim() ? `${extra.trim()}\n\n` : ""}${header}${text}`;
+}
+
+export type MergeOutcome = { kind: "none" } | { kind: "merged"; target: string; commit: string; already: boolean; message: string } | { kind: "blocked"; message: string } | { kind: "reconfirm"; message: string };
+export interface GithubHost {
+  readOrder(id: string): Row;
+  phases(order: Row): WorkflowPhase[];
+  workflow(order: Row): Row;
+  members(orderId: string): Row[];
+  implementerForPhase(orderId: string, phaseIndex: number): Row | undefined;
+  setStatus(orderId: string, status: WorkOrderStatus, reason: string | null, extra?: { phaseIndex?: number; round?: number; resumeStatus?: WorkOrderStatus | null; waitingAction?: string | null; ended?: number | null }): void;
+  say(order: Row, text: string): void;
+  attention(order: Row, reason: string, kind?: string): void;
+  publishDone(orderId: string, briefVersion: number): void;
+  reviewsReady(orderId: string, briefVersion: number): void;
+  ciPassed(orderId: string, briefVersion: number, commit: string): void;
+  reworkForGithub(orderId: string, briefVersion: number, commit: string, detail: string, kind: "ci" | "target"): void;
+  mergeReadiness(orderId: string): { ok: boolean; reason: string | null; commit?: string; target?: string; workIndex?: number; reviewIndex?: number };
+  saveMerge(orderId: string, state: MergeState | null): void;
+  mergeInfo(order: Row): MergeState | null;
+  finishMergeOutcome(orderId: string, outcome: MergeOutcome): void;
+  stopForGithub(orderId: string, reason: string): void;
+  cancelDecisionsForGithub(orderId: string): void;
+  projectRoot(): string;
+}
+
+export class GithubManager {
+  private timers = new Map<string, NodeJS.Timeout>();
+  private queue = new Map<string, Promise<void>>();
+  private inFlight = new Set<string>();
+  private mergeChain: Promise<void> = Promise.resolve();
+  private disposed = false;
+  constructor(private readonly core: Core, private readonly router: Router, private readonly runner: WorkerRunner, private readonly worktrees: WorktreeManager, private readonly host: GithubHost) {}
+  private get store() { return this.core.store; }
+  private get paths() { return this.core.paths; }
+  private get timings() { return this.core.timings; }
+  private log(message: string): void { this.core.log.write(`github: ${message}`); }
+
+  state(order: Row): GithubState | null {
+    if (!order.github_json) return null;
+    try { return JSON.parse(order.github_json) as GithubState; } catch { return null; }
+  }
+  isPublish(order: Row): boolean { return this.state(order)?.mode === "publish"; }
+  isReview(order: Row): boolean { return this.state(order)?.mode === "review"; }
+  actionInFlight(): boolean { return this.inFlight.size > 0; }
+  isRetryDecision(orderId: string, decisionId: string): boolean {
+    const order = this.host.readOrder(orderId);
+    const state = this.state(order);
+    return !!state?.retry?.decisionId && state.retry.decisionId === decisionId && !!state.retry.asked;
+  }
+  githubMergeGate(order: Row): { ok: boolean; reason?: string } {
+    const state = this.state(order);
+    if (!state) return { ok: true };
+    if (state.mode === "review") return { ok: false, reason: "A PR review delivery never pushes or merges." };
+    if (state.mode !== "publish") return { ok: true };
+    if (state.state === "hand-changed" || state.state === "closed" || state.state === "stopped") return { ok: false, reason: state.message ?? `GitHub state is ${state.state}.` };
+    if (state.retry?.asked) return { ok: false, reason: state.retry.lastError ?? "GitHub trouble needs your answer." };
+    if (!state.pr || state.pr.state !== "OPEN") return { ok: false, reason: "The pull request is not open." };
+    if (!state.pr.head) return { ok: false, reason: "The pull request head is unknown." };
+    return { ok: true };
+  }
+  mergeGateForCommit(order: Row, commit: string): { ok: boolean; reason?: string } {
+    const state = this.state(order);
+    if (!state) return { ok: true };
+    const base = this.githubMergeGate(order);
+    if (!base.ok) return base;
+    if (state.mode !== "publish") return { ok: true };
+    if (state.pr!.head !== commit) return { ok: false, reason: `PR #${state.pr!.number} head is ${state.pr!.head.slice(0, 12)}, not the approved ${commit.slice(0, 12)}.` };
+    if (!state.ci || state.ci.commit !== commit || state.ci.status !== "passed") return { ok: false, reason: `GitHub checks have not passed on ${commit.slice(0, 12)}.` };
+    return { ok: true };
+  }
+  workerUntrusted(order: Row): { briefSource?: string; untrusted?: string } {
+    const state = this.state(order);
+    if (!state) return {};
+    if (state.issue) return { briefSource: "github-issue" };
+    if (state.prInput) return { briefSource: "github-pr", untrusted: untrustedBlock("github-pr", `PR #${state.prInput.number}: ${state.prInput.title}\n${state.prInput.url}\n${state.prInput.isCrossRepository ? `from fork ${state.prInput.headRepo}\n` : ""}\n${state.prInput.body}`) };
+    return {};
+  }
+  private localPaths(order: Row): string[] {
+    const paths = [this.paths.dir, this.paths.root, this.host.projectRoot()];
+    if (order.repo) paths.push(order.repo);
+    for (const m of this.host.members(order.id)) if (m.worktree_path) paths.push(String(m.worktree_path));
+    return paths.filter(Boolean);
+  }
+  private prNumber(state: GithubState): number | null {
+    if (state.mode === "publish") return state.pr?.number ?? null;
+    if (state.mode === "review") return state.prInput?.number ?? null;
+    return null;
+  }
+  private toPr(pr: GithubPrData): GithubPr {
+    return { number: pr.number, url: pr.url, head: pr.head, base: pr.base, state: pr.state, mergeable: pr.mergeable, mergeStateStatus: pr.mergeStateStatus, mergeCommit: pr.mergeCommit ?? null, mergedAt: pr.mergedAt ?? null };
+  }
+  private repoCwd(order: Row): string { return order.repo || this.host.projectRoot(); }
+
+  // State saving with stale checks -------------------------------------------------------------------------------------------
+  private txSave(orderId: string, expect: { briefVersion: number; status?: WorkOrderStatus | WorkOrderStatus[]; attempt?: number }, mutate: (state: GithubState, order: Row) => GithubState | null): { saved: boolean; state: GithubState | null; order: Row } {
+    let saved = false, next: GithubState | null = null;
+    this.store.tx(() => {
+      const order = this.host.readOrder(orderId);
+      if (Number(order.brief_version) !== expect.briefVersion) return;
+      if (expect.status) {
+        const states = Array.isArray(expect.status) ? expect.status : [expect.status];
+        if (!states.includes(order.status as WorkOrderStatus)) return;
+      }
+      const current = this.state(order);
+      if (!current) return;
+      if (expect.attempt !== undefined && Number(current.attempt ?? 0) !== expect.attempt) return;
+      const updated = mutate(current, order);
+      if (!updated) return;
+      next = updated; saved = true;
+      this.store.run("UPDATE work_orders SET github_json=?, updated_at=? WHERE id=?", JSON.stringify(updated), Date.now(), orderId);
+    });
+    if (saved) this.store.emit("work_order_updated", null, { id: orderId, github: (next as GithubState | null)?.state ?? null });
+    const order = this.host.readOrder(orderId);
+    return { saved, state: saved ? next : this.state(order), order };
+  }
+  private beginAction(orderId: string, briefVersion: number, status: WorkOrderStatus): { attempt: number; state: GithubState; order: Row } | null {
+    let result: { attempt: number; state: GithubState; order: Row } | null = null;
+    let next: GithubState | null = null;
+    this.store.tx(() => {
+      const order = this.host.readOrder(orderId);
+      if (Number(order.brief_version) !== briefVersion || order.status !== status) return;
+      const current = this.state(order);
+      if (!current) return;
+      const updated = { ...current, attempt: Number(current.attempt ?? 0) + 1 };
+      this.store.run("UPDATE work_orders SET github_json=?, updated_at=? WHERE id=?", JSON.stringify(updated), Date.now(), orderId);
+      next = updated; result = { attempt: updated.attempt!, state: updated, order };
+    });
+    if (result) this.store.emit("work_order_updated", null, { id: orderId, github: (next as GithubState | null)?.state ?? null });
+    return result;
+  }
+  /** Brief change, pause or stop invalidates in-flight action saves. */
+  bumpAttempt(orderId: string): void {
+    this.store.tx(() => {
+      const order = this.host.readOrder(orderId);
+      const state = this.state(order);
+      if (!state) return;
+      this.store.run("UPDATE work_orders SET github_json=?, updated_at=? WHERE id=?", JSON.stringify({ ...state, attempt: Number(state.attempt ?? 0) + 1 }), Date.now(), orderId);
+    });
+  }
+  resetForBrief(orderId: string): void {
+    this.stopTimers(orderId);
+    this.store.tx(() => {
+      const order = this.host.readOrder(orderId);
+      const state = this.state(order);
+      if (!state) return;
+      const next: GithubState = {
+        ...state, attempt: Number(state.attempt ?? 0) + 1,
+        state: state.mode === "publish" ? "prepared" : state.state,
+        ci: undefined, retry: undefined, publish: undefined, message: undefined,
+      };
+      if (state.mode === "publish" && state.pr && state.pr.state !== "OPEN") { next.state = state.state; next.pr = state.pr; }
+      this.store.run("UPDATE work_orders SET github_json=?, updated_at=? WHERE id=?", JSON.stringify(next), Date.now(), orderId);
+    });
+  }
+  stopTimers(orderId: string): void {
+    const timer = this.timers.get(orderId);
+    if (timer) { clearTimeout(timer); this.timers.delete(orderId); }
+  }
+  dispose(): void {
+    this.disposed = true;
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    this.timers.clear();
+  }
+
+  // Scheduling -----------------------------------------------------------------------------------------------------------------
+  private enqueue(orderId: string, fn: () => Promise<void>): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    const previous = this.queue.get(orderId) ?? Promise.resolve();
+    const next = previous.then(fn).catch((error) => this.log(`${orderId}: ${(error as Error)?.stack ?? String(error)}`)).finally(() => {
+      if (this.queue.get(orderId) === next) this.queue.delete(orderId);
+    });
+    this.queue.set(orderId, next);
+    return next;
+  }
+  kick(orderId: string): void {
+    if (this.disposed) return;
+    this.stopTimers(orderId);
+    const timer = setTimeout(() => {
+      this.timers.delete(orderId);
+      void this.enqueue(orderId, async () => {
+        this.inFlight.add(orderId);
+        try { await this.syncOrder(orderId); } finally { this.inFlight.delete(orderId); }
+      });
+    }, 0);
+    timer.unref?.();
+    this.timers.set(orderId, timer);
+  }
+  schedule(orderId: string, delayMs: number): void {
+    if (this.disposed) return;
+    this.stopTimers(orderId);
+    const timer = setTimeout(() => {
+      this.timers.delete(orderId);
+      void this.enqueue(orderId, async () => {
+        this.inFlight.add(orderId);
+        try { await this.syncOrder(orderId); } finally { this.inFlight.delete(orderId); }
+      });
+    }, Math.max(0, delayMs));
+    timer.unref?.();
+    this.timers.set(orderId, timer);
+  }
+  resumeAll(): void {
+    for (const order of this.store.all("SELECT * FROM work_orders WHERE github_json IS NOT NULL")) {
+      const state = this.state(order);
+      if (!state || state.mode === "read") continue;
+      if (!["publishing", "reviewing", "ci"].includes(order.status)) continue;
+      const delay = this.nextDelay(order, state);
+      if (delay > 0) this.schedule(order.id, delay); else this.kick(order.id);
+    }
+  }
+  private nextDelay(order: Row, state: GithubState): number {
+    const now = Date.now();
+    if (state.retry?.nextAt && state.retry.nextAt > now) return state.retry.nextAt - now;
+    if (order.status === "ci" && state.ci?.nextAt && state.ci.nextAt > now) return state.ci.nextAt - now;
+    return 0;
+  }
+
+  // Precheck and creation helpers ----------------------------------------------------------------------------------------------
+  /** Initial github_json saved when a delivery is created. */
+  initialState(pre: GithubPrecheck, branch?: string | null): GithubState {
+    const state: GithubState = {
+      mode: pre.mode, repo: pre.repo, remote: pre.remote, remoteUrl: pre.remoteUrl, base: pre.base,
+      fork: pre.fork, headRepo: pre.headRepo, issue: pre.issue, prInput: pre.prInput,
+      state: pre.mode === "read" ? "read" : "prepared", comments: [],
+    };
+    if (pre.mode === "publish" && branch) state.branch = branch;
+    return state;
+  }
+
+  // Entry points from DeliveryManager ------------------------------------------------------------------------------------------
+  startPublishing(orderId: string, briefVersion: number, workIndex: number, round: number, commit: string): void {
+    let ok = false;
+    this.store.tx(() => {
+      const order = this.host.readOrder(orderId);
+      if (Number(order.brief_version) !== briefVersion) return;
+      const state = this.state(order);
+      if (!state || state.mode !== "publish") return;
+      const next: GithubState = { ...state, publish: { commit, workIndex, round }, ci: undefined, retry: undefined, message: undefined };
+      this.store.run("UPDATE work_orders SET github_json=?, updated_at=? WHERE id=?", JSON.stringify(next), Date.now(), orderId);
+      this.host.setStatus(orderId, "publishing", `Pushing ${commit.slice(0, 12)} and opening the PR`, { phaseIndex: workIndex, round, waitingAction: null });
+      ok = true;
+    });
+    if (ok) this.kick(orderId);
+  }
+  startCi(orderId: string, briefVersion: number, phaseIndex: number, round: number, commit: string): void {
+    let ok = false;
+    this.store.tx(() => {
+      const order = this.host.readOrder(orderId);
+      if (Number(order.brief_version) !== briefVersion || order.status !== "reviewing" || Number(order.phase_index) !== phaseIndex || Number(order.round) !== round) return;
+      const state = this.state(order);
+      if (!state || state.mode !== "publish") return;
+      const next: GithubState = { ...state, ci: { commit, status: "waiting", polls: 0, since: Date.now() }, retry: undefined };
+      this.store.run("UPDATE work_orders SET github_json=?, updated_at=? WHERE id=?", JSON.stringify(next), Date.now(), orderId);
+      this.host.setStatus(orderId, "ci", `Waiting for GitHub checks on ${commit.slice(0, 12)}`, { phaseIndex, round, waitingAction: null });
+      ok = true;
+    });
+    if (ok) this.schedule(orderId, this.timings.githubPollMs);
+  }
+  needsComments(order: Row): boolean {
+    const state = this.state(order);
+    if (!state) return false;
+    if (state.mode === "publish") return !!state.pr;
+    if (state.mode === "review") return !!state.prInput;
+    return false;
+  }
+  commentsReady(order: Row): boolean {
+    const state = this.state(order);
+    if (!state || !this.needsComments(order)) return true;
+    const rows = this.store.all("SELECT * FROM work_order_reviews WHERE work_order_id=? AND phase_index=? AND round=?", order.id, order.phase_index, order.round);
+    const posted = new Set(state.comments ?? []);
+    return rows.every((r) => posted.has(commentMarker(order.id, Number(r.brief_version), Number(r.phase_index), Number(r.round), r.thread_id, r.version)));
+  }
+  /** Called after a review is saved; posts any missing review comment and then lets the handover continue. */
+  onReviewSaved(orderId: string): void {
+    const order = this.host.readOrder(orderId);
+    if (!this.state(order)) return;
+    this.kick(orderId);
+  }
+  onReviewHandover(orderId: string): boolean {
+    const order = this.host.readOrder(orderId);
+    if (!this.needsComments(order)) return true;
+    if (this.commentsReady(order)) return true;
+    this.kick(orderId);
+    return false;
+  }
+  onActionDone(orderId: string): void {
+    const order = this.host.readOrder(orderId);
+    const state = this.state(order);
+    if (!state || state.mode === "read") return;
+    if (state.retry?.asked) return;
+    const delay = this.nextDelay(order, state);
+    if (["publishing", "reviewing", "ci"].includes(order.status)) {
+      if (delay > 0) this.schedule(orderId, delay); else this.kick(orderId);
+    }
+  }
+  clearRetry(orderId: string): void {
+    this.store.tx(() => {
+      const order = this.host.readOrder(orderId);
+      const state = this.state(order);
+      if (!state) return;
+      const next = { ...state, attempt: Number(state.attempt ?? 0) + 1, retry: undefined };
+      this.store.run("UPDATE work_orders SET github_json=?, updated_at=? WHERE id=?", JSON.stringify(next), Date.now(), orderId);
+    });
+  }
+  resetCiWait(orderId: string): void {
+    this.store.tx(() => {
+      const order = this.host.readOrder(orderId);
+      const state = this.state(order);
+      if (!state) return;
+      const next: GithubState = { ...state, attempt: Number(state.attempt ?? 0) + 1, retry: undefined, ci: state.ci ? { ...state.ci, status: "waiting", since: Date.now(), polls: 0, nextAt: undefined, detail: undefined } : undefined };
+      this.store.run("UPDATE work_orders SET github_json=?, updated_at=? WHERE id=?", JSON.stringify(next), Date.now(), orderId);
+    });
+  }
+  /** Called by DeliveryManager.performMerge for a GitHub delivery: schedules the serialized merge step. */
+  startMerge(orderId: string): void {
+    const order = this.host.readOrder(orderId);
+    if (!this.isPublish(order)) return;
+    this.kick(orderId);
+  }
+
+  // Sync -----------------------------------------------------------------------------------------------------------------------
+  private async syncOrder(orderId: string): Promise<void> {
+    const order = this.host.readOrder(orderId);
+    const state = this.state(order);
+    if (!state || state.mode === "read") return;
+    if (["paused", "waiting_user", "stopped", "failed", "checking", "working", "fixing"].includes(order.status)) return;
+    if (state.retry?.asked) return;
+    const delay = this.nextDelay(order, state);
+    if (delay > 5) { this.schedule(orderId, delay); return; }
+    if (order.status === "publishing") await this.publishStep(orderId);
+    else if (order.status === "reviewing") await this.commentsStep(orderId);
+    else if (order.status === "ci") await this.ciStep(orderId);
+    else if (order.status === "done" && state.mode === "publish") {
+      const info = this.host.mergeInfo(order);
+      if (info && ["pending", "merging"].includes(info.state)) this.enqueueMerge(orderId);
+    }
+  }
+  private enqueueMerge(orderId: string): void {
+    this.mergeChain = this.mergeChain.then(async () => {
+      if (this.disposed) return;
+      this.inFlight.add(orderId);
+      try { await this.mergeStep(orderId); }
+      finally { this.inFlight.delete(orderId); }
+    }).catch((error) => this.log(`${orderId}: merge: ${(error as Error)?.stack ?? String(error)}`));
+  }
+
+  // Public PR title/body -------------------------------------------------------------------------------------------------------
+  private publicPrPayload(order: Row, state: GithubState): { title: string; body: string } {
+    const paths = this.localPaths(order);
+    const workflow = this.host.workflow(order);
+    const rawTitle = `${order.id}: ${order.title}`;
+    const title = (sanitizePublicText(rawTitle, paths).replace(/\s+/g, " ").trim() || `Delivery ${order.id}`).slice(0, 200);
+    const phases = this.host.phases(order).map((p, i) => `${i + 1}. ${sanitizePublicText(p.name, paths)}`).join("\n");
+    const brief = sanitizePublicText(String(order.brief ?? ""), paths).slice(0, 1200);
+    const body = [
+      `Delivery ${order.id}`,
+      "",
+      brief || "(no brief)",
+      "",
+      `Workflow: ${sanitizePublicText(String(workflow.name ?? ""), paths)}`,
+      `Base branch: ${state.base ?? ""}`,
+      "",
+      "Phases:",
+      phases,
+      "",
+      "Created by Pi Projects. Local paths, logs, thread chat and environment values are left out.",
+    ].join("\n");
+    return { title, body };
+  }
+
+  // Publish --------------------------------------------------------------------------------------------------------------------
+  private async publishStep(orderId: string): Promise<void> {
+    let order = this.host.readOrder(orderId);
+    const briefVersion = Number(order.brief_version);
+    let state = this.state(order)!;
+    const pub = state.publish;
+    if (!pub) { this.log(`${orderId}: publishing without a pending commit`); return; }
+    const repoPath = this.repoCwd(order);
+    const commit = pub.commit;
+    let attempt = Number(state.attempt ?? 0);
+    const member = this.host.implementerForPhase(orderId, pub.workIndex);
+    const branch = member?.branch as string | undefined;
+    try {
+      if (!branch) throw new GithubError("The delivery branch was not created, so there is nothing to push.", "other");
+      const remoteUrl = await currentRemoteUrl(repoPath, state.remote);
+      if (remoteUrl !== state.remoteUrl) return this.stopActing(orderId, `The Git remote ${state.remote} changed from ${state.remoteUrl} to ${remoteUrl ?? "(none)"}. The repository is fixed at the start, so Projects stopped acting.`, { state: "hand-changed" }, briefVersion);
+      // Saved PR truth first.
+      if (state.pr) {
+        const fresh = await readPr(repoPath, state.repo, state.pr.number);
+        if (fresh.state === "MERGED" || fresh.state === "CLOSED") return this.stopActing(orderId, `PR #${fresh.number} was ${fresh.state.toLowerCase()} by hand. Projects stopped acting.`, { state: fresh.state === "MERGED" ? "merged" : "closed", pr: this.toPr(fresh) }, briefVersion);
+        if (fresh.base !== state.base) return this.stopActing(orderId, `PR #${fresh.number} base changed to ${fresh.base}, not ${state.base}. Projects stopped acting.`, { state: "hand-changed", pr: this.toPr(fresh) }, briefVersion);
+        state = { ...state, pr: this.toPr(fresh) };
+      }
+      // Remote branch truth.
+      const remoteSha = await lsRemoteBranch(repoPath, state.remote, branch);
+      if (remoteSha && remoteSha !== commit && remoteSha !== state.pushedSha) {
+        return this.stopActing(orderId, `A commit was pushed to ${state.remote}/${branch} by someone else (${remoteSha.slice(0, 12)}). Projects did not force-push and stopped acting.`, { state: "hand-changed", pushedSha: remoteSha }, briefVersion);
+      }
+      if (remoteSha !== commit) {
+        const began = this.beginAction(orderId, briefVersion, "publishing");
+        if (!began) return;
+        attempt = began.attempt;
+        try { await pushBranch(repoPath, state.remote, branch); }
+        catch (error) {
+          const after = await lsRemoteBranch(repoPath, state.remote, branch).catch(() => null);
+          if (after && after !== commit && after !== state.pushedSha)
+            return this.stopActing(orderId, `A commit was pushed to ${state.remote}/${branch} by someone else (${after.slice(0, 12)}). Projects did not force-push and stopped acting.`, { state: "hand-changed", pushedSha: after }, briefVersion);
+          throw error;
+        }
+        let verified: string | null;
+        verified = await lsRemoteBranch(repoPath, state.remote, branch);
+        if (verified !== commit) {
+          if (verified && verified !== state.pushedSha) return this.stopActing(orderId, `A commit was pushed to ${state.remote}/${branch} by someone else (${verified.slice(0, 12)}). Projects did not force-push and stopped acting.`, { state: "hand-changed", pushedSha: verified }, briefVersion);
+          throw new GithubError(`The branch ${branch} was not at ${commit.slice(0, 12)} on ${state.remote} after the push.`, "network");
+        }
+        const saved = this.txSave(orderId, { briefVersion, status: "publishing", attempt }, (cur) => ({ ...cur, pushedSha: commit, retry: undefined, branch }));
+        if (!saved.saved) return;
+        state = saved.state!;
+      } else if (state.pushedSha !== commit || state.branch !== branch) {
+        const saved = this.txSave(orderId, { briefVersion, status: "publishing", attempt }, (cur) => ({ ...cur, pushedSha: commit, retry: undefined, branch }));
+        if (!saved.saved) return;
+        state = saved.state!;
+      }
+      // Ensure exactly one open PR for the branch.
+      let pr: GithubPrData | undefined;
+      if (state.pr) {
+        const fresh = await readPr(repoPath, state.repo, state.pr.number);
+        if (fresh.state !== "OPEN") return this.stopActing(orderId, `PR #${fresh.number} was ${fresh.state.toLowerCase()} by hand. Projects stopped acting.`, { state: fresh.state === "MERGED" ? "merged" : "closed", pr: this.toPr(fresh) }, briefVersion);
+        if (fresh.base !== state.base) return this.stopActing(orderId, `PR #${fresh.number} base changed to ${fresh.base}, not ${state.base}. Projects stopped acting.`, { state: "hand-changed", pr: this.toPr(fresh) }, briefVersion);
+        pr = fresh;
+      } else {
+        const list = await listPrsForHead(repoPath, state.repo, branch);
+        const open = list.filter((p) => p.state === "OPEN");
+        const closed = list.find((p) => p.state === "MERGED" || p.state === "CLOSED");
+        if (open.length > 1) return this.stopActing(orderId, `Several open pull requests already exist for ${branch}; Projects did not choose between them.`, { state: "hand-changed" }, briefVersion);
+        if (open.length === 1) pr = await readPr(repoPath, state.repo, open[0]!.number);
+        else if (closed) return this.stopActing(orderId, `PR #${closed.number} for ${branch} was already ${closed.state.toLowerCase()} by hand. Projects stopped acting.`, { state: closed.state === "MERGED" ? "merged" : "closed", pr: this.toPr(closed) }, briefVersion);
+        else {
+          const began = this.beginAction(orderId, briefVersion, "publishing");
+          if (!began) return;
+          attempt = began.attempt;
+          const payload = this.publicPrPayload(began.order, began.state);
+          await createPr(repoPath, state.repo, { ...payload, head: branch, base: state.base! });
+          const afterList = await listPrsForHead(repoPath, state.repo, branch);
+          const created = afterList.find((p) => p.state === "OPEN");
+          if (!created) throw new GithubError("The pull request was created but could not be found for the branch yet.", "network");
+          pr = await readPr(repoPath, state.repo, created.number);
+          const saved = this.txSave(orderId, { briefVersion, status: "publishing", attempt }, (cur) => ({ ...cur, pr: this.toPr(pr!), pushedSha: commit, retry: undefined, branch }));
+          if (!saved.saved) return;
+          state = saved.state!;
+        }
+      }
+      if (!pr) throw new GithubError("No pull request exists for the delivery branch.", "other");
+      if (pr.base !== state.base) return this.stopActing(orderId, `PR #${pr.number} base is ${pr.base}, not ${state.base}. Projects stopped acting.`, { state: "hand-changed", pr: this.toPr(pr) }, briefVersion);
+      if (pr.head !== commit) {
+        const remoteNow = await lsRemoteBranch(repoPath, state.remote, branch).catch(() => null);
+        if (remoteNow && remoteNow !== commit && remoteNow !== state.pushedSha)
+          return this.stopActing(orderId, `PR #${pr.number} head is ${pr.head.slice(0, 12)}, not the delivery commit ${commit.slice(0, 12)}; someone pushed to the branch. Projects stopped acting.`, { state: "hand-changed", pr: this.toPr(pr), pushedSha: remoteNow }, briefVersion);
+        throw new GithubError(`PR #${pr.number} head is ${pr.head.slice(0, 12)}, not ${commit.slice(0, 12)} yet.`, "network");
+      }
+      const current = this.state(this.host.readOrder(orderId))!;
+      const saved = this.txSave(orderId, { briefVersion, status: "publishing", attempt: Number(current.attempt ?? 0) }, (cur) => ({ ...cur, pr: this.toPr(pr!), pushedSha: commit, branch, state: "published", retry: undefined }));
+      if (!saved.saved) return;
+      this.host.publishDone(orderId, briefVersion);
+    } catch (error) {
+      await this.failAction(orderId, "publish", error, attempt, briefVersion, "publishing");
+    }
+  }
+
+  // Review comments ------------------------------------------------------------------------------------------------------------
+  private async commentsStep(orderId: string): Promise<void> {
+    const order = this.host.readOrder(orderId);
+    const briefVersion = Number(order.brief_version);
+    let state = this.state(order)!;
+    let attempt = Number(state.attempt ?? 0);
+    try {
+      const reviews = this.store.all("SELECT * FROM work_order_reviews WHERE work_order_id=? ORDER BY created_at, phase_index, round", orderId);
+      if (!reviews.length) return;
+      const prNumber = this.prNumber(state);
+      if (!prNumber) return;
+      const repoPath = this.repoCwd(order);
+      const bodies = await listCommentBodies(repoPath, state.repo, prNumber);
+      const found: string[] = [];
+      for (const r of reviews) {
+        const marker = commentMarker(orderId, Number(r.brief_version), Number(r.phase_index), Number(r.round), r.thread_id, r.version);
+        if (bodies.includes(marker)) found.push(marker);
+      }
+      if (found.length) {
+        const saved = this.txSave(orderId, { briefVersion, status: "reviewing", attempt }, (cur) => ({ ...cur, comments: [...new Set([...(cur.comments ?? []), ...found])], retry: undefined }));
+        if (!saved.saved) return;
+        state = saved.state!;
+      }
+      for (const r of reviews) {
+        const marker = commentMarker(orderId, Number(r.brief_version), Number(r.phase_index), Number(r.round), r.thread_id, r.version);
+        if ((state.comments ?? []).includes(marker)) continue;
+        const latest = this.host.readOrder(orderId);
+        const current = this.state(latest);
+        if (!current || Number(latest.brief_version) !== briefVersion || latest.status !== "reviewing" || current.retry?.asked) return;
+        const began = this.beginAction(orderId, briefVersion, "reviewing");
+        if (!began) return;
+        attempt = began.attempt;
+        const pr = this.prNumber(began.state);
+        if (!pr) return;
+        const findings = JSON.parse(r.findings_json) as RelayFinding[];
+        const body = publicReviewComment({
+          orderId, briefVersion: Number(r.brief_version), phaseIndex: Number(r.phase_index), round: Number(r.round),
+          threadId: r.thread_id, verdict: r.verdict, version: r.version, findings, localPaths: this.localPaths(latest),
+        });
+        await postPrComment(repoPath, began.state.repo, pr, body);
+        const saved = this.txSave(orderId, { briefVersion, status: "reviewing", attempt }, (cur) => ({ ...cur, comments: [...new Set([...(cur.comments ?? []), marker])], retry: undefined }));
+        if (!saved.saved) return;
+        state = saved.state!;
+      }
+      const afterOrder = this.host.readOrder(orderId);
+      const afterState = this.state(afterOrder);
+      if (!afterState || Number(afterOrder.brief_version) !== briefVersion || afterOrder.status !== "reviewing") return;
+      if (afterState.retry) {
+        const saved = this.txSave(orderId, { briefVersion, status: "reviewing", attempt: Number(afterState.attempt ?? 0) }, (cur) => ({ ...cur, retry: undefined }));
+        if (!saved.saved) return;
+      }
+      this.host.reviewsReady(orderId, briefVersion);
+    } catch (error) {
+      await this.failAction(orderId, "comments", error, attempt, briefVersion, "reviewing");
+    }
+  }
+
+  // CI -------------------------------------------------------------------------------------------------------------------------
+  private evaluateChecks(checks: GhCheck[], wanted: string[] | null): { status: "passed" | "failed" | "pending"; detail: string; relevant: boolean } {
+    const stateOf = (c: GhCheck) => `${c.bucket} ${c.state}`.toLowerCase();
+    const failed = (c: GhCheck) => /fail|cancel|timed_out|timedout|error|action_required/.test(stateOf(c));
+    const passed = (c: GhCheck) => /pass|success|neutral|skip/.test(stateOf(c)) && !failed(c);
+    const label = (c: GhCheck) => `${c.name || "(unnamed check)"} (${c.state || c.bucket || "unknown"})`;
+    if (wanted && wanted.length) {
+      const missing: string[] = [], pending: string[] = [], bad: string[] = [];
+      let relevant = false;
+      for (const name of wanted) {
+        const matches = checks.filter((c) => c.name === name);
+        if (!matches.length) { missing.push(name); continue; }
+        relevant = true;
+        if (matches.some(failed)) bad.push(...matches.filter(failed).map(label));
+        else if (matches.some((c) => !passed(c))) pending.push(...matches.filter((c) => !passed(c)).map(label));
+      }
+      if (bad.length) return { status: "failed", detail: bad.join(", "), relevant };
+      if (pending.length || missing.length) return { status: "pending", detail: [...pending, ...missing.map((m) => `${m} (missing)`)].join(", "), relevant };
+      return { status: "passed", detail: wanted.join(", "), relevant };
+    }
+    if (!checks.length) return { status: "pending", detail: "no checks exist yet", relevant: false };
+    const bad = checks.filter(failed), pending = checks.filter((c) => !passed(c) && !failed(c));
+    if (bad.length) return { status: "failed", detail: bad.map(label).join(", "), relevant: true };
+    if (pending.length) return { status: "pending", detail: pending.map(label).join(", "), relevant: true };
+    return { status: "passed", detail: checks.map(label).join(", "), relevant: true };
+  }
+  private async checkState(order: Row, state: GithubState, prNumber: number): Promise<{ status: "passed" | "failed" | "pending"; detail: string; relevant: boolean; checks: GhCheck[]; wanted: string[] | null }> {
+    const repoPath = this.repoCwd(order);
+    const workflow = this.host.workflow(order);
+    let wanted: string[] | null = Array.isArray(workflow.ciChecks) && workflow.ciChecks.length ? workflow.ciChecks : await requiredCheckNames(repoPath, state.repo, state.base ?? "main");
+    const checks = await prChecks(repoPath, state.repo, prNumber);
+    const evaluated = this.evaluateChecks(checks, wanted);
+    return { ...evaluated, checks, wanted };
+  }
+  private async ciStep(orderId: string): Promise<void> {
+    let order = this.host.readOrder(orderId);
+    let state = this.state(order)!;
+    const briefVersion = Number(order.brief_version);
+    const ci = state.ci;
+    if (!ci) return;
+    const prNum = state.pr?.number;
+    let attempt = Number(state.attempt ?? 0);
+    try {
+      if (!prNum) throw new GithubError("No pull request is recorded for this CI wait.", "other");
+      const repoPath = this.repoCwd(order);
+      const began = this.beginAction(orderId, briefVersion, "ci");
+      if (!began) return;
+      attempt = began.attempt;
+      state = began.state;
+      const pr = await readPr(repoPath, state.repo, prNum);
+      if (pr.state !== "OPEN") return this.stopActing(orderId, `PR #${prNum} was ${pr.state.toLowerCase()} by hand while checks were running. Projects stopped acting.`, { state: pr.state === "MERGED" ? "merged" : "closed", pr: this.toPr(pr) }, briefVersion);
+      if (pr.head !== ci.commit) return this.stopActing(orderId, `PR #${prNum} head changed to ${pr.head.slice(0, 12)}, not the approved commit ${ci.commit.slice(0, 12)}. Projects stopped acting.`, { state: "hand-changed", pr: this.toPr(pr) }, briefVersion);
+      const result = await this.checkState(order, state, prNum);
+      const now = Date.now();
+      if (result.status === "failed") {
+        const saved = this.txSave(orderId, { briefVersion, status: "ci", attempt }, (cur) => ({ ...cur, ci: { ...(cur.ci ?? ci), status: "failed", detail: result.detail }, retry: undefined }));
+        if (!saved.saved) return;
+        this.host.reworkForGithub(orderId, briefVersion, ci.commit, `GitHub checks failed on ${ci.commit}: ${result.detail}`, "ci");
+        return;
+      }
+      if (result.status === "passed") {
+        const saved = this.txSave(orderId, { briefVersion, status: "ci", attempt }, (cur) => ({ ...cur, ci: { ...(cur.ci ?? ci), status: "passed", detail: result.detail, nextAt: undefined }, retry: undefined }));
+        if (!saved.saved) return;
+        this.host.ciPassed(orderId, briefVersion, ci.commit);
+        return;
+      }
+      const waited = now - Number(ci.since ?? now);
+      if (!result.relevant && waited >= this.timings.githubCiNoChecksMs) {
+        this.askNoChecks(orderId, briefVersion, attempt, prNum, ci.commit, result.detail, waited);
+        return;
+      }
+      const polls = Number(ci.polls ?? 0) + 1;
+      const delay = Math.min(this.timings.githubPollMaxMs, this.timings.githubPollMs * 2 ** Math.min(polls - 1, 10));
+      const saved = this.txSave(orderId, { briefVersion, status: "ci", attempt }, (cur) => ({ ...cur, ci: { ...(cur.ci ?? ci), status: "waiting", detail: result.detail, polls, nextAt: now + delay }, retry: undefined }));
+      if (!saved.saved) return;
+      this.schedule(orderId, delay);
+    } catch (error) {
+      await this.failAction(orderId, "ci", error, attempt, briefVersion, "ci");
+    }
+  }
+  private askNoChecks(orderId: string, briefVersion: number, attempt: number, prNumber: number, commit: string, detail: string, waited: number): void {
+    let decisionId: string | null = null;
+    let savedOrder: Row | null = null;
+    this.store.tx(() => {
+      const order = this.host.readOrder(orderId);
+      if (Number(order.brief_version) !== briefVersion || order.status !== "ci") return;
+      const state = this.state(order);
+      if (!state || Number(state.attempt ?? 0) !== attempt || !state.ci) return;
+      const next: GithubState = { ...state, ci: { ...state.ci, status: "none", detail: "no checks appeared", polls: 0, since: Date.now(), nextAt: undefined }, retry: undefined };
+      this.store.run("UPDATE work_orders SET github_json=?, updated_at=? WHERE id=?", JSON.stringify(next), Date.now(), orderId);
+      const member = this.host.members(orderId).find((m) => m.role === "implementer") ?? this.host.members(orderId)[0];
+      if (!member) return;
+      const mins = Math.max(1, Math.round(waited / 60_000));
+      const question = `No GitHub checks appeared on PR #${prNumber} for ${commit.slice(0, 12)} after ${mins >= 2 ? `${mins} minutes` : `${Math.round(waited / 1000)} seconds`}. Keep waiting or stop ${orderId}?`;
+      decisionId = this.router.insertDecision({
+        threadId: member.thread_id, runId: null, source: "work_order", kind: "question", workOrderId: orderId,
+        question, options: [{ id: "continue", label: "Keep waiting" }, { id: "stop", label: "Stop" }], freeform: true,
+      });
+      this.host.setStatus(orderId, "waiting_user", `No GitHub checks appeared on PR #${prNumber}; waiting for your answer.`, { phaseIndex: order.phase_index, round: order.round, resumeStatus: "ci", waitingAction: "ci_no_checks" });
+      savedOrder = order;
+    });
+    if (decisionId && savedOrder) this.host.attention(this.host.readOrder(orderId), `${orderId}: no GitHub checks appeared on PR #${prNumber} after a fair wait.`, "github");
+  }
+
+  // Merge ----------------------------------------------------------------------------------------------------------------------
+  private async mergeStep(orderId: string): Promise<void> {
+    let order = this.host.readOrder(orderId);
+    let state = this.state(order);
+    let info = this.host.mergeInfo(order);
+    if (!state || state.mode !== "publish" || !info || !["pending", "merging"].includes(info.state) || order.status !== "done") return;
+    if (state.retry?.asked) return;
+    const briefVersion = Number(order.brief_version);
+    const delay = this.nextDelay(order, state);
+    if (delay > 5) { this.schedule(orderId, delay); return; }
+    let attempt = Number(state.attempt ?? 0);
+    const repoPath = this.repoCwd(order);
+    const prNum = state.pr?.number;
+    try {
+      const readiness = this.host.mergeReadiness(orderId);
+      if (!readiness.ok) {
+        const message = readiness.reason ?? "Merge gates did not pass.";
+        this.host.saveMerge(orderId, { ...info, state: "blocked", message });
+        this.host.finishMergeOutcome(orderId, { kind: "blocked", message });
+        return;
+      }
+      if (!prNum) throw new GithubError("No pull request is recorded for this merge.", "other");
+      const pr = await readPr(repoPath, state.repo, prNum);
+      if (pr.state === "MERGED") {
+        if (info.state === "pending") {
+          this.stopActing(orderId, `PR #${prNum} was merged on GitHub by hand before Projects merged it (merge commit ${(pr.mergeCommit ?? pr.head).slice(0, 12)}). Projects stopped acting and recorded the truth.`, { state: "merged", pr: this.toPr(pr) }, briefVersion);
+          return;
+        }
+        const message = `PR #${prNum} is already merged on GitHub (merge commit ${(pr.mergeCommit ?? pr.head).slice(0, 12)}). Projects did not merge it again.`;
+        const saved = this.txSave(orderId, { briefVersion, status: "done", attempt }, (cur) => ({ ...cur, state: "merged", pr: this.toPr(pr), retry: undefined, message }));
+        this.host.saveMerge(orderId, { ...info, state: "merged", commit: pr.mergeCommit ?? info.commit, target: state.base, briefVersion, mergedAt: Date.now(), message });
+        if (saved.saved) this.host.finishMergeOutcome(orderId, { kind: "merged", target: state.base ?? pr.base, commit: pr.mergeCommit ?? info.commit ?? pr.head, already: true, message });
+        return;
+      }
+      if (pr.state === "CLOSED") {
+        this.stopActing(orderId, `PR #${prNum} was closed by hand before it could be merged. Projects stopped acting and merged nothing.`, { state: "closed", pr: this.toPr(pr) }, briefVersion);
+        return;
+      }
+      if (pr.state !== "OPEN") return this.stopActing(orderId, `PR #${prNum} is ${pr.state || "not open"}; Projects stopped acting.`, { state: "hand-changed", pr: this.toPr(pr) }, briefVersion);
+      const commit = info.commit ?? "";
+      if (pr.head !== commit) return this.stopActing(orderId, `PR #${prNum} head is ${pr.head.slice(0, 12)}; someone pushed to it after the approved commit ${commit.slice(0, 12)}. Projects stopped acting.`, { state: "hand-changed", pr: this.toPr(pr) }, briefVersion);
+      if (state.base && pr.base !== state.base) return this.stopActing(orderId, `PR #${prNum} base changed to ${pr.base}, not ${state.base}. Projects stopped acting.`, { state: "hand-changed", pr: this.toPr(pr) }, briefVersion);
+      // Fresh CI truth before merging.
+      const check = await this.checkState(order, state, prNum);
+      if (check.status === "failed") {
+        const saved = this.txSave(orderId, { briefVersion, status: "done", attempt }, (cur) => ({ ...cur, ci: { ...(cur.ci ?? { commit, status: "failed" }), commit, status: "failed", detail: check.detail }, retry: undefined }));
+        if (!saved.saved) return;
+        this.host.reworkForGithub(orderId, briefVersion, commit, `GitHub checks failed on ${commit}: ${check.detail}`, "ci");
+        return;
+      }
+      if (check.status !== "passed") {
+        const polls = Number(state.ci?.polls ?? 0) + 1;
+        const wait = Math.min(this.timings.githubPollMaxMs, this.timings.githubPollMs * 2 ** Math.min(polls - 1, 10));
+        this.txSave(orderId, { briefVersion, status: "done", attempt }, (cur) => ({ ...cur, ci: { commit, status: "waiting", detail: check.detail, polls, nextAt: Date.now() + wait } }));
+        this.schedule(orderId, wait);
+        return;
+      }
+      if (pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY") {
+        this.host.reworkForGithub(orderId, briefVersion, commit, `The base branch ${state.base} moved and PR #${prNum} now has conflicts. Bring ${state.base} into the branch, resolve conflicts, run the check, commit and call submit_work.`, "target");
+        return;
+      }
+      if (pr.mergeStateStatus === "BEHIND") {
+        const strict = state.base ? await branchRequiresUpToDate(repoPath, state.repo, state.base) : false;
+        if (strict) {
+          this.host.reworkForGithub(orderId, briefVersion, commit, `GitHub requires PR #${prNum} to be up to date with ${state.base}. Bring ${state.base} into the branch, resolve conflicts, run the check, commit and call submit_work.`, "target");
+          return;
+        }
+      }
+      if (pr.mergeable === "UNKNOWN") {
+        this.schedule(orderId, this.timings.githubPollMs);
+        return;
+      }
+      const began = this.beginAction(orderId, briefVersion, "done");
+      if (!began) return;
+      attempt = began.attempt;
+      let proceeded = false;
+      this.store.tx(() => {
+        const latest = this.host.readOrder(orderId);
+        const curState = this.state(latest);
+        const curInfo = this.host.mergeInfo(latest);
+        if (Number(latest.brief_version) !== briefVersion || latest.status !== "done" || !curInfo || !["pending", "merging"].includes(curInfo.state)) return;
+        if (!curState || Number(curState.attempt ?? 0) !== attempt) return;
+        this.host.saveMerge(orderId, { ...curInfo, state: "merging", commit, target: state!.base, briefVersion, consent: true });
+        proceeded = true;
+      });
+      if (!proceeded) return;
+      const method = (this.host.workflow(order).mergeMethod === "merge" ? "merge" : this.host.workflow(order).mergeMethod === "rebase" ? "rebase" : "squash") as "squash" | "merge" | "rebase";
+      const result = await mergePr(repoPath, state.repo, prNum, commit, method);
+      // Look at what is true now, whatever gh said.
+      const after = await readPr(repoPath, state.repo, prNum);
+      if (after.state === "MERGED") {
+        const mergedCommit = after.mergeCommit ?? commit;
+        const message = `Merged PR #${prNum} through GitHub (${method}) into ${state.base} at ${mergedCommit.slice(0, 12)}. Your local ${state.base} branch was not changed; update it with: git fetch ${state.remote} && git checkout ${state.base} && git merge --ff-only ${state.remote}/${state.base}`;
+        const saved = this.txSave(orderId, { briefVersion, status: "done", attempt }, (cur) => ({ ...cur, state: "merged", pr: this.toPr(after), retry: undefined, message }));
+        const latestInfo = this.host.mergeInfo(this.host.readOrder(orderId)) ?? { ...info, state: "merging" as const };
+        this.host.saveMerge(orderId, { ...latestInfo, state: "merged", commit: mergedCommit, target: state.base, briefVersion, consent: true, mergedAt: Date.now(), message });
+        if (saved.saved) this.host.finishMergeOutcome(orderId, { kind: "merged", target: state.base ?? after.base, commit: mergedCommit, already: false, message });
+        return;
+      }
+      if (after.state === "CLOSED") return this.stopActing(orderId, `PR #${prNum} was closed by hand instead of merging. Projects stopped acting and merged nothing.`, { state: "closed", pr: this.toPr(after) }, briefVersion);
+      if (after.head !== commit) return this.stopActing(orderId, `PR #${prNum} head changed to ${after.head.slice(0, 12)} while merging (someone pushed). Projects stopped acting and merged nothing.`, { state: "hand-changed", pr: this.toPr(after) }, briefVersion);
+      if (after.state !== "OPEN") return this.stopActing(orderId, `PR #${prNum} is ${after.state || "not open"}; Projects stopped acting and merged nothing.`, { state: "hand-changed", pr: this.toPr(after) }, briefVersion);
+      const detail = (result.stderr || result.stdout || `exit ${String(result.code)}`).slice(0, 1200);
+      const rejected = /conflict|not up to date|out of date|behind|dirty|merge conflict/i.test(detail);
+      const branchRule = /branch protection|required status|required review|review is required|not mergeable|protected branch|changes requested|approving review/i.test(detail);
+      if (rejected) {
+        this.host.reworkForGithub(orderId, briefVersion, commit, `GitHub refused the merge of PR #${prNum}: ${detail}`, "target");
+        return;
+      }
+      if (branchRule) {
+        const message = `GitHub did not merge PR #${prNum}: ${detail}`;
+        const saved = this.txSave(orderId, { briefVersion, status: "done", attempt }, (cur) => ({ ...cur, message, retry: undefined }));
+        const latestInfo = this.host.mergeInfo(this.host.readOrder(orderId)) ?? { ...info, state: "merging" as const };
+        this.host.saveMerge(orderId, { ...latestInfo, state: "blocked", commit, target: state.base, briefVersion, message });
+        if (saved.saved) this.host.finishMergeOutcome(orderId, { kind: "blocked", message });
+        return;
+      }
+      if (this.isNetworkText(detail)) throw new GithubError(`gh pr merge failed: ${detail}`, "network");
+      throw new GithubError(`gh pr merge did not merge PR #${prNum} and it is still open: ${detail}`, "other");
+    } catch (error) {
+      await this.failAction(orderId, "merge", error, attempt, briefVersion, "done");
+    }
+  }
+  private isNetworkText(text: string): boolean {
+    return /network|dial tcp|no such host|timeout|timed out|ECONNRESET|ECONNREFUSED|ETIMEDOUT|50[234]|bad gateway|service unavailable|connection reset|connection refused|rate limit/i.test(text);
+  }
+  private truthPr(pr: GithubPrData | undefined): GithubPr | undefined { return pr ? this.toPr(pr) : undefined; }
+  private stopActing(orderId: string, message: string, truth: { state: string; pr?: GithubPr; pushedSha?: string }, briefVersion?: number): void {
+    const order = this.host.readOrder(orderId);
+    const state = this.state(order);
+    if (!state) return;
+    const brief = briefVersion ?? Number(order.brief_version);
+    const merged = truth.state === "merged";
+    const saved = this.txSave(orderId, { briefVersion: brief }, (cur) => ({
+      ...cur, state: truth.state, message, pr: truth.pr ?? cur.pr, pushedSha: truth.pushedSha ?? cur.pushedSha,
+      retry: undefined, ci: undefined, publish: undefined,
+    }));
+    if (!saved.saved) return;
+    const latest = this.host.readOrder(orderId);
+    if (state.mode === "publish") {
+      const info = this.host.mergeInfo(latest);
+      if (merged) {
+        const mergeState: MergeState = { ...(info ?? {}), state: "merged", commit: truth.pr?.mergeCommit ?? info?.commit, target: state.base, briefVersion: brief, mergedAt: Date.now(), message };
+        this.host.saveMerge(orderId, mergeState);
+      } else if (info && ["pending", "merging", "asked"].includes(info.state)) {
+        this.host.saveMerge(orderId, { ...info, state: "hand-changed", message, briefVersion: brief });
+      }
+    }
+    if (latest.status !== "done" && latest.status !== "stopped") this.host.stopForGithub(orderId, message);
+    else if (latest.status === "done") this.host.cancelDecisionsForGithub(orderId);
+    this.host.say(latest, message);
+    if (latest.status === "done") this.host.attention(latest, `${orderId}: ${message}`, "github");
+  }
+
+  // Network retry and ask ------------------------------------------------------------------------------------------------------
+  private async failAction(orderId: string, action: string, error: unknown, attempt: number, briefVersion: number, status: WorkOrderStatus): Promise<void> {
+    const order = this.host.readOrder(orderId);
+    const state = this.state(order);
+    if (!state || Number(order.brief_version) !== briefVersion) return;
+    const lastError = ((error as Error)?.message ?? String(error)).slice(0, 600);
+    const attempts = Number(state.retry?.attempts ?? 0) + 1;
+    const maxAttempts = Math.max(1, Math.round(this.timings.githubRetryAttempts));
+    if (attempts <= maxAttempts) {
+      const wait = Math.min(this.timings.githubRetryMaxMs, this.timings.githubRetryMs * 2 ** Math.min(attempts - 1, 10));
+      const saved = this.txSave(orderId, { briefVersion, status, attempt }, (cur) => ({ ...cur, retry: { action, attempts, nextAt: Date.now() + wait, lastError } }));
+      if (saved.saved) this.schedule(orderId, wait);
+      return;
+    }
+    // Out of retries: ask the user, without skipping the action or changing status for a done delivery.
+    let decisionId: string | null = null;
+    let askedOrder: Row | null = null;
+    const isMerge = order.status === "done";
+    this.store.tx(() => {
+      const latest = this.host.readOrder(orderId);
+      if (Number(latest.brief_version) !== briefVersion) return;
+      const cur = this.state(latest);
+      if (!cur) return;
+      const member = this.host.members(orderId).find((m) => m.role === "implementer") ?? this.host.members(orderId)[0];
+      if (!member) return;
+      const what = action === "publish" ? "push the branch or open the PR" : action === "merge" ? "merge the PR" : action === "comments" ? "post a review comment" : action === "ci" ? "read the CI checks" : action;
+      const question = `GitHub could not be reached to ${what} after ${attempts} tries: ${lastError}. Try again or stop ${orderId}?`;
+      decisionId = this.router.insertDecision({
+        threadId: member.thread_id, runId: null, source: "work_order", kind: "question", workOrderId: orderId, keepThreadState: isMerge,
+        question, options: [{ id: "continue", label: "Try again" }, { id: "stop", label: "Stop" }], freeform: true,
+      });
+      const next: GithubState = { ...cur, attempt: Number(cur.attempt ?? 0) + 1, retry: { action, attempts, lastError, asked: true, decisionId: decisionId! } };
+      this.store.run("UPDATE work_orders SET github_json=?, updated_at=? WHERE id=?", JSON.stringify(next), Date.now(), orderId);
+      if (isMerge) {
+        this.store.run("UPDATE work_orders SET waiting_action='github_retry', updated_at=? WHERE id=?", Date.now(), orderId);
+        this.store.emit("work_order_updated", null, { id: orderId, githubWaiting: true });
+      } else {
+        this.host.setStatus(orderId, "waiting_user", `GitHub could not be reached to ${what} after ${attempts} tries: ${lastError}`, { resumeStatus: status, waitingAction: "github_retry" });
+      }
+      askedOrder = latest;
+    });
+    if (decisionId && askedOrder) this.host.attention(this.host.readOrder(orderId), `${orderId}: GitHub could not be reached to ${action} after ${attempts} tries.`, "github");
+  }
+  /** Continue after a GitHub retry or no-checks question. Called inside DeliveryManager.onDecision. */
+  decisionContinue(orderId: string, action: string): void {
+    const order = this.host.readOrder(orderId);
+    if (action === "github_retry") {
+      const target = order.status === "waiting_user" ? (order.resume_status as WorkOrderStatus | null) : order.status as WorkOrderStatus;
+      this.store.tx(() => {
+        const latest = this.host.readOrder(orderId);
+        const cur = this.state(latest);
+        if (!cur) return;
+        const next = { ...cur, attempt: Number(cur.attempt ?? 0) + 1, retry: undefined };
+        this.store.run("UPDATE work_orders SET github_json=?, updated_at=? WHERE id=?", JSON.stringify(next), Date.now(), orderId);
+        if (latest.status === "waiting_user" && target && target !== "done") {
+          this.host.setStatus(orderId, target, "Continuing after GitHub trouble", { resumeStatus: null, waitingAction: null });
+        } else {
+          this.store.run("UPDATE work_orders SET waiting_action=NULL, updated_at=? WHERE id=?", Date.now(), orderId);
+          this.store.emit("work_order_updated", null, { id: orderId, githubWaiting: false });
+        }
+      });
+      this.kick(orderId);
+    } else if (action === "ci_no_checks") {
+      this.store.tx(() => {
+        const latest = this.host.readOrder(orderId);
+        const cur = this.state(latest);
+        if (!cur) return;
+        const next: GithubState = { ...cur, attempt: Number(cur.attempt ?? 0) + 1, retry: undefined, ci: cur.ci ? { ...cur.ci, status: "waiting", since: Date.now(), polls: 0, nextAt: undefined, detail: undefined } : undefined };
+        this.store.run("UPDATE work_orders SET github_json=?, updated_at=? WHERE id=?", JSON.stringify(next), Date.now(), orderId);
+        this.host.setStatus(orderId, "ci", "Waiting for GitHub checks again", { resumeStatus: null, waitingAction: null });
+      });
+      this.schedule(orderId, this.timings.githubPollMs);
+    }
+  }
+  /** True when a delivery or its GitHub state still needs the supervisor alive. */
+  hasActive(): boolean {
+    if (this.timers.size > 0 || this.inFlight.size > 0) return true;
+    for (const order of this.store.all("SELECT * FROM work_orders WHERE github_json IS NOT NULL AND status IN ('publishing','reviewing','ci')")) {
+      const state = this.state(order);
+      if (state && state.mode !== "read") return true;
+    }
+    return false;
+  }
+}
