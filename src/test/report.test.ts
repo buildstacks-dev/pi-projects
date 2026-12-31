@@ -208,7 +208,7 @@ test("buildReport summarizes tool activity per tool and per thread", () => {
     const thread = markdown.split("\n").find((l) => l.startsWith("| T01 ") && l.includes("| 5 | 2 |"));
     assert.match(thread!, /\| 5 \| 2 \| 40\.0% \|/);
     assert.ok(summary.some((l) => l.includes("Tools: 5 calls, 2 failed (40.0%)")), summary.join("\n"));
-    assert.ok(markdown.includes("- **Tool activity:** 5 tool calls, 2 failed (40.0%) — see section 9."));
+    assert.ok(markdown.includes("- **Tool activity:** 5 tool calls, 2 failed (40.0%), mostly tool/usage error — see section 9."));
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -299,5 +299,61 @@ test("buildReport trends failure rates by model and task kind over weeks", () =>
     assert.equal(rows.length, 2, "one row per week × model × kind bucket");
     assert.ok(rows.some((l) => l.includes("| fake/script | independent | 2 | 1 | 50.0% |")), rows.join("\n"));
     assert.ok(rows.some((l) => l.includes("| fake/other | independent | 2 | 2 | 100.0% |")), rows.join("\n"));
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("buildReport breaks cost down by task kind", () => {
+  const { store, dir, now } = seededStore();
+  try {
+    store.run(`INSERT INTO threads (id, project_id, title, brief, state, cwd, session_file, model, thinking_level, last_activity_at, created_at)
+      VALUES ('T02', 'P-test0001', 'Beta', 'brief', 'resolved', ?, 's.jsonl', 'fake/other', 'low', ?, ?)`, dir, now, now);
+    store.run(`INSERT INTO work_orders (id, project_id, title, workflow_name, workflow_json, brief, status, created_at, updated_at)
+      VALUES ('D01', 'P-test0001', 'Delivery', 'build', '{}', 'brief', 'done', ?, ?)`, now, now);
+    store.run(`INSERT INTO work_order_members (work_order_id, thread_id, role) VALUES ('D01', 'T02', 'implementer')`);
+    store.run(`INSERT INTO runs (id, thread_id, generation, status, started_at, ended_at, tokens_in, tokens_out, cost_usd, model)
+      VALUES ('R0003', 'T02', 1, 'settled', ?, ?, 5000, 500, 1.50, 'fake/other')`, now - 1000, now);
+    const { markdown } = buildReport(store);
+    assert.match(markdown, /### Cost by task kind/);
+    const work = markdown.split("\n").find((l) => l.startsWith("| work |"));
+    assert.match(work!, /\| 1 \| 5\.0k \| 500 \| \$1\.50 \|/);
+    const independent = markdown.split("\n").find((l) => l.startsWith("| independent |"));
+    assert.match(independent!, /\| 2 \| 2\.0k \| 200 \| \$0\.15 \|/, "the seeded T01 runs stay independent");
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("buildReport stays correct and fast on a large project", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "pi-report-large-"));
+  const store = new Store(path.join(dir, "project.sqlite"), "P-test0001");
+  try {
+    store.createProject({ name: "Large", workspaceRoot: dir, sessionFile: null, model: "fake/script", thinking: "low" });
+    const now = Date.now();
+    const payload = (ok: boolean) => JSON.stringify({ tool: "bash", callId: "c", durationMs: 50, ok, bytes: 100, ...(ok ? {} : { errorKind: "command_error", cmdHash: "aaaabbbbccccdddd" }) });
+    store.tx(() => {
+      store.run(`INSERT INTO work_orders (id, project_id, title, workflow_name, workflow_json, brief, status, created_at, updated_at)
+        VALUES ('D01', 'P-test0001', 'Delivery', 'build', '{}', 'brief', 'done', ?, ?)`, now, now);
+      for (let t = 1; t <= 500; t++) {
+        const threadId = `T${t}`;
+        store.run(`INSERT INTO threads (id, project_id, title, brief, state, cwd, session_file, last_activity_at, created_at, resolved_at)
+          VALUES (?, 'P-test0001', ?, 'brief', 'resolved', ?, 's.jsonl', ?, ?, ?)`, threadId, `Thread ${t}`, dir, now, now, now);
+        if (t === 1) store.run(`INSERT INTO work_order_members (work_order_id, thread_id, role) VALUES ('D01', ?, 'implementer')`, threadId);
+        for (let r = 1; r <= 4; r++)
+          store.run(`INSERT INTO runs (id, thread_id, generation, status, started_at, ended_at, tokens_in, tokens_out, cache_read, cost_usd, model)
+            VALUES (?, ?, ?, 'settled', ?, ?, 1000, 100, 9000, 0.05, 'fake/script')`, `R${t}_${r}`, threadId, r, now - 2000, now - 1000);
+        for (let c = 1; c <= 20; c++)
+          store.run(`INSERT INTO events (project_id, thread_id, run_id, type, payload_json, created_at) VALUES ('P-test0001', ?, ?, 'tool_call', ?, ?)`,
+            threadId, `R${t}_1`, payload(c % 5 !== 0), now - c);
+      }
+    });
+    const started = Date.now();
+    const { markdown, summary } = buildReport(store);
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 10_000, `the report took ${elapsed}ms on 500 threads, 2000 runs and 10000 tool calls`);
+    assert.match(markdown, /500 threads/);
+    assert.match(markdown, /10000 tool calls, 2000 failed \(20\.0%\)/);
+    assert.match(markdown, /\| bash \| 10000 \| 2000 \| 20\.0% \|/);
+    assert.match(markdown, /### Repeated failing commands \(rabbit holes\)/);
+    assert.match(markdown, /### Cost by task kind/);
+    assert.match(markdown, /\| work \| 4 \| 4\.0k \| 400 \| \$0\.20 \|/);
+    assert.ok(summary.length >= 1);
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });

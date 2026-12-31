@@ -223,10 +223,10 @@ export default function workerBridge(pi: ExtensionAPI): void {
   });
   tool({
     name: "close_decision", label: "Close question", op: "worker_close_decision", channel: true,
-    description: "Record that the user's direct reply settled your open question. Leave the question open if the user only asked something back.",
+    description: "Record that the user's direct reply settled your open question. Use outcome=\"approved\" only when the user's cited message plainly says yes; for anything else use \"answered\" with what they said. Leave the question open if the user only asked something back.",
     parameters: Type.Object({
       decisionId: Type.String(), userMessageId: Type.String({ description: "The user's message that contains the answer" }),
-      outcome: StringEnum(["approved", "declined", "answered", "withdrawn"] as const), answer: Type.String({ maxLength: 1000 }),
+      outcome: StringEnum(["approved", "declined", "answered", "withdrawn"] as const), answer: Type.String({ maxLength: 4000, description: "What the user said or what was decided; longer text is shortened" }),
     }),
     say: (r) => (r.worktree ? `${r.decisionId} closed. The user's choice is carried out as soon as you stop, so stop now.` : `${r.decisionId} closed as ${r.outcome}.`),
   });
@@ -245,7 +245,7 @@ export default function workerBridge(pi: ExtensionAPI): void {
   if (!deliveryRole) tool({
     name: "resolve_self", label: "Resolve", op: "worker_resolve", channel: true, terminate: true,
     description: "Mark this thread resolved once the work and its checks are complete. Ends your turn.",
-    parameters: Type.Object({ summary: Type.String({ maxLength: 400 }) }),
+    parameters: Type.Object({ summary: Type.String({ maxLength: 4000, description: "One short paragraph; longer text is shortened" }) }),
     say: (r) => (r.decisionId ? `The user is being asked whether to merge, keep or discard the branch (${r.decisionId}). Stop here.` : "Thread resolved."),
   });
   if (deliveryRole === "implementer") tool({
@@ -282,7 +282,7 @@ export default function workerBridge(pi: ExtensionAPI): void {
     name: "publish_artifact", label: "Publish file", op: "worker_publish_artifact",
     description: "Share a file with the user in the project's Context. Publishing the same path again adds a version.",
     parameters: Type.Object({
-      path: Type.String({ description: "Absolute or workspace-relative file path" }), title: Type.String({ maxLength: 80 }),
+      path: Type.String({ description: "Absolute or workspace-relative file path" }), title: Type.String({ maxLength: 300, description: "Short label; longer text is shortened to 80 characters" }),
       pinToProject: Type.Optional(Type.Boolean({ default: false })),
     }),
     say: (r) => `Published as ${r.id}, version ${r.version}.`,

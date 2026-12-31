@@ -16,7 +16,7 @@ import { allowedRoots, type Core, DEFAULT_TIMINGS, threadRoots, type Timings } f
 import { JobManager } from "./jobs.js";
 import { type DeliveryPrecheck, DeliveryManager } from "./deliver.js";
 import { listMemory, readMemoryIndex, retireMemory, updateMemory } from "./memory.js";
-import { LEVELS, modelName, Router, text } from "./router.js";
+import { LEVELS, modelName, Router, shortened, text } from "./router.js";
 import { type ModelEntry, outsideAgentFor, parseLearnedApis, parseModelCatalog, parseModelCost, piDefaultFromSettings } from "./outside.js";
 import { Scheduler } from "./scheduler.js";
 import { UpdateWatch } from "./update-watch.js";
@@ -731,9 +731,9 @@ export class Daemon {
       case "worker_publish_artifact": {
         const thread = store.threadRow(threadId)!;
         const file = checkedPath(text(b.path, "path", 4096), thread.cwd, threadRoots(store, thread));
-        return stageArtifact(store, this.paths.objects, { file, title: text(b.title, "title", 80), producer: "worker", threadId, pinned: !!b.pinToProject });
+        return stageArtifact(store, this.paths.objects, { file, title: shortened(b.title, "title", 80), producer: "worker", threadId, pinned: !!b.pinToProject });
       }
-      case "worker_resolve": act(); return this.resolve(store.threadRow(threadId)!, true, text(b.summary, "summary", 400), "worker", git.work);
+      case "worker_resolve": act(); return this.resolve(store.threadRow(threadId)!, true, shortened(b.summary, "summary", 400), "worker", git.work);
       case "worker_submit_work": act(); return this.deliver.submitWork(threadId, b, git.workOrderFacts);
       case "worker_submit_review": act(); return this.deliver.submitReview(threadId, b, git.workOrderFacts);
       case "worker_update_memory": return this.memory(b, threadId);
