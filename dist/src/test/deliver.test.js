@@ -1,0 +1,1011 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { describe, test } from "node:test";
+import { ensureProjectDirs, projectPaths } from "../config/paths.js";
+import { Store } from "../db/store.js";
+import { coordinator, register, sleep, until, world } from "./helpers.js";
+const done = { text: "ok" };
+const call = (name, args) => ({ tools: [{ name, args }] });
+const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+const q = (value) => `'${value.replace(/'/g, `'\\''`)}'`;
+function repo(dir) {
+    git(dir, "init", "-q", "-b", "main");
+    git(dir, "config", "user.name", "Test");
+    git(dir, "config", "user.email", "test@example.com");
+    writeFileSync(path.join(dir, "a.txt"), "one\n");
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "start");
+}
+function workflow(dir, name, def, prompts = {}) {
+    const folder = path.join(dir, "deliver", "workflows", name);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(path.join(folder, "workflow.json"), JSON.stringify(def, null, 2));
+    for (const [file, text] of Object.entries(prompts))
+        writeFileSync(path.join(folder, file), text);
+}
+const role = (ask) => {
+    const m = /You are the (implementer|reviewer) for delivery/.exec(ask.system);
+    return m ? m[1] : null;
+};
+const phaseOf = (ask) => /Your phase is "([^"]+)"/.exec(ask.system)?.[1] ?? "";
+const outputOf = (ask) => /Work in your own branch/.test(ask.system) ? "commit" : "files";
+const sha = (ask) => [...ask.all.matchAll(/HEAD_SHA=([0-9a-f]{40})/g)].map((m) => m[1]).at(-1);
+const outputDirOf = (ask) => {
+    const matches = [...ask.all.matchAll(/Put the (?:updated )?result here: ([^\n]+?)(?: on branch |\n|$)|Result location: ([^\n]+)/g)];
+    const last = matches.at(-1);
+    return (last?.[1] ?? last?.[2] ?? "").trim();
+};
+const findingsOf = (ask) => [...new Set([...ask.all.matchAll(/P\d+R\d+-[A-Z]\d+/g)].map((m) => m[0]))];
+function scripted(options = {}) {
+    const commandFor = (ask, phase, fixing) => {
+        if (outputOf(ask) === "commit") {
+            return `printf '%s\\n' "$RANDOM$RANDOM" > a.txt && git add a.txt && git commit -qm "${fixing ? "fix" : "change"}" && echo HEAD_SHA=$(git rev-parse HEAD)`;
+        }
+        const dir = outputDirOf(ask);
+        if (options.write)
+            return options.write(ask, phase, dir);
+        const name = phase.toLowerCase().includes("plan") ? "plan.md" : phase.toLowerCase().includes("report") ? "report.md" : "out.txt";
+        return `mkdir -p ${q(dir)} && printf '%s\\n' ${q(`${phase} ${fixing ? "fixed" : "v1"}`)} > ${q(path.join(dir, name))}`;
+    };
+    return async (ask) => {
+        const r = role(ask);
+        if (!r)
+            return done;
+        const phase = phaseOf(ask);
+        if (options.delay)
+            await sleep(options.delay(ask));
+        if (r === "implementer") {
+            if (ask.lastRole === "tool") {
+                const fixing = ask.all.includes("<delivery-reviews");
+                const answers = fixing ? findingsOf(ask).map((finding) => ({ finding, answer: "fixed", detail: "fixed and covered" })) : undefined;
+                const commit = outputOf(ask) === "commit" ? sha(ask) : undefined;
+                return call("submit_work", { ...(commit ? { commit } : {}), summary: `${phase} done`, answers });
+            }
+            if (ask.last.includes("<phase-task") || ask.last.includes("<delivery-check") || ask.last.includes("<delivery-reviews")
+                || ask.last.includes("kind=\"continue\"") || ask.last.includes("kind=\"retry\"") || ask.last.includes("<delivery-reminder"))
+                return call("bash", { command: commandFor(ask, phase, ask.last.includes("<delivery-check") || ask.last.includes("<delivery-reviews")) });
+            return done;
+        }
+        if (ask.lastRole === "tool")
+            return done;
+        if (ask.last.includes("<review-request")) {
+            const round = Number(/round="(\d+)"/.exec(ask.last)?.[1] ?? "1");
+            const version = /version="([^"]+)"/.exec(ask.last)[1];
+            const verdict = options.verdict?.(ask, round, phase) ?? "approved";
+            options.onReview?.(ask);
+            const findings = verdict === "changes_needed" ? [{ blocking: true, title: "Wrong value", what: "The result has the wrong value", steps: "read it", expected: "fixed", where: "out.txt", criterion: "1" }] : [];
+            return call("submit_review", { version, verdict, findings });
+        }
+        return done;
+    };
+}
+async function answerDecision(w, decisionId, text, outcome = "answered") {
+    const userMessageId = await w.ask(text);
+    return w.client.request("answer_decision", { decisionId, userMessageId, outcome, answer: text });
+}
+async function start(w, extra = {}, message = "Please do the work") {
+    const cited = await w.ask(message);
+    return w.client.request("deliver", { title: "Test delivery", brief: "Do the work in the brief", citedMessageIds: [cited], ...extra });
+}
+async function crashAndReconnect(w) {
+    const pid = w.supervisorPid();
+    assert.ok(pid, "there is a supervisor to crash");
+    process.kill(pid, "SIGKILL");
+    await until("crashed supervisor gone", () => { try {
+        process.kill(pid, 0);
+        return false;
+    }
+    catch {
+        return true;
+    } }, 5000);
+    await w.reconnect();
+}
+describe("deliver workflows", { concurrency: 4 }, () => {
+    test("built-in build workflow runs start to finish with no coordinator turn", async () => {
+        const w = await world(scripted(), { setup: (x) => { repo(x.workspace); } });
+        try {
+            const started = await start(w, { workflow: "build" });
+            assert.equal(started.workOrderId, "D01");
+            assert.deepEqual(started.phases, ["Build", "Review"]);
+            await until("done", async () => (await w.snapshot()).workOrders?.[0]?.status === "done", 25_000);
+            const snap = await w.snapshot();
+            const order = snap.workOrders[0];
+            assert.equal(order.status, "done");
+            assert.equal(order.workflowName, "build");
+            assert.equal(order.reviewsIn, 1);
+            assert.equal(snap.threads.every((t) => t.state === "resolved"), true);
+            assert.equal(snap.artifacts.some((a) => /D01 final report/.test(a.title)), true);
+            assert.equal(snap.artifacts.some((a) => /Review review/.test(a.title)), true);
+            assert.equal(w.asks.filter((a) => role(a) === null).length, 0);
+            assert.ok(order.branches.length === 1 && /^deliver\/d01-p0/.test(order.branches[0]));
+            assert.equal(git(w.workspace, "branch", "--format=%(refname:short)").split("\n").some((b) => b === order.branches[0]), true, "local branch is kept");
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("data-report workflow runs in a folder without Git, with two reviewers and askBeforeNext", async () => {
+        const phases = [
+            { name: "Process data", type: "work", description: "Clean and combine raw files", instructions: "process.md", output: "files" },
+            { name: "Review data", type: "review", description: "Check totals, gaps and outliers", instructions: "review-data.md", reviewers: 2, rounds: 3 },
+            { name: "Executive report", type: "work", description: "Two pages for executives", instructions: "report.md", output: "files", askBeforeNext: true },
+        ];
+        const w = await world(scripted(), {
+            setup: (x) => {
+                writeFileSync(path.join(x.workspace, "raw.csv"), "a,b\n1,2\n");
+                workflow(x.projectDir, "data-report", { description: "Process a data set, review it, then write an executive report", phases }, { "process.md": "Clean the raw files into out.txt", "review-data.md": "Check the processed output", "report.md": "Write report.md for executives" });
+            },
+        });
+        try {
+            await start(w, { workflow: "data-report" });
+            await until("waiting after last phase", async () => {
+                const snap = await w.snapshot();
+                return snap.workOrders?.[0]?.status === "waiting_user" && snap.decisions.length === 1;
+            }, 30_000);
+            const snap = await w.snapshot();
+            const order = snap.workOrders[0];
+            assert.equal(order.phaseName, "Executive report");
+            assert.equal(snap.decisions[0].source, "work_order");
+            assert.match(snap.decisions[0].question, /Executive report/);
+            // 2 reviewers each approved Review data.
+            const status = await w.client.request("delivery_status", { workOrderId: "D01" });
+            assert.equal(status.reviews.filter((r) => r.verdict === "approved").length, 2);
+            assert.equal(existsSync(path.join(w.workspace, ".git")), false);
+            await answerDecision(w, snap.decisions[0].id, "Continue");
+            await until("done", async () => (await w.snapshot()).workOrders?.[0]?.status === "done", 15_000);
+            const final = await w.snapshot();
+            assert.equal(final.artifacts.some((a) => /D01 final report/.test(a.title)), true);
+            const reportFile = final.artifacts.find((a) => /D01 final report/.test(a.title)).path;
+            assert.match(readFileSync(reportFile, "utf8"), /Executive report/);
+            assert.match(readFileSync(reportFile, "utf8"), /Process data/);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("built-in plan-build waits after Plan, then builds and reviews", async () => {
+        const w = await world(scripted(), { setup: (x) => { repo(x.workspace); } });
+        try {
+            await start(w, { workflow: "plan-build" });
+            const decision = await until("the plan question", async () => (await w.snapshot()).decisions.find((d) => d.source === "work_order"), 20_000);
+            const snap = await w.snapshot();
+            assert.equal(snap.workOrders[0].phaseName, "Plan");
+            assert.equal(snap.workOrders[0].status, "waiting_user");
+            assert.equal(snap.threads.find((t) => t.id === snap.workOrders[0].implementerThreadIds[0]).state, "waiting_user");
+            await answerDecision(w, decision.id, "Continue");
+            await until("done", async () => (await w.snapshot()).workOrders?.[0]?.status === "done", 30_000);
+            const status = await w.client.request("delivery_status", { workOrderId: "D01" });
+            assert.deepEqual(status.order.phases.map((p) => p.name), ["Plan", "Build", "Review"]);
+            assert.equal(status.rounds.some((r) => r.phaseIndex === 0 && r.kind === "files"), true);
+            assert.equal(status.rounds.some((r) => r.phaseIndex === 1 && r.kind === "commit"), true);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("two reviewers: joint handover once after both arrive, then round 2 approves", async () => {
+        const second = [];
+        let w;
+        const res = await world(async (ask) => {
+            const r = role(ask);
+            if (!r)
+                return done;
+            const base = scripted({ verdict: (_a, round) => round === 1 ? "changes_needed" : "approved", delay: (a) => role(a) === "reviewer" ? (a.model === "other" ? 80 : 280) : 0 });
+            const result = await base(ask);
+            if (r === "reviewer" && ask.last.includes("<review-request") && ask.lastRole !== "tool")
+                second.push(`${ask.model}@${Date.now()}`);
+            return result;
+        }, { setup: (x) => { repo(x.workspace); } });
+        w = res;
+        try {
+            await start(w, { workflow: "build", reviewers: [{ model: "fake/other" }, { model: "fake/script" }] });
+            await until("round 2 done", async () => { const o = (await w.snapshot()).workOrders?.[0]; return o?.status === "done" && o.round === 2; }, 25_000);
+            const implementer = w.asks.filter((a) => role(a) === "implementer");
+            const handovers = implementer.filter((a) => a.last.includes("<delivery-reviews"));
+            assert.equal(handovers.length, 1, "implementer is handed all reviews once per round");
+            assert.match(handovers[0].last, /reviewer="T02"/);
+            assert.match(handovers[0].last, /reviewer="T03"/);
+            const reviewerAsks = w.asks.filter((a) => role(a) === "reviewer" && a.last.includes("<review-request"));
+            const slow = reviewerAsks.find((a) => a.model === "script" && /round="1"/.test(a.last));
+            const fast = reviewerAsks.find((a) => a.model === "other" && /round="1"/.test(a.last));
+            assert.ok(reviewerAsks.indexOf(slow) >= 0 && reviewerAsks.indexOf(fast) >= 0, "both reviewer turns happened");
+            const status = await w.client.request("delivery_status", { workOrderId: "D01" });
+            assert.equal(status.reviews.length, 4);
+            assert.equal(status.answers.length, 2);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("peer rules: reviewer to implementer is refused only while reviews are coming in and free during fixing", async () => {
+        let w;
+        const reviewerIds = [];
+        const implementerId = () => w.store((s) => s.get("SELECT thread_id FROM work_order_members WHERE work_order_id='D01' AND role='implementer'").thread_id);
+        const reviewerId = () => w.store((s) => s.get("SELECT thread_id FROM work_order_members WHERE work_order_id='D01' AND role='reviewer'").thread_id);
+        const res = await world(async (ask) => {
+            const r = role(ask);
+            if (!r)
+                return done;
+            if (r === "reviewer") {
+                if (ask.last.includes("<review-request") && /round="1"/.test(ask.last) && ask.lastRole === "user")
+                    return call("send_peer_message", { toThreadId: implementerId(), summary: "early", message: "I found something" });
+                if (ask.last.includes("<peer-message"))
+                    return call("send_peer_message", { toThreadId: implementerId(), summary: "answer", message: "During fixing this is allowed" });
+                if (ask.lastRole === "tool" && ask.last.includes("call submit_review"))
+                    return call("submit_review", { version: /version="([^"]+)"/.exec(ask.last)?.[1] ?? /version="([^"]+)"/.exec(ask.all).at(-1), verdict: "changes_needed", findings: [{ blocking: true, what: "wrong", title: "Wrong" }] });
+                if (ask.lastRole === "tool")
+                    return call("no_reply_needed", { reason: "sent peer reply" });
+                if (ask.last.includes("<review-request") && /round="2"/.test(ask.last))
+                    return call("submit_review", { version: /version="([^"]+)"/.exec(ask.last)[1], verdict: "approved" });
+                return done;
+            }
+            if (ask.last.includes("<phase-task") || ask.last.includes("<delivery-reminder") || ask.last.includes("kind=\"retry\""))
+                return call("bash", { command: "printf '%s\\n' changed > a.txt && git add a.txt && git commit -qm change && echo HEAD_SHA=$(git rev-parse HEAD)" });
+            if (ask.last.includes("<delivery-reviews"))
+                return call("send_peer_message", { toThreadId: reviewerId(), summary: "question", message: "Which value did you mean?" });
+            if (ask.lastRole === "tool" && ask.last.startsWith("Sent to"))
+                return call("bash", { command: "printf '%s\\n' fixed > a.txt && git add a.txt && git commit -qm fix && echo HEAD_SHA=$(git rev-parse HEAD)" });
+            if (ask.last.includes("<peer-message"))
+                return call("bash", { command: "printf '%s\\n' fixed > a.txt && git add a.txt && git commit -qm fix && echo HEAD_SHA=$(git rev-parse HEAD)" });
+            if (ask.lastRole === "tool" && ask.last.includes("HEAD_SHA="))
+                return call("submit_work", { commit: sha(ask), summary: "fixed", answers: findingsOf(ask).map((finding) => ({ finding, answer: "fixed", detail: "done" })) });
+            return done;
+        }, { setup: (x) => { repo(x.workspace); } });
+        w = res;
+        try {
+            await start(w, { workflow: "build" });
+            await until("done", async () => (await w.snapshot()).workOrders?.[0]?.status === "done", 20_000);
+            const all = w.asks.map((a) => a.all).join("\n");
+            assert.match(all, /call submit_review so all reviews are handed over together/);
+            assert.match(all, /During fixing this is allowed/);
+            assert.match(all, /Which value did you mean\?/);
+            const peers = w.store((s) => s.all("SELECT status FROM peer_messages"));
+            assert.equal(peers.length, 2, "the refused message was not stored; the two during fixing were");
+            assert.equal(peers.every((p) => p.status === "delivered"), true);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("per-round peer loop limit escalates to the coordinator", async () => {
+        let w;
+        let sent = 0;
+        const res = await world(async (ask) => {
+            const r = role(ask);
+            if (!r)
+                return done;
+            if (r === "implementer")
+                return scripted()(ask);
+            if (r === "reviewer") {
+                if (ask.model === "script") {
+                    await sleep(4000);
+                    return done;
+                }
+                if (ask.last.includes("<review-request"))
+                    return call("send_peer_message", { toThreadId: w.store((s) => s.get("SELECT thread_id FROM work_order_members WHERE work_order_id='D01' AND role='reviewer' AND model='fake/script'").thread_id), summary: "loop", message: `message ${++sent}` });
+                if (ask.lastRole === "tool") {
+                    if (sent < 7)
+                        return call("send_peer_message", { toThreadId: w.store((s) => s.get("SELECT thread_id FROM work_order_members WHERE work_order_id='D01' AND role='reviewer' AND model='fake/script'").thread_id), summary: "loop", message: `message ${++sent}` });
+                    return call("submit_review", { version: /version="([^"]+)"/.exec(ask.all).at(-1), verdict: "changes_needed", findings: [{ blocking: true, what: "stop here" }] });
+                }
+            }
+            return done;
+        }, { setup: (x) => { repo(x.workspace); } });
+        w = res;
+        try {
+            await start(w, { workflow: "build", reviewers: [{ model: "fake/other" }, { model: "fake/script" }] });
+            await until("escalation event", () => w.events.find((e) => e.type === "work_order_attention" && /Communication breakdown/.test(String(e.payload.reason))), 15_000);
+            await w.client.request("deliver_stop", { workOrderId: "D01" });
+            assert.equal(w.store((s) => s.all("SELECT status FROM peer_messages WHERE status='queued' OR status='delivered'").length) >= 6, true);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("guards: dirty/wrong-branch/missing commit, bad review verdict, outside model, manual resolve", async () => {
+        let w;
+        const branch = () => w.store((s) => s.get("SELECT branch FROM work_order_members WHERE work_order_id='D01' AND role='implementer'").branch);
+        let implStep = 0, revStep = 0;
+        const res = await world(async (ask) => {
+            const r = role(ask);
+            if (!r)
+                return done;
+            if (r === "implementer") {
+                const step = implStep++;
+                if (step === 0)
+                    return call("bash", { command: "echo dirty > dirty.txt" });
+                if (step === 1)
+                    return call("submit_work", { commit: "deadbeef", summary: "probe" });
+                if (step === 2)
+                    return call("bash", { command: "git add -A && git commit -qm clean && git checkout -q --detach && echo HEAD_SHA=$(git rev-parse HEAD)" });
+                if (step === 3)
+                    return call("submit_work", { commit: sha(ask), summary: "probe" });
+                if (step === 4)
+                    return call("bash", { command: `git checkout -q ${branch()} && echo HEAD_SHA=$(git rev-parse HEAD)` });
+                if (step === 5)
+                    return call("submit_work", { commit: "nosuchcommit", summary: "probe" });
+                if (step === 6)
+                    return call("submit_work", { commit: sha(ask), summary: "final" });
+                return done;
+            }
+            const version = /version="([^"]+)"/.exec(ask.all)[1];
+            const step = revStep++;
+            if (step === 0)
+                return call("submit_review", { version: "bad-version", verdict: "approved" });
+            if (step === 1)
+                return call("submit_review", { version, verdict: "approved", findings: [{ blocking: true, what: "bad" }] });
+            if (step === 2)
+                return call("submit_review", { version, verdict: "approved" });
+            return done;
+        }, { setup: (x) => { repo(x.workspace); } });
+        w = res;
+        try {
+            const outside = await w.client.request("set_model_catalog", { models: [{ model: "outside/agent", api: "outside-acp", provider: "Outside" }, { model: "fake/script", api: "openai-completions", provider: "fake" }, { model: "fake/other", api: "openai-completions", provider: "fake" }] }).catch(() => null);
+            void outside;
+            await assert.rejects(start(w, { workflow: "build", model: "outside/agent" }), /outside agent/);
+            // The rejected delivery did not use a message yet; start the real one.
+            const created = await start(w, { workflow: "build" });
+            assert.equal(created.workOrderId, "D01");
+            await until("working thread", async () => (await w.snapshot()).workOrders?.[0]?.status === "working");
+            const threadId = (await w.snapshot()).workOrders[0].implementerThreadIds[0];
+            await assert.rejects(w.client.request("resolve_task", { threadId, resolved: true, userInitiated: true }), /belongs to active delivery D01/);
+            await until("done", async () => (await w.snapshot()).workOrders?.[0]?.status === "done", 20_000);
+            const all = w.asks.map((a) => a.all).join("\n");
+            assert.match(all, /uncommitted changes/);
+            assert.match(all, /not on branch deliver\/d01/);
+            assert.match(all, /is not a commit/);
+            assert.match(all, /submit_review is for version/);
+            assert.match(all, /cannot be approved while it has blocking findings/);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("failed check goes back without using a round; flaky check warns; missing checks noted", async () => {
+        let w;
+        const res = await world(async (ask) => {
+            const r = role(ask);
+            if (!r)
+                return done;
+            if (r === "implementer") {
+                if (ask.lastRole === "tool")
+                    return call("submit_work", { summary: "attempt", ...(outputOf(ask) === "commit" ? { commit: sha(ask) } : {}) });
+                if (ask.last.includes("<phase-task") || ask.last.includes("kind=\"continue\"") || ask.last.includes("kind=\"retry\"") || ask.last.includes("<delivery-reminder"))
+                    return call("bash", { command: `d=${q(outputDirOf(ask))}; mkdir -p "$d"; printf '%s\n' initial > "$d/out.txt"` });
+                if (ask.last.includes("<delivery-check"))
+                    return call("bash", { command: `d=${q(outputDirOf(ask))}; printf '%s\n' ready > "$d/out.txt"; printf '%s\n' ready > "$d/ready.txt"` });
+                return done;
+            }
+            if (ask.last.includes("<review-request"))
+                return call("submit_review", { version: /version="([^"]+)"/.exec(ask.last)[1], verdict: "approved" });
+            return done;
+        }, { setup: (x) => {
+                const sentinel = path.join(x.projectDir, "flaky-count");
+                const phases = [
+                    { name: "Build", type: "work", description: "Write out.txt", output: "files", check: "grep -q ready out.txt && test -f ready.txt" },
+                    { name: "Review", type: "review", description: "Review it" },
+                ];
+                workflow(x.projectDir, "checked", { description: "checked", phases });
+                const flaky = [
+                    { name: "Build", type: "work", description: "Write out.txt", output: "files", check: `n=$(cat ${JSON.stringify(sentinel)} 2>/dev/null || echo 0); n=$((n+1)); echo $n > ${JSON.stringify(sentinel)}; [ $n -ge 2 ]` },
+                    { name: "Review", type: "review", description: "Review it" },
+                ];
+                workflow(x.projectDir, "flaky", { description: "flaky", phases: flaky });
+                workflow(x.projectDir, "plain", { description: "plain", phases: [
+                        { name: "Work", type: "work", description: "Write out.txt", output: "files" },
+                        { name: "Review", type: "review", description: "Review it" },
+                    ] });
+                repo(x.workspace);
+            } });
+        w = res;
+        try {
+            await start(w, { workflow: "checked" });
+            await until("first done", async () => (await w.snapshot()).workOrders?.[0]?.status === "done", 20_000);
+            const status = await w.client.request("delivery_status", { workOrderId: "D01" });
+            assert.equal(w.asks.some((a) => role(a) === "implementer" && a.last.includes("<delivery-check")), true, "failed check went back to the work thread");
+            assert.equal(status.order.round, 1, "the failed check did not spend a review round");
+            assert.equal(status.reviews.length, 1);
+            assert.equal(status.reviews[0].round, 1);
+            assert.equal(status.rounds[0].check.status, "passed");
+            await start(w, { workflow: "flaky", title: "Flaky check" });
+            await until("flaky done", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D02")?.status === "done", 20_000);
+            const flaky = await w.client.request("delivery_status", { workOrderId: "D02" });
+            assert.equal(flaky.rounds[0].check.flaky, true);
+            assert.match(w.asks.filter((a) => role(a) === "reviewer").at(-1).last, /flaky/);
+            await start(w, { workflow: "plain", title: "No checks" });
+            await until("third done", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D03")?.status === "done", 20_000);
+            const none = await w.client.request("delivery_status", { workOrderId: "D03" });
+            assert.equal(none.rounds[0].check.status, "none");
+            assert.match(none.rounds[0].check.note, /No check/);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("brief v2 invalidates earlier approvals and restarts the review round", async () => {
+        let w;
+        const res = await world(async (ask) => {
+            const r = role(ask);
+            if (!r)
+                return done;
+            const delay = role(ask) === "reviewer" ? (ask.model === "other" ? 30 : 1400) : 0;
+            if (delay)
+                await sleep(delay);
+            return scripted()(ask);
+        }, { setup: (x) => { repo(x.workspace); } });
+        w = res;
+        try {
+            await start(w, { workflow: "build", reviewers: [{ model: "fake/other" }, { model: "fake/script" }] });
+            await until("one review in", async () => {
+                const st = await w.client.request("delivery_status", { workOrderId: "D01" });
+                return st.order.status === "reviewing" && st.reviews.length === 1;
+            }, 15_000);
+            const note = await w.ask("Please also handle empty input");
+            const updated = await w.client.request("update_delivery", { workOrderId: "D01", action: "brief", brief: "Do the work and handle empty input", citedMessageIds: [note] });
+            assert.equal(updated.briefVersion, 2);
+            await until("round 2 done", async () => { const o = (await w.snapshot()).workOrders?.[0]; return o?.status === "done" && o.round === 2; }, 25_000);
+            const status = await w.client.request("delivery_status", { workOrderId: "D01" });
+            const round2 = status.reviews.filter((r) => r.round === 2);
+            assert.equal(round2.length, 2, "both reviewers reviewed the new brief version");
+            assert.ok(round2.every((r) => r.briefVersion === 2));
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("out of rounds asks one delivery question and allows two more rounds", async () => {
+        let w;
+        const phases = [
+            { name: "Build", type: "work", description: "Build files", output: "files" },
+            { name: "Review", type: "review", description: "Review it", rounds: 1 },
+        ];
+        const res = await world(async (ask) => {
+            const r = role(ask);
+            if (!r)
+                return done;
+            return scripted({ verdict: (_a, round) => round === 1 ? "changes_needed" : "approved" })(ask);
+        }, { setup: (x) => { workflow(x.projectDir, "once", { description: "once", phases }); } });
+        w = res;
+        try {
+            await start(w, { workflow: "once" });
+            const question = await until("out of rounds question", async () => (await w.snapshot()).decisions.find((d) => d.source === "work_order"), 15_000);
+            let snap = await w.snapshot();
+            assert.equal(snap.workOrders[0].status, "waiting_user");
+            assert.equal(snap.decisions.length, 1);
+            assert.match(question.question, /ran out of rounds/);
+            await answerDecision(w, question.id, "Allow 2 more rounds");
+            await until("done", async () => (await w.snapshot()).workOrders?.[0]?.status === "done", 20_000);
+            snap = await w.snapshot();
+            assert.equal(snap.decisions.length, 0);
+            const status = await w.client.request("delivery_status", { workOrderId: "D01" });
+            assert.equal(status.reviews.filter((r) => r.round === 2 && r.verdict === "approved").length, 1);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("pause keeps the result and resume continues; stop ends threads and keeps outputs", async () => {
+        let w;
+        const res = await world(async (ask) => {
+            const r = role(ask);
+            if (!r)
+                return done;
+            if (r === "reviewer" && ask.last.includes("<review-request")) {
+                await sleep(500);
+                return call("submit_review", { version: /version="([^"]+)"/.exec(ask.last)[1], verdict: "approved" });
+            }
+            return scripted()(ask);
+        }, { setup: (x) => { repo(x.workspace); } });
+        w = res;
+        try {
+            await start(w, { workflow: "build" });
+            await until("reviewing", async () => (await w.snapshot()).workOrders?.[0]?.status === "reviewing", 15_000);
+            await w.client.request("deliver_pause", { workOrderId: "D01" });
+            assert.equal((await w.snapshot()).workOrders[0].status, "paused");
+            await sleep(900); // the review that was running finishes while paused, but the delivery stays paused
+            assert.equal((await w.snapshot()).workOrders[0].status, "paused");
+            await w.client.request("deliver_resume", { workOrderId: "D01" });
+            await until("done after resume", async () => (await w.snapshot()).workOrders?.[0]?.status === "done", 15_000);
+            const branch = (await w.snapshot()).workOrders[0].branches[0];
+            // Start a second delivery and stop it during review.
+            await start(w, { workflow: "build", title: "Second" });
+            await until("second reviewing", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D02")?.status === "reviewing", 15_000);
+            const stopped = await w.client.request("deliver_stop", { workOrderId: "D02" });
+            assert.equal(stopped.status, "stopped");
+            await until("stopped threads", async () => (await w.snapshot()).threads.filter((t) => t.id.startsWith("T")).slice(-3).every((t) => ["stopped", "resolved", "idle"].includes(t.state)));
+            assert.equal(await w.client.request("deliver_resume", { workOrderId: "D02" }).then(() => false, () => true), true);
+            assert.equal(git(w.workspace, "branch", "--format=%(refname:short)").includes(branch), true);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("a workflow can start with a review phase when given a folder or commit input", async () => {
+        let w;
+        const res = await world(scripted(), {
+            setup: (x) => {
+                workflow(x.projectDir, "reviewonly", { description: "review only", phases: [{ name: "Check", type: "review", description: "Check the input", reviewers: 1, rounds: 2 }] });
+                mkdirSync(path.join(x.workspace, "raw"), { recursive: true });
+                writeFileSync(path.join(x.workspace, "raw", "data.txt"), "raw data\n");
+                repo(x.workspace);
+            },
+        });
+        w = res;
+        try {
+            const cited = await w.ask("Review raw folder");
+            await assert.rejects(w.client.request("deliver", { workflow: "reviewonly", brief: "Review raw", citedMessageIds: [cited] }), /starts with a review phase/);
+            const started = await w.client.request("deliver", { workflow: "reviewonly", title: "Review folder", brief: "Review raw", citedMessageIds: [cited], input: "raw" });
+            assert.equal(started.workOrderId, "D01");
+            await until("folder review done", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.status === "done", 15_000);
+            assert.equal(w.asks.some((a) => role(a) === "reviewer" && a.system.includes("Work in your own copy")), true);
+            const head = git(w.workspace, "rev-parse", "HEAD");
+            const cited2 = await w.ask("Review commit");
+            const second = await w.client.request("deliver", { workflow: "reviewonly", title: "Review commit", brief: "Review commit", citedMessageIds: [cited2], input: head });
+            assert.equal(second.workOrderId, "D02");
+            await until("commit review done", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D02")?.status === "done", 15_000);
+            const status = await w.client.request("delivery_status", { workOrderId: "D02" });
+            assert.equal(status.rounds[0].kind, "commit");
+            assert.equal(status.reviews[0].verdict, "approved");
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("user workflows replace built-ins, project workflows replace user ones, and running deliveries keep their copy", async () => {
+        let w;
+        const res = await world(scripted(), {
+            setup: (x) => {
+                const userRoot = path.join(x.agentDir, "projects", "deliver", "workflows", "build");
+                mkdirSync(userRoot, { recursive: true });
+                writeFileSync(path.join(userRoot, "workflow.json"), JSON.stringify({ description: "user build", phases: [
+                        { name: "User Work", type: "work", description: "User work phase", instructions: "user-work.md", output: "files" },
+                        { name: "User Review", type: "review", description: "User review phase", instructions: "user-review.md" },
+                    ] }));
+                writeFileSync(path.join(userRoot, "user-work.md"), "USER WORK PROMPT");
+                writeFileSync(path.join(userRoot, "user-review.md"), "USER REVIEW PROMPT");
+                const changing = path.join(x.projectDir, "deliver", "workflows", "changing");
+                mkdirSync(changing, { recursive: true });
+                writeFileSync(path.join(changing, "workflow.json"), JSON.stringify({ description: "old description", phases: [
+                        { name: "Alpha", type: "work", description: "First", instructions: "a.md", output: "files", check: "sleep 0.7" },
+                        { name: "Beta", type: "work", description: "Second", instructions: "b.md", output: "files" },
+                    ] }));
+                writeFileSync(path.join(changing, "a.md"), "OLD PROMPT A");
+                writeFileSync(path.join(changing, "b.md"), "OLD PROMPT B");
+            },
+        });
+        w = res;
+        try {
+            await start(w, { workflow: "build" }, "Deliver with user workflow");
+            await until("user done", async () => (await w.snapshot()).workOrders?.[0]?.status === "done", 15_000);
+            let order = (await w.snapshot()).workOrders[0];
+            assert.deepEqual(order.phases.map((p) => p.name), ["User Work", "User Review"]);
+            assert.equal(order.workflowDescription, "user build");
+            assert.equal(w.asks.find((a) => role(a) === "implementer").system.includes("USER WORK PROMPT"), true);
+            // Project workflow with the same name wins over the user's.
+            workflow(path.join(w.agentDir, "projects", "P-test0001"), "build", { description: "project build", phases: [
+                    { name: "Project Work", type: "work", description: "Project work phase", instructions: "project-work.md", output: "files" },
+                    { name: "Project Review", type: "review", description: "Project review phase", instructions: "project-review.md" },
+                ] }, { "project-work.md": "PROJECT WORK PROMPT", "project-review.md": "PROJECT REVIEW PROMPT" });
+            const cited2 = await w.ask("Deliver with project workflow");
+            await w.client.request("deliver", { title: "Second", brief: "Do it", citedMessageIds: [cited2], workflow: "build" });
+            await until("project done", async () => (await w.snapshot()).workOrders?.filter((o) => o.status === "done").length === 2, 15_000);
+            const snap = await w.snapshot();
+            const second = snap.workOrders.find((o) => o.id === "D02");
+            assert.deepEqual(second.phases.map((p) => p.name), ["Project Work", "Project Review"]);
+            assert.equal(second.workflowDescription, "project build");
+            const latestImpl = w.asks.filter((a) => role(a) === "implementer").at(-1);
+            assert.equal(latestImpl.system.includes("PROJECT WORK PROMPT"), true);
+            assert.equal(latestImpl.system.includes("USER WORK PROMPT"), false);
+            // Editing a workflow file while D03 runs does not change its phases, prompts or copied workflow.
+            await start(w, { workflow: "changing", title: "Editing" }, "Do the changing workflow");
+            await until("phase A checking", async () => { const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D03"); return o?.status === "checking"; }, 10_000);
+            const dir = path.join(w.agentDir, "projects", "P-test0001", "deliver", "workflows", "changing");
+            writeFileSync(path.join(dir, "workflow.json"), JSON.stringify({ description: "new description", phases: [
+                    { name: "NEW ALPHA", type: "work", description: "x", instructions: "a.md", output: "files" },
+                    { name: "NEW BETA", type: "work", description: "y", instructions: "b.md", output: "files" },
+                ] }));
+            writeFileSync(path.join(dir, "b.md"), "NEW PROMPT B");
+            await until("editing done", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D03")?.status === "done", 20_000);
+            const changed = (await w.snapshot()).workOrders.find((o) => o.id === "D03");
+            assert.deepEqual(changed.phases.map((p) => p.name), ["Alpha", "Beta"]);
+            assert.equal(changed.workflowDescription, "old description");
+            const betaAsk = w.asks.filter((a) => role(a) === "implementer" && a.system.includes("Your phase is \"Beta\"")).at(-1);
+            assert.equal(betaAsk.system.includes("OLD PROMPT B"), true);
+            assert.equal(betaAsk.system.includes("NEW PROMPT B"), false);
+            const copyDir = path.join(w.agentDir, "projects", "P-test0001", "deliver", "runs", "D03", "workflow");
+            assert.equal(readFileSync(path.join(copyDir, "2-b.md"), "utf8").includes("OLD PROMPT B"), true);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("workflow config mistakes are reported all at once naming file and field", async () => {
+        const w = await world(scripted(), { setup: (x) => {
+                const bad = path.join(x.projectDir, "deliver", "workflows", "bad");
+                mkdirSync(bad, { recursive: true });
+                writeFileSync(path.join(bad, "workflow.json"), JSON.stringify({ description: 7, extra: true, phases: [
+                        { name: "A", description: "d", type: "work", output: "wrong", reviewers: 2, bogus: 1 },
+                        { name: "A", description: "", type: "review", output: "files", check: "x", rounds: 0, reviewers: [{ model: "bad", nope: 1 }] },
+                        { name: "B", description: "d", type: "review", instructions: "missing.md" },
+                    ] }));
+                const broken = path.join(x.projectDir, "deliver", "workflows", "broken");
+                mkdirSync(broken, { recursive: true });
+                writeFileSync(path.join(broken, "workflow.json"), "{ nope");
+                mkdirSync(path.join(x.projectDir, "deliver", "workflows", "empty"), { recursive: true });
+                workflow(x.projectDir, "origins", { description: "origins", phases: [
+                        { name: "Build", type: "work", description: "b", output: "files", model: "fake/other", thinkingLevel: "high" },
+                        { name: "Check", type: "review", description: "c", reviewers: [{ model: "fake/other", thinkingLevel: "low", focus: "speed" }, { model: "fake/script", thinkingLevel: "high" }], rounds: 2 },
+                    ] });
+            } });
+        try {
+            const message = await w.client.request("preview_delivery", { workflow: "bad" }).then(() => "", (e) => e.message);
+            for (const part of ["workflow.json", "unknown field \"extra\"", "description must be a string", "phases[0].output", "phases[0].bogus", "phases[0].reviewers", "phases[1].description", "phases[1].output", "phases[1].check", "phases[1].rounds", "phases[1].reviewers[0].model", "phases[1].reviewers[0].nope", "phases[2].instructions", "missing.md"])
+                assert.ok(message.includes(part), `error should mention ${part}: ${message}`);
+            const broken = await w.client.request("preview_delivery", { workflow: "broken" }).then(() => "", (e) => e.message);
+            assert.match(broken, /workflow\.json: not valid JSON/);
+            const empty = await w.client.request("preview_delivery", { workflow: "empty" }).then(() => "", (e) => e.message);
+            assert.match(empty, /workflow\.json is missing/);
+            const snap = await w.snapshot();
+            assert.ok(snap.workflows?.find((x) => x.name === "bad")?.errors?.length, "the catalog shows the mistakes");
+            assert.match(await w.client.request("preview_delivery", { workflow: "nope" }).then(() => "", (e) => e.message), /Available:/);
+            const base = await w.client.request("preview_delivery", { workflow: "origins" });
+            assert.equal(base.needsApproval, false);
+            assert.deepEqual([base.phases[0].model.value, base.phases[0].model.from, base.phases[0].thinkingLevel.value, base.phases[0].thinkingLevel.from], ["fake/other", "workflow", "high", "workflow"]);
+            assert.deepEqual([base.phases[1].reviewers, base.phases[1].reviewersFrom, base.phases[1].rounds, base.phases[1].roundsFrom], [2, "workflow", 2, "workflow"]);
+            assert.deepEqual([base.phases[1].reviewerConfigs[0].model, base.phases[1].reviewerConfigs[0].thinkingLevel, base.phases[1].reviewerConfigs[0].focus], ["fake/other", "low", "speed"]);
+            const fromUser = await w.client.request("preview_delivery", { workflow: "origins", phaseOverrides: [{ phase: "Check", reviewers: [{ model: "fake/script", thinkingLevel: "medium", focus: "from user" }], rounds: 1, source: "user" }] });
+            assert.equal(fromUser.needsApproval, false);
+            assert.deepEqual([fromUser.phases[1].reviewers, fromUser.phases[1].reviewersFrom, fromUser.phases[1].rounds, fromUser.phases[1].roundsFrom], [1, "user", 1, "user"]);
+            assert.deepEqual([fromUser.phases[1].reviewerConfigs[0].model, fromUser.phases[1].reviewerConfigs[0].modelFrom, fromUser.phases[1].reviewerConfigs[0].focus], ["fake/script", "user", "from user"]);
+            const fromCoordinator = await w.client.request("preview_delivery", { workflow: "origins", phaseOverrides: [{ phase: "Build", model: "fake/script", source: "coordinator" }] });
+            assert.equal(fromCoordinator.needsApproval, true);
+            assert.deepEqual([fromCoordinator.phases[0].model.value, fromCoordinator.phases[0].model.from], ["fake/script", "coordinator"]);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("files output refuses empty folders, links outside and oversized results, and keeps the submitted version", async () => {
+        let w;
+        const out = () => path.join(projectPaths(w.projectsRoot, w.projectId).dir, "deliver", "phase-work", "D01", "p0");
+        const outside = () => path.join(w.dir, "outside-secret.txt");
+        let step = 0;
+        const res = await world(async (ask) => {
+            const r = role(ask);
+            if (!r)
+                return done;
+            if (r === "implementer") {
+                const n = step++;
+                if (n === 0)
+                    return call("submit_work", { summary: "empty" });
+                if (n === 1)
+                    return call("bash", { command: `ln -s ${q(outside())} ${q(path.join(out(), "evil.txt"))}` });
+                if (n === 2)
+                    return call("submit_work", { summary: "link" });
+                if (n === 3)
+                    return call("bash", { command: `rm -f ${q(path.join(out(), "evil.txt"))}; dd if=/dev/zero of=${q(path.join(out(), "big.bin"))} bs=1 count=0 seek=60000000 2>/dev/null; echo tiny > ${q(path.join(out(), "small.txt"))}` });
+                if (n === 4)
+                    return call("submit_work", { summary: "big" });
+                if (n === 5)
+                    return call("bash", { command: `rm -f ${q(path.join(out(), "big.bin"))}; printf original > ${q(path.join(out(), "out.txt"))}` });
+                if (n === 6)
+                    return call("submit_work", { summary: "ok" });
+                return done;
+            }
+            if (ask.last.includes("<review-request")) {
+                await sleep(1200);
+                return call("submit_review", { version: /version="([^"]+)"/.exec(ask.last)[1], verdict: "approved" });
+            }
+            return done;
+        }, { setup: (x) => {
+                writeFileSync(path.join(x.workspace, "..", "outside-secret.txt"), "secret");
+                workflow(x.projectDir, "filesonly", { description: "files", phases: [
+                        { name: "Make", type: "work", description: "Make files", output: "files" },
+                        { name: "Review", type: "review", description: "Review files" },
+                    ] });
+            } });
+        w = res;
+        try {
+            await start(w, { workflow: "filesonly" });
+            await until("reviewing the submitted files", async () => (await w.snapshot()).workOrders?.[0]?.status === "reviewing", 20_000);
+            const all = w.asks.map((a) => a.all).join("\n");
+            assert.match(all, /is empty/);
+            assert.match(all, /link that leads outside/);
+            assert.match(all, /larger than 50 MiB/);
+            const status = await w.client.request("delivery_status", { workOrderId: "D01" });
+            const version = status.rounds[0].version;
+            // Mutate the working folder while the reviewer is still reviewing: neither the snapshot nor the reviewer's copy changes.
+            writeFileSync(path.join(out(), "out.txt"), "mutated after submit");
+            writeFileSync(path.join(out(), "added.txt"), "added later");
+            const snapshot = path.join(projectPaths(w.projectsRoot, w.projectId).dir, "deliver", "outputs", "D01", "p0", version.replace(/[^a-zA-Z0-9._-]+/g, "-"));
+            assert.equal(readFileSync(path.join(snapshot, "out.txt"), "utf8"), "original");
+            assert.equal(existsSync(path.join(snapshot, "added.txt")), false);
+            const reviewer = status.members.find((m) => m.role === "reviewer");
+            assert.equal(readFileSync(path.join(reviewer.worktreePath, "out.txt"), "utf8"), "original");
+            assert.equal(existsSync(path.join(reviewer.worktreePath, "added.txt")), false);
+            await until("done", async () => (await w.snapshot()).workOrders?.[0]?.status === "done", 20_000);
+            const doneStatus = await w.client.request("delivery_status", { workOrderId: "D01" });
+            assert.equal(doneStatus.reviews[0].version, version);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("restart during working in a second phase, checking, reviewing, waiting and paused all recover", async () => {
+        let w;
+        const res = await world(scripted({
+            delay: (ask) => role(ask) === "implementer" && phaseOf(ask) === "Second" ? 1200 : 0,
+        }), {
+            setup: (x) => {
+                workflow(x.projectDir, "two", { description: "two work phases", phases: [
+                        { name: "First", type: "work", description: "First", output: "files" },
+                        { name: "Second", type: "work", description: "Second", output: "files" },
+                    ] });
+                workflow(x.projectDir, "slowcheck", { description: "slow check", phases: [
+                        { name: "Build", type: "work", description: "Build", output: "files", check: "sleep 0.9; test -f out.txt" },
+                        { name: "Review", type: "review", description: "Review" },
+                    ] });
+                repo(x.workspace);
+            },
+        });
+        w = res;
+        try {
+            // Working in a second phase.
+            await start(w, { workflow: "two", title: "Two phases" }, "Run two");
+            await until("second phase working", async () => {
+                const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
+                return o?.phaseIndex === 1 && o.status === "working" && w.asks.some((a) => role(a) === "implementer" && phaseOf(a) === "Second");
+            }, 10_000);
+            await crashAndReconnect(w);
+            await until("two done", async () => (await w.snapshot()).workOrders?.find((x) => x.id === "D01")?.status === "done", 20_000);
+            const two = await w.client.request("delivery_status", { workOrderId: "D01" });
+            assert.equal(two.rounds.length, 2);
+            assert.equal(w.asks.some((a) => role(a) === "implementer" && a.last.includes("kind=\"continue\"")), true);
+            // Checking.
+            await start(w, { workflow: "slowcheck", title: "Slow check" }, "Run slow");
+            await until("checking", async () => (await w.snapshot()).workOrders?.find((x) => x.id === "D02")?.status === "checking", 10_000);
+            await crashAndReconnect(w);
+            await until("slowcheck done", async () => (await w.snapshot()).workOrders?.find((x) => x.id === "D02")?.status === "done", 20_000);
+            const checked = await w.client.request("delivery_status", { workOrderId: "D02" });
+            assert.equal(checked.rounds[0].check.status, "passed");
+            // Reviewing mid-round with two reviewers; the one already in is not asked twice.
+            const twoRev = scripted({ verdict: () => "approved", delay: (ask) => role(ask) === "reviewer" && ask.model === "script" ? 1000 : 0 });
+            let w2;
+            const res2 = await world(twoRev, { setup: (x) => { repo(x.workspace); } });
+            w2 = res2;
+            try {
+                await start(w2, { workflow: "build", reviewers: [{ model: "fake/other" }, { model: "fake/script" }] }, "Review two");
+                await until("one review in", async () => {
+                    const o = (await w2.snapshot()).workOrders?.[0];
+                    if (o?.status !== "reviewing")
+                        return false;
+                    const st = await w2.client.request("delivery_status", { workOrderId: "D01" });
+                    return st.reviews.length === 1;
+                }, 10_000);
+                await crashAndReconnect(w2);
+                await until("review restart done", async () => (await w2.snapshot()).workOrders?.[0]?.status === "done", 20_000);
+                const st2 = await w2.client.request("delivery_status", { workOrderId: "D01" });
+                assert.equal(st2.reviews.length, 2);
+                assert.equal(st2.reviews.every((r) => r.round === 1 && r.verdict === "approved"), true);
+            }
+            finally {
+                await w2.close();
+            }
+            // Waiting for a question, then paused.
+            await start(w, { workflow: "plan-build", title: "Waiting" }, "Plan and build");
+            const waiting = await until("waiting question", async () => {
+                const snap = await w.snapshot();
+                return snap.workOrders?.find((x) => x.id === "D03")?.status === "waiting_user" ? snap.decisions.find((d) => d.source === "work_order") : undefined;
+            }, 10_000);
+            await crashAndReconnect(w);
+            const afterCrash = await w.snapshot();
+            assert.equal(afterCrash.workOrders?.find((x) => x.id === "D03")?.status, "waiting_user");
+            assert.ok(afterCrash.decisions.some((d) => d.id === waiting.id));
+            await answerDecision(w, waiting.id, "Continue");
+            await until("plan-build restarted done", async () => (await w.snapshot()).workOrders?.find((x) => x.id === "D03")?.status === "done", 20_000);
+            await start(w, { workflow: "build", title: "Paused" }, "Pause me");
+            await until("D04 reviewing", async () => (await w.snapshot()).workOrders?.find((x) => x.id === "D04")?.status === "reviewing", 10_000);
+            await w.client.request("deliver_pause", { workOrderId: "D04" });
+            await crashAndReconnect(w);
+            assert.equal((await w.snapshot()).workOrders?.find((x) => x.id === "D04")?.status, "paused");
+            await w.client.request("deliver_resume", { workOrderId: "D04" });
+            await until("D04 done", async () => (await w.snapshot()).workOrders?.find((x) => x.id === "D04")?.status === "done", 20_000);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("restart in checking, reviewing and waiting in later phases", async () => {
+        let w;
+        const res = await world(scripted({ delay: (ask) => role(ask) === "reviewer" ? 900 : 0 }), {
+            setup: (x) => {
+                workflow(x.projectDir, "later", { description: "later phases", phases: [
+                        { name: "One", type: "work", description: "One", output: "files" },
+                        { name: "Two", type: "work", description: "Two", output: "files", check: "sleep 0.8" },
+                        { name: "Check", type: "review", description: "Check", reviewers: 1, askBeforeNext: true },
+                    ] });
+            },
+        });
+        w = res;
+        try {
+            await start(w, { workflow: "later", title: "Later" }, "Run later phases");
+            await until("checking phase 2", async () => { const o = (await w.snapshot()).workOrders?.[0]; return o?.phaseIndex === 1 && o.status === "checking"; }, 10_000);
+            await crashAndReconnect(w);
+            await until("reviewing phase 3", async () => {
+                const o = (await w.snapshot()).workOrders?.[0];
+                return o?.phaseIndex === 2 && o.status === "reviewing" && w.asks.some((a) => role(a) === "reviewer" && a.last.includes("<review-request"));
+            }, 15_000);
+            await crashAndReconnect(w);
+            const question = await until("wait after later phase", async () => {
+                const snap = await w.snapshot();
+                return snap.workOrders?.[0]?.status === "waiting_user" ? snap.decisions.find((d) => d.source === "work_order") : undefined;
+            }, 15_000);
+            assert.equal((await w.snapshot()).workOrders[0].phaseName, "Check");
+            await crashAndReconnect(w);
+            assert.equal((await w.snapshot()).workOrders?.[0]?.status, "waiting_user");
+            await answerDecision(w, question.id, "Continue");
+            await until("later done", async () => (await w.snapshot()).workOrders?.[0]?.status === "done", 15_000);
+            const status = await w.client.request("delivery_status", { workOrderId: "D01" });
+            assert.equal(status.order.phases.length, 3);
+            assert.equal(status.rounds.filter((r) => r.phaseIndex === 1).length >= 1, true);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("a pre-v4 project database opens and gains the delivery tables without losing data", async () => {
+        const dir = mkdtempSync(path.join(tmpdir(), "pi-projects-olddb-"));
+        try {
+            const paths = projectPaths(path.join(dir, "projects"), "P-old00001");
+            ensureProjectDirs(paths);
+            const seed = new Store(paths.db, "P-old00001");
+            seed.createProject({ name: "Old", workspaceRoot: path.join(dir, "work"), sessionFile: null, model: "fake/script", thinking: "low" });
+            seed.close();
+            const old = new DatabaseSync(paths.db);
+            for (const table of ["work_orders", "work_order_members", "work_order_rounds", "work_order_reviews", "work_order_answers"])
+                old.exec(`DROP TABLE ${table}`);
+            old.exec("ALTER TABLE decisions DROP COLUMN work_order_id");
+            old.exec("UPDATE schema_migrations SET version=3");
+            old.prepare("INSERT INTO threads (id,project_id,title,brief,state,cwd,session_file,thinking_level,last_activity_at,created_at) VALUES ('T01',?,?,?,?,?,?,?,?,?)")
+                .run("P-old00001", "Old thread", "old brief", "idle", paths.dir, path.join(paths.sessions, "T01.jsonl"), "low", 1, 1);
+            old.close();
+            const reopened = new Store(paths.db, "P-old00001");
+            try {
+                assert.equal(reopened.projectRow().name, "Old");
+                assert.equal(reopened.threadRow("T01").title, "Old thread");
+                assert.ok(reopened.get("SELECT 1 AS x FROM work_orders LIMIT 1") === undefined);
+                reopened.run("UPDATE decisions SET work_order_id=NULL WHERE 1=0");
+                assert.equal(Number(reopened.get("SELECT MAX(version) AS version FROM schema_migrations").version), 4);
+            }
+            finally {
+                reopened.close();
+            }
+        }
+        finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+    test("commands, start card, coordinator tool approval and workflow mistakes", async () => {
+        const tag = (text) => /\[(M\d+)[^\]]*\]\s*$/.exec(text)?.[1];
+        const isCoordinator = (a) => !role(a) && a.system.includes("You coordinate a Pi project");
+        let w;
+        const card = (request) => request.method === "select" && Array.isArray(request.options) && request.options.includes("Start now");
+        let cardMode = "auto";
+        const coordinatorScript = async (ask) => {
+            if (!ask.system.includes("You coordinate a Pi project")) {
+                if (role(ask))
+                    return scripted()(ask);
+                if (ask.lastRole === "tool")
+                    return { text: "Done." };
+                return call("no_reply_needed", { reason: "plan thread done" });
+            }
+            if (ask.lastRole === "tool")
+                return { text: "Done." };
+            if (ask.last.includes("use coordinator choices"))
+                return call("deliver", { workflow: "plain", brief: "Build with chosen model", citedMessageIds: [tag(ask.last)], phaseOverrides: [{ phase: "Work", model: "fake/other", source: "coordinator" }] });
+            if (ask.last.includes("start by timeout"))
+                return call("deliver", { workflow: "plain", brief: "Start after timeout", citedMessageIds: [tag(ask.last)] });
+            if (ask.last.includes("use broken workflow"))
+                return call("deliver", { workflow: "badcfg", brief: "Broken", citedMessageIds: [tag(ask.last)] });
+            return { text: "Hello." };
+        };
+        const res = await world(coordinatorScript, {
+            setup: (x) => {
+                repo(x.workspace);
+                const plain = [
+                    { name: "Work", type: "work", description: "Do the work", output: "files" },
+                    { name: "Review", type: "review", description: "Review it" },
+                ];
+                workflow(x.projectDir, "plain", { description: "plain files workflow", phases: plain });
+                workflow(x.projectDir, "slowplain", { description: "plain with a check", phases: [
+                        { ...plain[0], check: "sleep 0.7" },
+                        plain[1],
+                    ] });
+                const bad = path.join(x.projectDir, "deliver", "workflows", "badcfg");
+                mkdirSync(bad, { recursive: true });
+                writeFileSync(path.join(bad, "workflow.json"), JSON.stringify({ phases: [{ name: "X", description: "x", type: "work", output: "nope" }] }));
+            },
+        });
+        w = res;
+        register(w);
+        const host = await coordinator(w, {
+            env: { PI_PROJECTS_DELIVER_CONFIRM_MS: "250" },
+            ignore: (r) => card(r) && cardMode !== "auto",
+            answer: (r) => (card(r) ? "Start now" : r.method === "confirm" ? true : undefined),
+        });
+        try {
+            await host.send("/project open Test");
+            await host.send("/project deliver");
+            await until("workflow list", async () => (host.notices.join("\n") + (await host.entries("pi-projects-status")).map((e) => e.data?.text ?? "").join("\n")).includes("slowplain"));
+            const listed = host.notices.join("\n") + (await host.entries("pi-projects-status")).map((e) => e.data?.text ?? "").join("\n");
+            assert.match(listed, /Workflows/);
+            assert.match(listed, /badcfg[\s\S]*INVALID/);
+            // Pause and resume by command.
+            await host.send("/project deliver slowplain Pause me");
+            await until("D01 created", async () => (await w.snapshot()).workOrders?.find((o) => o.title === "Pause me")?.id);
+            const d1 = (await w.snapshot()).workOrders.find((o) => o.title === "Pause me").id;
+            await host.send(`/project deliver pause ${d1}`);
+            await until("paused by command", async () => (await w.snapshot()).workOrders?.find((o) => o.id === d1)?.status === "paused");
+            await host.send(`/project deliver resume ${d1}`);
+            await until("resumed by command done", async () => (await w.snapshot()).workOrders?.find((o) => o.id === d1)?.status === "done", 20_000);
+            // Stop by command.
+            await host.send("/project deliver slowplain Stop me");
+            const d2 = await until("D02 created", async () => (await w.snapshot()).workOrders?.find((o) => o.title === "Stop me")?.id);
+            await host.send(`/project deliver stop ${d2}`);
+            await until("stopped by command", async () => (await w.snapshot()).workOrders?.find((o) => o.id === d2)?.status === "stopped");
+            // T01 plan delivery by command (default build workflow).
+            const tid = await w.start("Thread plan");
+            await w.state(tid, "idle");
+            await host.send(`/project deliver ${tid}`);
+            const planOrder = await until("T01 delivery done", async () => {
+                const o = (await w.snapshot()).workOrders?.find((x) => x.source === `thread:${tid}`);
+                return o?.status === "done" ? o : undefined;
+            }, 20_000);
+            assert.equal(planOrder.workflowName, "build");
+            // Status command shows it.
+            await host.send(`/project deliver status ${planOrder.id}`);
+            await until("status text", async () => (host.notices.join("\n") + (await host.entries("pi-projects-status")).map((e) => String(e.data?.text ?? "")).join("\n")).includes("Workflow: build"));
+            // Tool deliver with a coordinator-chosen model waits for the user's own approval with no timeout.
+            const before = (await w.snapshot()).workOrders.length;
+            cardMode = "manual";
+            const turns = w.asks.filter(isCoordinator).length;
+            await host.send("use coordinator choices");
+            const asked = await until("approval card", () => host.dialogs.find((r) => card(r) && /coordinator chose/.test(r.title)), 10_000);
+            assert.match(asked.title, /Workflow\s+plain/);
+            assert.match(asked.title, /Phase 1\s+Work/);
+            assert.match(asked.title, /model fake\/other \(coordinator chose\)/);
+            assert.match(asked.title, /Waits for your own approval/);
+            await sleep(500);
+            assert.equal((await w.snapshot()).workOrders.length, before, "no timeout starts a coordinator-chosen delivery");
+            host.pi.write({ type: "extension_ui_response", id: asked.id, value: "Start now" });
+            await until("approved delivery done", async () => (await w.snapshot()).workOrders?.length === before + 1 && (await w.snapshot()).workOrders.at(-1)?.status === "done", 20_000);
+            assert.equal(w.asks.filter(isCoordinator).some((a) => /finished with a report and is idle/.test(a.all)), false, "deliveries do not wake the coordinator");
+            await until("coordinator approval turn settled", () => w.asks.filter(isCoordinator).length >= turns + 2, 5000);
+            await sleep(250);
+            // A normal delivery with no coordinator choices counts down and starts on timeout.
+            cardMode = "ignore";
+            const beforeTimeout = (await w.snapshot()).workOrders.length;
+            const turnsBeforeTimeout = w.asks.filter(isCoordinator).length;
+            await host.send("start by timeout");
+            await until("timeout started", async () => (await w.snapshot()).workOrders?.length === beforeTimeout + 1, 10_000);
+            await until("timeout coordinator turn settled", () => w.asks.filter(isCoordinator).length >= turnsBeforeTimeout + 2, 5000);
+            await sleep(250);
+            // Config mistakes are returned to the coordinator when it tries to start one.
+            cardMode = "auto";
+            await host.send("use broken workflow");
+            await until("workflow mistake shown", () => w.asks.some((a) => isCoordinator(a) && /phases\[0\]\.output/.test(a.all)), 10_000);
+            const policy = w.asks.find(isCoordinator).all;
+            assert.match(policy, /workflow\.json/);
+            assert.match(policy, /phaseOverrides/);
+            assert.match(policy, /reviewers/);
+        }
+        finally {
+            await host.close();
+            await w.close();
+        }
+    });
+});

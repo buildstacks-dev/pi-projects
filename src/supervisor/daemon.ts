@@ -14,6 +14,7 @@ import { createRepo, firstCommitProblem, inspectRepo, previewFirstCommit, type W
 import { checkedPath, stageArtifact } from "./artifacts.js";
 import { allowedRoots, type Core, DEFAULT_TIMINGS, threadRoots, type Timings } from "./core.js";
 import { JobManager } from "./jobs.js";
+import { type DeliveryPrecheck, DeliveryManager } from "./deliver.js";
 import { listMemory, readMemoryIndex, retireMemory, updateMemory } from "./memory.js";
 import { LEVELS, modelName, Router, text } from "./router.js";
 import { type ModelEntry, outsideAgentFor, parseLearnedApis, parseModelCatalog, piDefaultFromSettings } from "./outside.js";
@@ -37,18 +38,19 @@ interface Client {
 
 const COORDINATOR_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "record_chat_message", "start_task", "route_message", "reply_thread",
   "answer_decision", "decision_text", "stop_task", "retry_task", "set_thread_model", "resolve_task", "inspect_task", "list_tasks", "list_messages", "stop_job", "job_output",
-  "attach_context", "pin_artifact", "update_memory", "retire_memory", "update_progress", "open_rex_view", "close_overview", "close_viewers", "ack_events", "ack_wakes", "set_palette", "set_project", "set_model_catalog", "shutdown", "restart_now", "check_worktree", "init_repo", "finish_worktree", "write_logs"]);
+  "attach_context", "pin_artifact", "update_memory", "retire_memory", "update_progress", "open_rex_view", "close_overview", "close_viewers", "ack_events", "ack_wakes", "set_palette", "set_project", "set_model_catalog", "shutdown", "restart_now", "check_worktree", "init_repo", "finish_worktree", "write_logs",
+  "preview_delivery", "deliver", "update_delivery", "delivery_status", "deliver_pause", "deliver_resume", "deliver_stop"]);
 const WORKER_OPS = new Set(["worker_checklist", "worker_post", "worker_decision", "worker_react", "worker_list_peers", "worker_peer_send",
   "worker_publish_artifact", "worker_resolve", "worker_no_reply", "worker_close_decision", "worker_update_memory", "worker_retire_memory", "worker_start_job", "worker_list_jobs",
-  "worker_job_output", "worker_stop_job", "worker_dialog", "worker_unshowable", "worker_screen", "get_worker_context"]);
+  "worker_job_output", "worker_stop_job", "worker_dialog", "worker_unshowable", "worker_screen", "get_worker_context", "worker_submit_work", "worker_submit_review"]);
 const READ_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "inspect_task", "list_tasks", "list_messages", "job_output", "worker_list_peers",
-  "worker_list_jobs", "worker_job_output", "worker_dialog", "worker_screen", "get_worker_context", "open_rex_view", "close_overview", "close_viewers", "ack_events", "set_palette", "shutdown", "restart_now", "check_worktree", "init_repo", "write_logs"]);
+  "worker_list_jobs", "worker_job_output", "worker_dialog", "worker_screen", "get_worker_context", "open_rex_view", "close_overview", "close_viewers", "ack_events", "set_palette", "shutdown", "restart_now", "check_worktree", "init_repo", "write_logs", "preview_delivery", "delivery_status"]);
 /** What a Pi that leaves may still ask of a supervisor that is ending. */
 const PARTING_OPS = new Set(["ack_events", "close_viewers"]);
 /** What a coordinator that was away has to hear about. The rest is in the snapshot. */
-const MISSED = ["worker_update", "decision_requested", "decision_text_reply", "thread_state_changed", "thread_reopened", "thread_resolved", "worktree_finished", "peer_message"];
+const MISSED = ["worker_update", "decision_requested", "decision_text_reply", "thread_state_changed", "thread_reopened", "thread_resolved", "worktree_finished", "peer_message", "work_order_attention"];
 
-interface GitFacts { repo?: string; work?: Work | null }
+interface GitFacts { repo?: string; work?: Work | null; delivery?: DeliveryPrecheck; workOrderFacts?: any }
 
 export class Daemon {
   private readonly paths: ProjectPaths;
@@ -60,6 +62,7 @@ export class Daemon {
   private jobs!: JobManager;
   private scheduler!: Scheduler;
   private worktrees!: WorktreeManager;
+  private deliver!: DeliveryManager;
   private logs!: LogWriter;
   private rex!: RexReconciler;
   private server?: Server;
@@ -105,13 +108,22 @@ export class Daemon {
         hasDetailedViewer: (threadId) => [...this.clients].some((c) => c.detailed.has(threadId)),
         wake: () => this.scheduler?.wake(),
         held: () => this.held(),
-        prepareFolder: async (threadId) => { await this.worktrees.ready(threadId); return this.worktrees.workerEnv(threadId); },
+        prepareFolder: async (threadId) => {
+          if (this.deliver?.roleOf(threadId)) return this.deliver.workerEnv(threadId);
+          await this.worktrees.ready(threadId); return this.worktrees.workerEnv(threadId);
+        },
       };
       this.router = new Router(core);
       this.runner = new WorkerRunner(core, this.router);
       this.jobs = new JobManager(core, this.router);
       this.logs = new LogWriter(this.store, this.paths);
       this.worktrees = new WorktreeManager(core, this.router, this.runner);
+      this.deliver = new DeliveryManager(core, this.router, this.runner, this.worktrees);
+      this.deliver.outside = (model) => this.outsideFor(model);
+      this.deliver.defaultModel = (cwd) => this.defaultModel(cwd);
+      this.runner.delivery = this.deliver;
+      this.router.delivery = this.deliver;
+      this.router.workOrderChoice = (decision, outcome, answer) => this.deliver.onDecision(decision, outcome, answer);
       this.router.worktreeChoice = (threadId, answer) => this.worktrees.choose(threadId, parseAction(answer));
       this.router.outside = (cwd, model) => this.outsideFor(model ?? this.defaultModel(cwd));
       this.rex = new RexReconciler({
@@ -132,6 +144,7 @@ export class Daemon {
       throw error;
     }
     this.worktrees.resume();
+    await this.deliver.resume();
     this.scheduler.wake();
     this.idleTimer = setInterval(() => this.checkIdle(), Math.max(50, Math.min(2000, this.timings.idleExitMs / 4, this.timings.updateSettleMs / 2)));
     this.log.write(`supervisor ${VERSION} started, pid ${process.pid}`);
@@ -270,6 +283,13 @@ export class Daemon {
     } catch (error) {
       const wire = error instanceof WireError ? error : new WireError("INTERNAL_ERROR", (error as Error).message);
       if (wire.code === "INTERNAL_ERROR") this.log.write(`${op}: ${(error as Error).stack}`);
+      const escalation = wire.code === "PEER_LOOP_LIMIT" ? (wire.data as any)?.deliveryEscalation : undefined;
+      if (escalation) {
+        try {
+          const order = this.deliver.find(escalation.orderId);
+          this.store.tx(() => this.deliver.peerEscalate(order, escalation.fromId, escalation.toId));
+        } catch {}
+      }
       reply({ ok: false, error: { code: wire.code, message: wire.message, data: wire.data } });
     } finally { if (counted) this.requests--; }
   }
@@ -363,7 +383,7 @@ export class Daemon {
       decisions: store.pendingDecisions().map((d) => store.decisionView(d)),
       artifacts: store.latestArtifacts().map((a) => store.artifactView(a, this.paths.objects)),
       jobs: this.jobs.running().map((j) => store.jobView(j)), deliveries: store.deliveryViews(), memory: listMemory(this.paths),
-      pendingWakes: store.pendingWakes(), progress: store.progress(),
+      pendingWakes: store.pendingWakes(), progress: store.progress(), workOrders: this.deliver.views(), workflows: this.deliver.catalog(),
       rexAvailable: this.rex.available, coordinatorAttached: [...this.clients].some((c) => c.role === "coordinator"),
       restart: this.updates.pending ? { holding: this.runner.activeThreads(), problem: this.updates.problem } : null,
     };
@@ -382,6 +402,9 @@ export class Daemon {
   // Operations --------------------------------------------------------------------------------------------------------------------------
   /** Git takes a moment, so whatever an operation needs to know from it is read before the operation's transaction starts. */
   private async readGit(client: Client, op: string, b: Row): Promise<GitFacts> {
+    if (op === "deliver") return { delivery: await this.deliver.precheckDelivery(b) };
+    if (op === "worker_submit_work") return { workOrderFacts: await this.deliver.precheckSubmitWork(client.threadId!, b) };
+    if (op === "worker_submit_review") return { workOrderFacts: await this.deliver.precheckSubmitReview(client.threadId!, b) };
     if (op === "start_task" && b.worktree) {
       const repo = await inspectRepo(this.taskFolder(b.cwd));
       if (repo.state !== "ready") throw new WireError("NEEDS_GIT", `${repo.root} ${repo.state === "none" ? "is not a Git repository" : "has no commit yet"}, so a thread cannot get its own worktree there`);
@@ -402,6 +425,29 @@ export class Daemon {
     const role = client.role as "coordinator" | "viewer";
     switch (op) {
       case "get_snapshot": return this.snapshot();
+      case "preview_delivery": return this.deliver.preview(b);
+      case "deliver": {
+        if (role !== "coordinator") throw new WireError("BAD_REQUEST", "Only the coordinator can start a delivery");
+        if (!git.delivery) throw new WireError("INTERNAL_ERROR", "The delivery workflow was not checked");
+        return this.deliver.create(b, git.delivery);
+      }
+      case "update_delivery": {
+        if (role !== "coordinator") throw new WireError("BAD_REQUEST", "Only the coordinator can update a delivery");
+        return this.deliver.update(b);
+      }
+      case "delivery_status": return this.deliver.status(b.workOrderId);
+      case "deliver_pause": {
+        if (role !== "coordinator") throw new WireError("BAD_REQUEST", "Only the coordinator can pause a delivery");
+        return this.deliver.pause(b.workOrderId);
+      }
+      case "deliver_resume": {
+        if (role !== "coordinator") throw new WireError("BAD_REQUEST", "Only the coordinator can resume a delivery");
+        return this.deliver.resumeOrder(b.workOrderId);
+      }
+      case "deliver_stop": {
+        if (role !== "coordinator") throw new WireError("BAD_REQUEST", "Only the coordinator can stop a delivery");
+        return this.deliver.stop(b.workOrderId);
+      }
       case "get_thread": return this.detail(store.requireThread(b.threadId).id);
       case "set_stream_detail": {
         const id = store.requireThread(b.threadId).id;
@@ -450,6 +496,8 @@ export class Daemon {
       });
       case "finish_worktree": {
         const thread = store.requireThread(b.threadId);
+        const activeDelivery = this.deliver.activeOrderForThread(thread.id);
+        if (activeDelivery) throw new WireError("BAD_REQUEST", `${thread.id} belongs to active delivery ${activeDelivery.id} (${activeDelivery.stage}). Finish or stop the delivery instead.`);
         const message = router.message(b.userMessageId);
         if (message.author !== "user") throw new WireError("BAD_REQUEST", "userMessageId must be the user's own message");
         const action = parseAction(String(b.action));
@@ -509,7 +557,12 @@ export class Daemon {
           applies: again ? "now, and the thread is running again" : busy ? "from its next step" : "the next time it runs",
         };
       }
-      case "resolve_task": return this.resolve(store.requireThread(b.threadId), b.resolved !== false, b.summary ?? null, role === "viewer" || b.userInitiated === true ? "user" : "coordinator", git.work);
+      case "resolve_task": {
+        const thread = store.requireThread(b.threadId);
+        const activeDelivery = this.deliver.activeOrderForThread(thread.id);
+        if (activeDelivery) throw new WireError("BAD_REQUEST", `${thread.id} belongs to active delivery ${activeDelivery.id} (${activeDelivery.stage}). The delivery ends its threads; use /project deliver stop to end it.`);
+        return this.resolve(thread, b.resolved !== false, b.summary ?? null, role === "viewer" || b.userInitiated === true ? "user" : "coordinator", git.work);
+      }
       case "inspect_task": {
         const id = store.requireThread(b.threadId).id;
         const { timeline, ...rest } = this.detail(id, Math.min(Math.max(b.maxItems ?? 10, 1), 50));
@@ -594,6 +647,7 @@ export class Daemon {
         const running = this.jobs.running();
         if (running.length && !b.stopJobs) throw new WireError("JOBS_RUNNING", `${running.length} background job(s) are still running`, running.map((j) => ({ id: j.id, description: j.description, threadId: j.thread_id })));
         this.agreed(b.agreed);
+        this.store.tx(() => this.deliver.pauseAll("Paused by /project stop"));
         this.ending = true;
         this.scheduler.dispose();
         return Promise.all(running.map((j) => this.jobs.stop(j.id))).then(() => {
@@ -652,6 +706,8 @@ export class Daemon {
         return stageArtifact(store, this.paths.objects, { file, title: text(b.title, "title", 80), producer: "worker", threadId, pinned: !!b.pinToProject });
       }
       case "worker_resolve": act(); return this.resolve(store.threadRow(threadId)!, true, text(b.summary, "summary", 400), "worker", git.work);
+      case "worker_submit_work": act(); return this.deliver.submitWork(threadId, b, git.workOrderFacts);
+      case "worker_submit_review": act(); return this.deliver.submitReview(threadId, b, git.workOrderFacts);
       case "worker_update_memory": return this.memory(b, threadId);
       case "worker_retire_memory": return this.memory(b, threadId, true);
       case "worker_start_job":
@@ -671,7 +727,8 @@ export class Daemon {
           instructions, instructionsPath: this.paths.instructions, memoryDir: this.paths.memory,
           memoryIndex: readMemoryIndex(this.paths) ?? null,
           files: store.latestArtifacts().filter((a) => a.pinned || attached.has(a.id)).map((a) => store.artifactView(a, this.paths.objects)).map((a) => ({ id: a.id, title: a.title, path: a.path })),
-          worktree: this.worktrees.describe(threadId),
+          worktree: this.deliver.roleOf(threadId) ? "" : this.worktrees.describe(threadId),
+          delivery: this.deliver.workerContext(threadId),
           pendingDecisions: store.pendingDecisions(threadId).map((d) => ({ id: d.id, question: d.question })), project: store.project(this.paths.dir),
         };
       }
@@ -806,7 +863,7 @@ export class Daemon {
   private wanted(): boolean { return this.watched() || this.working(); }
   private watched(): boolean { return [...this.clients].some((c) => c.role !== "worker"); }
   private working(): boolean {
-    return this.jobs.running().length > 0 || this.jobs.reporting
+    return this.jobs.running().length > 0 || this.jobs.reporting || this.deliver.activeWork()
       || !!this.store.get("SELECT 1 AS x FROM threads t WHERE state='queued' AND EXISTS (SELECT 1 FROM deliveries d WHERE d.thread_id=t.id AND d.status='queued')");
   }
   private held(): boolean {
@@ -828,7 +885,7 @@ export class Daemon {
       const works = await this.updates.works(this.options.script, now);
       if (!this.closing) this.held();
       // A Pi can have ended the project meanwhile, or an extension can have started a turn by itself.
-      if (!works || this.closing || this.ending || (!now && (this.runner.activeCount() > 0 || this.worktrees.busy))) return false;
+      if (!works || this.closing || this.ending || (!now && (this.runner.activeCount() > 0 || this.worktrees.busy || this.deliver.blocksUpdate()))) return false;
       check();
       this.scheduler.dispose();
       // The reply to the user's request goes out first.
@@ -847,7 +904,7 @@ export class Daemon {
   private checkIdle(): void {
     if (this.closing) return;
     const held = this.held(); // Also while a turn runs, so that the user sees soon what the restart waits for.
-    if (this.runner.activeCount() > 0 || this.worktrees.busy) { this.idleSince = Date.now(); return; }
+    if (this.runner.activeCount() > 0 || this.worktrees.busy || this.deliver.blocksUpdate()) { this.idleSince = Date.now(); return; }
     if (held && this.updates.complete) void this.replace(false);
     if (this.wanted()) { this.idleSince = Date.now(); return; }
     if (Date.now() - this.idleSince >= this.timings.idleExitMs) void this.close("idle", true);
@@ -865,6 +922,7 @@ export class Daemon {
       const listening = new Promise<void>((resolve) => { if (this.server) this.server.close(() => resolve()); else resolve(); });
       for (const deadline = Date.now() + 1000; this.requests && Date.now() < deadline;) await new Promise((resolve) => setTimeout(resolve, 10));
       this.jobs.dispose();
+      this.deliver.dispose();
       await this.runner.shutdown();
       await this.worktrees.settled();
       // Otherwise they would start by themselves when the project is opened again. Their messages stay, for /project retry-task.

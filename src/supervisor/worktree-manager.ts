@@ -49,6 +49,8 @@ export class WorktreeManager {
     return next;
   }
   async settled(): Promise<void> { while (this.working) await this.chain; }
+  /** Runs Git work in the same serial queue as merges and worktree changes. */
+  runGit<T>(work: () => Promise<T>): Promise<T> { return this.serial(work); }
   private save(threadId: string, w: Worktree): void {
     this.store.run("UPDATE threads SET worktree_json=?, rev=rev+1 WHERE id=?", JSON.stringify(w), threadId);
   }

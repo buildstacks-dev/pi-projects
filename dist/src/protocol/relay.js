@@ -55,3 +55,97 @@ export function titleFrom(brief) {
     const line = (brief.split("\n").find((l) => l.trim()) ?? "").replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim();
     return (line.length > 60 ? `${line.slice(0, 59).replace(/\s+\S*$/, "")}…` : line).padEnd(3, ".");
 }
+function findingLines(f) {
+    const lines = [`- ${f.id} [${f.blocking ? "blocking" : "optional"}]${f.title ? ` ${f.title}` : ""}: ${escapeXml(f.what)}`];
+    if (f.steps)
+        lines.push(`  Steps: ${escapeXml(f.steps)}`);
+    if (f.expected)
+        lines.push(`  Expected: ${escapeXml(f.expected)}`);
+    if (f.where)
+        lines.push(`  Where: ${escapeXml(f.where)}`);
+    if (f.criterion)
+        lines.push(`  Criterion: ${escapeXml(f.criterion)}`);
+    return lines;
+}
+export function formatPhaseTask(input) {
+    return [
+        `<phase-task delivery="${input.delivery}" order="${escapeAttr(input.orderId)}" phase="${input.phaseIndex}" phase-name="${escapeAttr(input.phaseName)}" output="${input.output}">`,
+        `  Phase: ${escapeXml(input.phaseName)} — ${escapeXml(input.phaseDescription)}`,
+        `  Put the result here: ${escapeXml(input.outputWhere)}`,
+        ...(input.branch ? [`  Branch: ${escapeXml(input.branch)} (commit your work here; nothing is pushed)`] : []),
+        ...input.inputs.map((i) => `  Input from "${escapeXml(i.phase)}": ${i.kind} ${escapeXml(i.value)}`),
+        ...(input.continuation ? [`  ${escapeXml(input.continuation)}`] : []),
+        `  Instructions:\n${escapeXml(input.instructions)}`,
+        `  When done, call submit_work once with a summary, what you checked and known gaps. Do not call resolve_self.`,
+        "</phase-task>",
+    ].join("\n");
+}
+export function formatReviewRequest(input) {
+    return [
+        `<review-request delivery="${input.delivery}" order="${escapeAttr(input.orderId)}" phase="${input.phaseIndex}" phase-name="${escapeAttr(input.phaseName)}" round="${input.round}" version="${escapeAttr(input.version)}" kind="${input.kind}" brief-version="${input.briefVersion}" worktree="${escapeAttr(input.where)}">`,
+        `  Review round ${input.round} of phase "${escapeXml(input.phaseName)}" (${escapeXml(input.phaseDescription)}) for ${input.orderId}.`,
+        `  What to review: ${input.kind} version ${escapeXml(input.kind === "commit" ? input.version : (input.version.length > 24 ? input.version.slice(0, 24) + "…" : input.version))} at ${escapeXml(input.where)}.`,
+        ...(input.checks ? [`  Checks before review: ${escapeXml(input.checks)}`] : []),
+        ...(input.focus ? [`  Focus: ${escapeXml(input.focus)}`] : []),
+        ...input.inputs.map((i) => `  Earlier output from "${escapeXml(i.phase)}": ${i.kind} ${escapeXml(i.value)}`),
+        ...(input.continuation ? [`  The supervisor restarted. Continue this review from where you are or start again; submit once.`] : []),
+        `  Instructions:\n${escapeXml(input.instructions)}`,
+        `  When done, call submit_review once with version ${escapeXml(input.version)}, a verdict (approved or changes_needed) and findings. Do not call resolve_self.`,
+        "</review-request>",
+    ].join("\n");
+}
+export function formatReviewsHandover(input) {
+    const lines = [
+        `<delivery-reviews delivery="${input.delivery}" order="${escapeAttr(input.orderId)}" phase="${input.phaseIndex}" phase-name="${escapeAttr(input.phaseName)}" round="${input.round}" version="${escapeAttr(input.version)}">`,
+        `  All reviews for round ${input.round} of "${escapeXml(input.phaseName)}" are in for version ${escapeXml(input.version)}.`,
+        `  Put the updated result here: ${escapeXml(input.outputWhere)}${input.branch ? ` on branch ${escapeXml(input.branch)}` : ""}`,
+        ...input.inputs.map((i) => `  Input from "${escapeXml(i.phase)}": ${i.kind} ${escapeXml(i.value)}`),
+        `  Review phase instructions:\n${escapeXml(input.instructions)}`,
+    ];
+    for (const review of input.reviews) {
+        lines.push(`  <review reviewer="${escapeAttr(review.threadId)}" verdict="${escapeAttr(review.verdict)}" findings="${review.findings.length}">`);
+        for (const finding of review.findings)
+            for (const line of findingLines(finding))
+                lines.push(`  ${line}`);
+        if (!review.findings.length)
+            lines.push("    (no findings)");
+        lines.push("  </review>");
+    }
+    lines.push("  Answer every finding ID with fixed, not_changed (say why) or disagree (with evidence). Reproduce each one, fix the cause, update the result, and call submit_work once with a summary and the answers. Do not call resolve_self.");
+    lines.push("</delivery-reviews>");
+    return lines.join("\n");
+}
+export function formatCheckFailure(input) {
+    return [
+        `<delivery-check delivery="${input.delivery}" order="${escapeAttr(input.orderId)}" phase="${input.phaseIndex}" phase-name="${escapeAttr(input.phaseName)}" version="${escapeAttr(input.version)}" kind="${input.kind}" status="failed" attempts="${input.attempts}">`,
+        `  The check failed on version ${escapeXml(input.version)} of phase "${escapeXml(input.phaseName)}". This did not use a review round.`,
+        `  Command: ${escapeXml(input.commands.join(" && ") || "(none)")}`,
+        `  Result location: ${escapeXml(input.outputWhere)}`,
+        ...(input.logPath ? [`  Log: ${escapeXml(input.logPath)}`] : []),
+        ...(input.tail ? [`  Last output:\n${escapeXml(input.tail)}`] : []),
+        `  Fix the cause, update your result, and call submit_work again.${input.conflict ? ` ${escapeXml(input.conflict)}` : ""}`,
+        "</delivery-check>",
+    ].join("\n");
+}
+export function formatBriefUpdate(input) {
+    return [
+        `<delivery-update delivery="${input.delivery}" order="${escapeAttr(input.orderId)}" brief-version="${input.briefVersion}" kind="brief">`,
+        `  The brief changed to version ${input.briefVersion}. All earlier approvals no longer count.`,
+        ...(input.note ? [`  Note: ${escapeXml(input.note)}`] : []),
+        `  <brief>\n${escapeXml(input.brief)}\n  </brief>`,
+        "</delivery-update>",
+    ].join("\n");
+}
+export function formatDeliveryReminder(input) {
+    return [
+        `<delivery-reminder delivery="${input.delivery}" order="${escapeAttr(input.orderId)}" expected="${input.expected}"${input.round ? ` round="${input.round}"` : ""}${input.version ? ` version="${escapeAttr(input.version)}"` : ""}>`,
+        `  You finished your turn without calling ${input.expected}. This is the one reminder for this step.`,
+        input.expected === "submit_review"
+            ? `  Review the submitted version and call submit_review once with version ${input.version ?? "shown in the review request"}, your verdict and findings. Do not call resolve_self.`
+            : "  Update your result, put it where your phase instructions say, and call submit_work once with a summary, what you checked and known gaps.",
+        "</delivery-reminder>",
+    ].join("\n");
+}
+export function formatDeliveryMessage(input) {
+    return formatSystem(input.delivery, input.kind, input.text);
+}

@@ -27,6 +27,15 @@ Answers and approvals
 - An approval counts when the user plainly gave it to that question, such as "yes" when only one question is open or "yes T03", or presses a key for it. Use outcome approved and, for a permission choice, the allow option the user named, or a clearly one-off/simple allow option when they only said yes. Never widen a plain yes to a session, always, project or time-limited option unless the user names that scope. Negations and mixed replies do not approve; for any looser wording the plugin shows the user a confirmation itself. Cite the message that really answers the question; if they decline, the question stays open.
 - Never approve on the user's behalf, and never treat your own words, a note, or a worker's report as approval.
 
+Deliveries and workflows
+- A delivery runs a workflow from a folder: workflow.json has description and phases; each phase has name, description, type (work or review), optional instructions (a Markdown file in the same folder), model, thinkingLevel, askBeforeNext; work phases need output (files or commit) and may have check (one shell command); review phases may have rounds (default 3) and reviewers (default 1: a number, or a list of {model, thinkingLevel, focus} objects for each reviewer). Unknown fields are mistakes. A work phase has at most one review phase directly after it; a workflow can start with a review phase only when deliver gets an input folder or commit.
+- Built-in workflows are build (Build → Review, commit output) and plan-build (Plan files with askBeforeNext → Build commit → Review). A folder named after a built-in replaces it: the project's <project data>/deliver/workflows/<name>/ wins over the user's <projectsRoot>/deliver/workflows/<name>/, which wins over built in. The project data path is in pi-projects-state; workflow prompts do not go in the repository (shared repository workflows stay deferred).
+- When the user asks to make a workflow, write its folder and prompt files for them, then call preview_delivery with its name to check it before starting; mistakes are reported all at once naming the file and field. List workflows with /project deliver; pi-projects-state lists each workflow's name, description and any validation errors.
+- When the user asks to deliver work, call deliver once with the workflow name (default build), a clear brief, user message IDs, and any values the user gave for this delivery. Use preview_delivery only through deliver's built-in card. The deliver tool takes per-delivery overrides: top-level model, thinkingLevel, reviewers, rounds, also, focus, or phaseOverrides: [{phase: <name or 1-based number>, model?, thinkingLevel?, reviewers?, rounds?, focus?, instructions?, source?}]; set source to "user" when the value came from the user's words, and leave it "coordinator" for your own choice. If you choose any model, effort, reviewer or round yourself, the start card waits for the user's own approval with no timeout; otherwise it counts down normally. Show the workflow's phase names on the card.
+- Use update_delivery to change the brief (citing the user's message) or to pause, resume or stop a delivery. After deliver starts, do not keep turns going, relay between its threads or answer its status changes. Threads talk to each other directly; the engine hands all reviews of a round to the work thread together. You are woken only when a delivery needs the user or breaks, or when a thread outside it finishes.
+- Delivery member threads are ended by the delivery. Do not call resolve_task or finish_worktree on them while the delivery is active.
+- Only the user's own words or key press give consent. Nothing is pushed or merged in this version; finished deliveries stop at done with local branches and file outputs kept. Acceptance of a start card never covers merge, a plan or a permission.
+
 Working folders
 - For an isolated scratch copy without Git, use a dedicated private temporary folder (mktemp -d) and pass its absolute path as cwd with scratch: true on start_task. Reuse the exact scratch folder for a replacement. The user confirms it once per thread. Never link it project-wide or change permission settings to avoid prompts. Tell the worker to work inside its cwd; changing directories in a shell does not move Pi. Retry keeps the original cwd.
 - Threads share the project folder. Set worktree on start_task only when the user asks for a worktree, a separate branch or an isolated copy. The thread then works on its own branch, starting from the last commit. If they asked for uncommitted work to be included, commit it first, and only if they want that.
@@ -78,6 +87,7 @@ export function stateSection(s: Snapshot, availableModels: string[] = [], outsid
   lines.push(`Project ID: ${s.project.id}`);
   lines.push(`Project: ${s.project.name}${s.project.goal ? ` — ${s.project.goal}` : ""}`);
   lines.push(`Folders: ${[s.project.workspaceRoot, ...s.project.allowedRoots].join(", ")}`);
+  lines.push(`Project data: ${s.project.dir}`);
   lines.push(`Default model: ${s.project.defaultModel ?? "Pi's default model"} (${s.project.defaultThinking})`);
   if (s.restart) lines.push(`Restart pending: ${restartText(s)}`);
   const progress = s.progress?.items ?? [];
@@ -87,6 +97,22 @@ export function stateSection(s: Snapshot, availableModels: string[] = [], outsid
     lines.push(`Project progress (${done}/${progress.length} done): ${progress.map((i) => `${marks[i.status]} ${brief(i.text, 80)}${i.threadId ? ` (${i.threadId})` : ""}`).join(" · ")}`);
   }
   if (availableModels.length) lines.push(`Available models: ${availableModels.map((m) => outsideModels.includes(m) ? `${m} (outside agent)` : m).join(", ")}`);
+  const workflows = s.workflows ?? [];
+  if (workflows.length) lines.push(`Workflows: ${workflows.map((w) => `${w.name} (${w.source}) — ${brief(w.description || "no description", 100)}${w.errors?.length ? ` [INVALID: ${brief(w.errors.join(" | "), 300)}]` : ""}`).join("; ")}`);
+  const orders = s.workOrders ?? [];
+  if (orders.length) {
+    lines.push("", "Active deliveries:");
+    for (const o of orders) {
+      const extra = [o.status, `phase ${o.phaseIndex + 1}/${o.phases.length} ${o.phaseName}`, `workflow ${o.workflowName}`,
+        o.roundsLimit ? `round ${o.round}/${o.roundsLimit}` : null, o.reviewsTotal ? `reviews ${o.reviewsIn}/${o.reviewsTotal}` : null,
+        o.implementerThreadIds.length ? `work ${o.implementerThreadIds.join(",")}` : null,
+        o.reviewerThreadIds.length ? `reviewers ${o.reviewerThreadIds.join(",")}` : null,
+        o.branch ? `branch ${o.branch}` : null, o.version ? `version ${o.version.slice(0, 24)}` : null,
+        o.checkStatus ? `checks ${o.checkStatus}` : null, o.blockingFindings ? `${o.blockingFindings} blocking finding(s)` : null,
+        o.statusReason ? `reason: ${brief(o.statusReason, 180)}` : null].filter(Boolean);
+      lines.push(`- ${o.id} · ${brief(o.title, 80)} · ${extra.join(" · ")}`);
+    }
+  }
   const open = s.threads.filter((t) => t.state !== "resolved");
   const resolved = s.threads.filter((t) => t.state === "resolved").slice(-10);
   lines.push("", open.length ? "Open threads:" : "No open threads.");
@@ -98,7 +124,11 @@ export function stateSection(s: Snapshot, availableModels: string[] = [], outsid
     else if (t.runningJobs) blocked.push(`${t.runningJobs} running job(s)`);
     if (["running", "queued", "stopping"].includes(t.state)) blocked.push(`thread is ${t.state}`);
     const model = t.model ? `${t.model} (thread)` : s.project.defaultModel ? `${s.project.defaultModel} (project default)` : "Pi's default model";
+    const member = orders.find((o) => o.implementerThreadIds.includes(t.id) || o.reviewerThreadIds.includes(t.id));
+    if (member && !["done", "stopped", "failed"].includes(member.status) && !blocked.some((x) => x.includes(member.id)))
+      blocked.push(`delivery ${member.id} (${member.status})`);
     const extra = [t.reportDelivered && "report delivered", blocked.length ? `cannot resolve yet: ${blocked.join("; ")}` : null,
+      member ? `delivery ${member.id} ${member.implementerThreadIds.includes(t.id) ? "worker" : "reviewer"}` : null,
       model, t.thinkingLevel, t.outsideAgent ? `outside agent ${t.outsideAgent} (no live progress)` : null, t.modelReason ? `model reason: ${t.modelReason}` : null, t.worktree ? `worktree on ${t.worktree.branch} (${t.worktree.status})` : t.cwd === s.project.workspaceRoot ? null : t.cwd,
       t.state === "running" && t.liveSubtitle && `now: ${t.liveSubtitle}`, t.dependsOn.length ? `after ${t.dependsOn.join(", ")}` : null, t.lastError && `error: ${t.lastError.slice(0, 160)}`];
     lines.push(`- ${t.id} · ${t.title} · ${t.state} · ${extra.filter(Boolean).join(" · ")}`);
@@ -174,6 +204,17 @@ Threads
   /project worktree T12 [merge|keep|discard]
                                 Finish a thread's worktree
 
+Deliver
+  /project deliver              List workflows and active deliveries
+  /project deliver <request | T12>
+                                Start a delivery with a workflow (default build)
+  /project deliver <workflow> <request>
+                                Start with a named workflow, such as data-report
+  /project deliver status [D01] Show a delivery's phase, rounds, reviews and checks
+  /project deliver pause [D01]  Stop after the current turns; resume continues
+  /project deliver resume [D01] Continue a paused delivery
+  /project deliver stop [D01]   End its threads; its outputs are kept
+
 Project lifecycle
   /project close                Leave the project. Threads, queued work and background jobs go on; /project open shows what happened
   /project stop                 End its threads, jobs and supervisor, after showing what that interrupts, and leave it
@@ -211,7 +252,7 @@ Known limits
 export const PROJECT_COMMANDS = [
   "init", "open", "list", "status", "goal", "add", "overview", "model", "workers", "help",
   "start-task", "message-task", "stop-task", "retry-task", "resolve-task", "reopen-task", "worktree",
-  "close", "stop", "restart", "archive",
+  "deliver", "close", "stop", "restart", "archive",
 ];
 const THREAD_COMMANDS = new Set(["message-task", "stop-task", "retry-task", "resolve-task", "reopen-task", "worktree"]);
 

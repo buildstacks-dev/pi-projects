@@ -28,7 +28,7 @@ const EMOJI: Record<string, string> = { "+1": "👍", eyes: "👀", check: "✅"
 const SECTIONS = ["pi-projects-policy", "project-instructions", MEMORY, STATE];
 
 interface Receipt { kind: "delivery" | "peer"; deliveryId?: string; messageId?: string; threadId: string; title: string; status?: string; text?: string; projectId?: string; seq?: number; model?: string | null; thinkingLevel?: string; modelReason?: string | null }
-interface Report { threadId: string; title: string; kind: "update" | "decision" | "failed" | "interrupted" | "resolved" | "reply"; decisionId?: string; body: string;
+interface Report { threadId: string; title: string; kind: "update" | "decision" | "failed" | "interrupted" | "resolved" | "reply" | "delivery"; decisionId?: string; body: string; workOrderId?: string;
   /** Only on a card that needs a coordinator turn: the event it came from. The turn's message carries the same two fields. */
   projectId?: string; trigger?: number;
   /** The event a card was made from, so that an event that is sent again does not make a second one. */
@@ -42,7 +42,7 @@ export function pendingCard(card: Pick<Report, "projectId" | "decisionId">, snap
 type Hidden = Parameters<ExtensionAPI["sendMessage"]>[0];
 interface Trigger { report: Report; /** Found again after a reload or restart, so it may be out of date. */ recovered?: boolean }
 const reportText = (r: Report) => {
-  const label = { update: "", decision: " needs the user's answer", failed: " failed", interrupted: " was interrupted", resolved: " is resolved", reply: "" }[r.kind];
+  const label = { update: "", decision: " needs the user's answer", failed: " failed", interrupted: " was interrupted", resolved: " is resolved", reply: "", delivery: " needs you" }[r.kind];
   return `[${r.threadId} · ${r.title}]${label}${r.decisionId ? ` (${r.decisionId})` : ""}\n${r.body}`;
 };
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
@@ -430,10 +430,10 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
   }
 
   // Events from the supervisor -----------------------------------------------------------------------------------------------------------
-  function report(kind: Report["kind"], event: DurableEvent, title: string, body: string, trigger: boolean, decisionId?: string): void {
+  function report(kind: Report["kind"], event: DurableEvent, title: string, body: string, trigger: boolean, decisionId?: string, workOrderId?: string): void {
     const b = bound;
     if (!b) return;
-    const card: Report = { threadId: event.threadId!, title, kind, decisionId, body, projectId: b.projectId, seq: event.seq, ...(trigger ? { trigger: event.seq } : {}) };
+    const card: Report = { threadId: event.threadId!, title, kind, decisionId, workOrderId, body, projectId: b.projectId, seq: event.seq, ...(trigger ? { trigger: event.seq } : {}) };
     // The card is display-only: custom entries stay out of the coordinator's LLM context.
     pi.appendEntry<Report>(REPORT, card);
     // Failures and answers typed in a thread's tab still need a turn, with the details in the hidden message (which stays in later context too).
@@ -452,8 +452,12 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     }
   }
   /** A thread that was retried, or a question that was answered, since the card was made needs no turn any more. */
-  const stillOpen = (b: Binding, { kind, threadId, decisionId }: Report) => kind === "failed"
-    ? b.snapshot!.threads.some((t) => t.id === threadId && t.state === "failed") : b.snapshot!.decisions.some((d) => d.id === decisionId);
+  const stillOpen = (b: Binding, { kind, threadId, decisionId, workOrderId }: Report) => kind === "failed"
+    ? b.snapshot!.threads.some((t) => t.id === threadId && t.state === "failed")
+    : kind === "delivery"
+      ? !!b.snapshot?.workOrders?.some((o) => o.id === workOrderId && !["stopped", "done", "failed"].includes(o.status))
+      : b.snapshot!.decisions.some((d) => d.id === decisionId);
+  const isDeliveryMember = (b: Binding, threadId: string) => !!b.snapshot?.workOrders?.some((o) => o.implementerThreadIds.includes(threadId) || o.reviewerThreadIds.includes(threadId));
   /**
    * A quiet coordinator notice that does not start a turn but is visible on the next one. It is added when that turn starts: a hidden
    * message added while Pi is idle makes Pi rebuild its context, which can end prompt-cache warming.
@@ -532,13 +536,20 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
       case "decision_text_reply":
         report("reply", event, p.title, `The user answered ${p.id} in the thread's tab with ${p.messageId}: "${p.text}"\nThe question was: ${p.question}\nInterpret it and call answer_decision with userMessageId ${p.messageId}, or ask the user if it is unclear.`, true, p.id);
         break;
-      case "thread_state_changed":
-        if (p.state === "idle" && p.reportDelivered === true)
+      case "thread_state_changed": {
+        const member = isDeliveryMember(b, event.threadId!);
+        if (p.state === "idle" && p.reportDelivered === true && !member)
           upsertWake(b, { threadId: event.threadId!, title: p.title, kind: "finished", summary: null, at: Number.isFinite(p.wakeAt) ? p.wakeAt : event.at });
         else clearWake(b, event.threadId!);
-        if (p.state === "failed") report("failed", event, p.title, p.error ?? "Unknown error", true);
-        if (p.state === "interrupted") report("interrupted", event, p.title, `${p.error ?? "The run stopped."} The user can resume it with /project retry-task ${event.threadId}.`, false);
+        if (p.state === "failed" && !member) report("failed", event, p.title, p.error ?? "Unknown error", true);
+        if (p.state === "interrupted" && !member) report("interrupted", event, p.title, `${p.error ?? "The run stopped."} The user can resume it with /project retry-task ${event.threadId}.`, false);
         break;
+      }
+      case "work_order_attention": {
+        const ev: DurableEvent = { ...event, threadId: event.threadId ?? p.threadId ?? p.id };
+        report("delivery", ev, p.title, p.reason, true, undefined, p.id);
+        break;
+      }
       case "thread_reopened":
         clearWake(b, event.threadId!);
         if (p.by === "user") {
@@ -596,8 +607,8 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
   pi.registerEntryRenderer<Report>(REPORT, (entry, _options, theme) => {
     const d = entry.data;
     if (!d) return undefined;
-    const color = d.kind === "failed" ? "error" : d.kind === "decision" || d.kind === "interrupted" ? "warning" : d.kind === "resolved" ? "success" : "accent";
-    const suffix = { update: "", decision: "  needs you", failed: "  failed", interrupted: "  interrupted", resolved: "  resolved", reply: "  reply" }[d.kind];
+    const color = d.kind === "failed" ? "error" : d.kind === "decision" || d.kind === "interrupted" || d.kind === "delivery" ? "warning" : d.kind === "resolved" ? "success" : "accent";
+    const suffix = { update: "", decision: "  needs you", failed: "  failed", interrupted: "  interrupted", resolved: "  resolved", reply: "  reply", delivery: "  needs you" }[d.kind];
     const box = new Box(1, 1, (line) => theme.bg("customMessageBg", line));
     const inner = new Container();
     const title = `↩ ${d.threadId} · ${d.title}`;
@@ -747,7 +758,7 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     pi.registerTool({
       name, label, description, parameters, defaultActive: false,
       // These can stop to ask the user. Whatever the model called next must wait for the answer.
-      ...(["answer_decision", "start_task", "finish_worktree"].includes(name) ? { executionMode: "sequential" as const } : {}), promptSnippet: description.split(". ")[0]!,
+      ...(["answer_decision", "start_task", "finish_worktree", "deliver"].includes(name) ? { executionMode: "sequential" as const } : {}), promptSnippet: description.split(". ")[0]!,
       async execute(_id, params, _signal, _update, ctx) {
         await ready();
         let result: any;
@@ -882,6 +893,61 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     const { askModel: _askModel, ...body } = params;
     return body;
   });
+
+  const reviewerInput = Type.Object({
+    model: Type.Optional(Type.String({ description: "provider/modelId" })), thinkingLevel: Type.Optional(StringEnum(thinkingLevels)),
+    focus: Type.Optional(Type.String({ maxLength: 2000 })),
+  });
+  const reviewersInput = Type.Union([Type.Number(), Type.Array(reviewerInput)]);
+  tool("deliver", "Deliver", "deliver", "Start a /project deliver run using a workflow from its config folder. Work phases run in order; review phases hand all reviews over together.", Type.Object({
+    workflow: Type.Optional(Type.String({ description: "Workflow folder name; default build. Available workflows are listed in pi-projects-state" })),
+    title: Type.Optional(Type.String({ minLength: 3, maxLength: 80 })),
+    brief: Type.Optional(Type.String({ description: "Outcome, done-when criteria, out of scope and assumptions" })),
+    citedMessageIds: Type.Optional(Type.Array(Type.String(), { description: "User message IDs that ask for this delivery" })),
+    threadId: Type.Optional(Type.String({ description: "Thread whose agreed plan is the brief, such as T12" })),
+    input: Type.Optional(Type.String({ description: "For a workflow starting with a review phase: a folder path or commit to review" })),
+    model: Type.Optional(Type.String({ description: "Override model for all work phases (provider/modelId)" })),
+    thinkingLevel: Type.Optional(StringEnum(thinkingLevels)),
+    reviewers: Type.Optional(reviewersInput),
+    rounds: Type.Optional(Type.Number({ minimum: 1, maximum: 10 })),
+    focus: Type.Optional(Type.String({ maxLength: 2000, description: "What reviewers should look hardest at" })),
+    also: Type.Optional(Type.String({ maxLength: 10000, description: "Extra instructions for every phase in this delivery" })),
+    overrideSource: Type.Optional(StringEnum(["user", "coordinator"] as const)),
+    phaseOverrides: Type.Optional(Type.Array(Type.Object({
+      phase: Type.Union([Type.String(), Type.Number()]), model: Type.Optional(Type.String()), thinkingLevel: Type.Optional(StringEnum(thinkingLevels)),
+      reviewers: Type.Optional(reviewersInput), rounds: Type.Optional(Type.Number({ minimum: 1, maximum: 10 })),
+      focus: Type.Optional(Type.String({ maxLength: 2000 })), instructions: Type.Optional(Type.String({ maxLength: 10000 })),
+      source: Type.Optional(StringEnum(["user", "coordinator"] as const)),
+    }))),
+    assumptions: Type.Optional(Type.String({ maxLength: 2000, description: "What the coordinator assumed because the request did not say" })),
+  }), (r) => `Started ${r.workOrderId} · ${r.title} (workflow ${r.workflow}: ${(r.phases ?? []).join(" → ")}). Use /project deliver status ${r.workOrderId} to follow it.`,
+  async (params, ctx, signal) => {
+    const checkOverrideModels = (value: any) => {
+      if (!value) return;
+      if (typeof value.model === "string") checkModel(value.model, ctx);
+      if (Array.isArray(value.reviewers)) for (const r of value.reviewers) if (r?.model) checkModel(String(r.model), ctx);
+    };
+    checkOverrideModels(params);
+    for (const over of params.phaseOverrides ?? []) checkOverrideModels(over);
+    const body = { ...params };
+    const preview = await send("preview_delivery", body);
+    const title = params.title ?? (params.threadId ? bound?.snapshot?.threads.find((t) => t.id.replace(/^T0*/, "") === params.threadId!.toUpperCase().replace(/^T0*/, ""))?.title : undefined) ?? (params.brief ? titleFrom(params.brief) : preview.workflow?.name ?? "Delivery");
+    const card = deliveryCardText(title, params, preview);
+    const chosen = await chooseStartCard(ctx, card, preview.needsApproval ? null : cardSeconds(preview), signal, !!preview.needsApproval);
+    if (chosen !== "start")
+      throw new Error(chosen === "change" ? "Nothing was started. Ask the user what to change in chat, then call deliver again." : "Cancelled. Nothing was started.");
+    return body;
+  });
+  tool("preview_delivery", "Preview workflow", "preview_delivery", "Check a workflow file and show its resolved phases, or return every mistake naming file and field. Use after writing a workflow before starting it.", Type.Object({
+    workflow: Type.Optional(Type.String({ description: "Workflow folder name; default build" })),
+  }), json);
+  tool("update_delivery", "Update delivery", "update_delivery", "Change a delivery's brief, or pause, resume or stop it, citing the user's message that asks for it.", Type.Object({
+    workOrderId: Type.String(), action: StringEnum(["brief", "pause", "resume", "stop"] as const),
+    brief: Type.Optional(Type.String({ maxLength: 20000 })),
+    citedMessageIds: Type.Optional(Type.Array(Type.String(), { description: "User message IDs that ask for this change" })),
+    userMessageId: Type.Optional(Type.String({ description: "The user message that asks for this change" })),
+    note: Type.Optional(Type.String({ maxLength: 1000 })),
+  }), (r) => (r.briefVersion ? `${r.workOrderId} brief is now version ${r.briefVersion}; all earlier approvals no longer count (status ${r.status}).` : `${r.workOrderId} is now ${r.status}.`));
 
   tool("route_message", "Route", "route_message", "Forward the user's messages, word for word, to an existing thread.", Type.Object({
     threadId: Type.String(), citedMessageIds: Type.Array(Type.String(), { minItems: 1 }),
@@ -1019,6 +1085,7 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
       case "resolve-task": return resolveTask(rest, ctx);
       case "reopen-task": return reopenTask(rest, ctx);
       case "worktree": return worktreeTask(rest, ctx);
+      case "deliver": return deliveryCommand(rest, ctx);
       case "close": return close(ctx);
       case "stop": {
         if (rest) {
@@ -1042,6 +1109,149 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     return picked ? rows[labels.indexOf(picked)] : undefined;
   }
   const SEVERAL = "This folder has several projects from an earlier version. Open which one? To keep only one, open each of the others and use /project archive.";
+
+  const markFrom = (from: string | undefined) => from === "coordinator" ? " (coordinator chose)" : from === "user" ? " (from user)" : from === "default" ? " (default)" : "";
+  function cardSeconds(p: any): number {
+    const env = Number(process.env.PI_PROJECTS_DELIVER_CONFIRM_MS);
+    if (Number.isFinite(env) && env >= 0) return env / 1000;
+    return p.confirmSeconds ?? 15;
+  }
+  function deliveryCardText(title: string, params: Record<string, any>, p: any): string {
+    const lines = [`Deliver · ${title}`, `Workflow     ${p.workflow.name} (${p.workflow.source}) — ${p.workflow.description || "no description"}`];
+    for (const [index, ph] of (p.phases ?? []).entries()) {
+      lines.push(`Phase ${index + 1}      ${ph.name} (${ph.type}${ph.output ? `, ${ph.output}` : ""}) — ${ph.description}`);
+      if (ph.type === "work") {
+        lines.push(`  model ${ph.model?.value ?? "project default"}${markFrom(ph.model?.from)} · effort ${ph.thinkingLevel?.value ?? "default"}${markFrom(ph.thinkingLevel?.from)}${ph.check ? ` · check: ${ph.check}` : ""}${ph.askBeforeNext ? " · waits for you before going on" : ""}`);
+      } else {
+        lines.push(`  reviewers ${ph.reviewers}${markFrom(ph.reviewersFrom)} · rounds ${ph.rounds}${markFrom(ph.roundsFrom)}${ph.askBeforeNext ? " · waits for you before going on" : ""}`);
+        for (const [i, r] of (ph.reviewerConfigs ?? []).entries()) lines.push(`    review ${i + 1}: ${r.model ?? "project default"}${markFrom(r.modelFrom)} · ${r.thinkingLevel ?? "default"}${markFrom(r.thinkingFrom)}${r.focus ? ` · focus: ${String(r.focus).slice(0, 160)}` : ""}`);
+      }
+    }
+    lines.push("At the end   Local branches and file outputs kept; nothing pushed or merged in this version");
+    if (params.input) lines.push(`Input        ${String(params.input).slice(0, 300)}`);
+    if (params.also) lines.push(`Extra        ${String(params.also).slice(0, 300)}`);
+    if (params.assumptions) lines.push(`Assumes      ${String(params.assumptions).slice(0, 300)}`);
+    if (params.brief) lines.push(`Brief        ${String(params.brief).slice(0, 400)}`);
+    const start = p.needsApproval ? "Waits for your own approval (no timeout): the coordinator chose some settings"
+      : cardSeconds(p) === 0 ? "Starts now" : `Starts in ${Math.round(cardSeconds(p))} s without a reply`;
+    lines.push(`${start} · Start now · Change in chat · Cancel`);
+    return lines.join("\n");
+  }
+  async function chooseStartCard(ctx: ExtensionContext, card: string, confirmSeconds: number | null, signal?: AbortSignal, needsApproval = false): Promise<"start" | "change" | "cancel"> {
+    showText(ctx, card);
+    if (!ctx.hasUI) {
+      if (needsApproval) throw new Error("The user must approve the settings the coordinator chose, and there is no screen to ask on. Nothing was started.");
+      return "start";
+    }
+    if (!needsApproval && confirmSeconds === 0) return "start";
+    if (signal?.aborted) return "cancel";
+    const options = ["Start now", "Change in chat", "Cancel"];
+    if (confirmSeconds === null) {
+      const picked = await ctx.ui.select(card, options);
+      return picked === "Start now" ? "start" : picked === "Change in chat" ? "change" : "cancel";
+    }
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, Math.max(1, Math.round(confirmSeconds * 1000)));
+    const abortWithTool = () => controller.abort();
+    signal?.addEventListener("abort", abortWithTool, { once: true });
+    let picked: string | undefined;
+    try { picked = await ctx.ui.select(card, options, { signal: controller.signal }); }
+    finally { clearTimeout(timer); signal?.removeEventListener("abort", abortWithTool); }
+    if (signal?.aborted) return "cancel";
+    if (picked === "Start now") return "start";
+    if (picked === "Change in chat") return "change";
+    if (picked === undefined && timedOut) return "start";
+    return "cancel";
+  }
+  function deliveryStatusText(d: any): string {
+    const o = d.order;
+    const lines = [
+      `${o.id} · ${o.title} · ${o.status}`, `Workflow: ${o.workflowName} — ${o.workflowDescription}`,
+      `Phase ${o.phaseIndex + 1}/${o.phases.length}: ${o.phaseName}${o.statusReason ? ` · ${o.statusReason}` : ""}`,
+      `Brief v${o.briefVersion}: ${String(o.brief).split("\n")[0]}`,
+      ...(o.branch ? [`Branch: ${o.branch} (local; nothing pushed)`] : []),
+      ...(o.implementerThreadIds.length ? [`Work threads: ${o.implementerThreadIds.join(", ")}`] : []),
+      ...(o.reviewerThreadIds.length ? [`Reviewer threads: ${o.reviewerThreadIds.join(", ")}`] : []),
+      ...(o.roundsLimit ? [`Rounds: ${o.round} of ${o.roundsLimit}${o.checkStatus ? ` · checks ${o.checkStatus}` : ""}`] : []),
+      `Phases: ${o.phases.map((p: any, i: number) => `${i + 1}. ${p.name} (${p.type}${p.output ? `, ${p.output}` : ""})`).join(" → ")}`,
+      `Members: ${d.members.map((m: any) => `${m.threadId} p${m.phaseIndex + 1} ${m.role}${m.model ? ` ${m.model}` : ""}${m.branch ? ` ${m.branch}` : ""}`).join("; ")}`,
+    ];
+    for (const r of d.rounds) if (r.check) {
+      const c = r.check;
+      lines.push(`  Phase ${r.phaseIndex + 1} round ${r.number} ${r.kind} ${String(r.version ?? "").slice(0, 24)}: checks ${c.status}${c.flaky ? " (flaky)" : ""}${c.attempts ? ` after ${c.attempts} attempt(s)` : ""}${c.note ? ` — ${c.note}` : ""}`);
+    }
+    for (const r of d.reviews) {
+      lines.push(`  Phase ${r.phaseIndex + 1} round ${r.round} · ${r.threadId} · ${r.verdict} at ${String(r.version).slice(0, 24)}${r.findings.length ? ` (${r.findings.length} finding${r.findings.length === 1 ? "" : "s"})` : ""}`);
+      for (const f of r.findings) lines.push(`    ${f.id} [${f.blocking ? "blocking" : "optional"}]${f.title ? ` ${f.title}` : ""}: ${String(f.what).slice(0, 200)}`);
+    }
+    for (const a of d.answers) lines.push(`  Answer ${a.finding_id}: ${a.answer}${a.detail ? ` — ${String(a.detail).slice(0, 160)}` : ""}`);
+    for (const q of d.decisions) lines.push(`  Question ${q.id}: ${q.status}${q.outcome ? ` (${q.outcome}: ${q.answer})` : ""} — ${q.question}`);
+    return lines.join("\n");
+  }
+  async function deliveryCommand(args: string, ctx: ExtensionCommandContext): Promise<void> {
+    const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(args.trim());
+    const first = match?.[1] ?? "", rest = (match?.[2] ?? "").trim();
+    if (!first || first === "status") {
+      const id = first === "status" ? rest : "";
+      const b = need();
+      await refresh(b);
+      if (id) {
+        const detail = await b.client.request("delivery_status", { workOrderId: id });
+        showText(ctx, deliveryStatusText(detail));
+        return;
+      }
+      const workflows = b.snapshot?.workflows ?? [];
+      const orders = b.snapshot?.workOrders ?? [];
+      const lines: string[] = ["Workflows", ...workflows.map((w) => `  ${w.name} (${w.source}) — ${w.description || "no description"}${w.errors?.length ? `\n    INVALID: ${w.errors.join("\n    ")}` : ""}`)];
+      lines.push("", orders.length ? "Deliveries" : "No deliveries yet. Start one with /project deliver <request or T12>, or /project deliver <workflow> <request>.");
+      for (const o of orders) lines.push(`  ${o.id} · ${o.title} · ${o.status} · ${o.workflowName} · phase ${o.phaseIndex + 1} ${o.phaseName}${o.roundsLimit ? ` · round ${o.round}/${o.roundsLimit}` : ""}${o.statusReason ? ` · ${o.statusReason}` : ""}`);
+      showText(ctx, lines.join("\n"));
+      return;
+    }
+    if (["pause", "resume", "stop"].includes(first)) {
+      const result = await send(`deliver_${first}`, { workOrderId: rest || undefined });
+      await refresh(need());
+      notify(ctx, first === "pause" ? `${result.id} is paused at ${result.status}. /project deliver resume ${result.id} continues.`
+        : first === "resume" ? `${result.id} resumed (${result.status}).`
+        : `${result.id} stopped. Its outputs are kept.`);
+      return;
+    }
+    const b = need();
+    await refresh(b);
+    const workflowNames = new Set((b.snapshot?.workflows ?? []).map((w) => w.name));
+    let workflow: string | undefined;
+    let request = args.trim();
+    if (workflowNames.has(first) && (first !== "build" || !rest)) {
+      workflow = first;
+      if (!rest) { showText(ctx, `${first} — ${(b.snapshot?.workflows ?? []).find((w) => w.name === first)?.description ?? ""}\nPhases: ${((b.snapshot?.workflows ?? []).find((w) => w.name === first)?.phases ?? []).map((p, i) => `${i + 1}. ${p.name} (${p.type}${p.output ? `, ${p.output}` : ""})`).join(" → ")}`); return; }
+      request = rest;
+    }
+    const threadMatch = /^t0*(\d+)$/i.exec(request);
+    if (threadMatch) {
+      const threadId = "T" + threadMatch[1]!.padStart(2, "0");
+      const body: Record<string, unknown> = { threadId, ...(workflow ? { workflow } : {}) };
+      const thread = b.snapshot?.threads.find((t) => t.id === threadId);
+      if (!thread) throw new Error(`No thread ${threadId} in this project`);
+      const preview = await send("preview_delivery", body);
+      const card = deliveryCardText(thread.title, body, preview);
+      const chosen = await chooseStartCard(ctx, card, cardSeconds(preview), undefined, !!preview.needsApproval);
+      if (chosen === "change") { notify(ctx, "Nothing was started. Tell the coordinator what to change, then say deliver again."); return; }
+      if (chosen !== "start") { notify(ctx, "Cancelled. Nothing was started."); return; }
+      const result = await send("deliver", body);
+      notify(ctx, `Started ${result.workOrderId} from ${threadId}. /project deliver status ${result.workOrderId} follows it.`);
+      return;
+    }
+    const { messageId } = await send("record_chat_message", { author: "user", text: request });
+    const body: Record<string, unknown> = { brief: request, citedMessageIds: [messageId], title: titleFrom(request), ...(workflow ? { workflow } : {}) };
+    const preview = await send("preview_delivery", body);
+    const card = deliveryCardText(body.title as string, body, preview);
+    const chosen = await chooseStartCard(ctx, card, cardSeconds(preview), undefined, !!preview.needsApproval);
+    if (chosen === "change") { notify(ctx, "Nothing was started. Tell the coordinator what to change, then say deliver again."); return; }
+    if (chosen !== "start") { notify(ctx, "Cancelled. Nothing was started."); return; }
+    const result = await send("deliver", body);
+    notify(ctx, `Started ${result.workOrderId} · ${result.title} (workflow ${result.workflow}). /project deliver status ${result.workOrderId} follows it.`);
+  }
 
   async function init(name: string, ctx: ExtensionCommandContext): Promise<void> {
     if (bound) throw new Error(`This conversation already holds ${bound.snapshot?.project.name ?? "a project"}. Use /project close first.`);

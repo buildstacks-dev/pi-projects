@@ -37,6 +37,7 @@ export class Scheduler {
       const state = store.threadRow(id)!.state;
       if (!["queued", "idle", "waiting_user"].includes(state) || (!wakes && state !== "queued")) continue;
       if (this.blockedBy(id).length) continue;
+      if (store.get("SELECT 1 AS x FROM work_order_members m JOIN work_orders w ON w.id=m.work_order_id WHERE m.thread_id=? AND w.status='paused' LIMIT 1", id)) continue;
       if (this.runner.slotsUsed(cap) >= cap) continue;
       while (this.runner.processCount() >= cap && this.runner.evictIdle(id)) { /* make room for one more process */ }
       this.runner.launch(id);

@@ -221,6 +221,10 @@ export class Router {
     worktreeChoice = () => { };
     /** Set by the daemon. Says whether the effective model (given or the project default) is an outside agent. */
     outside = () => undefined;
+    /** Set by the daemon. Carries out the delivery answer to a work-order question. */
+    workOrderChoice = () => { };
+    /** Set by the daemon. Applies delivery peer rules. */
+    delivery;
     constructor(core) {
         this.core = core;
     }
@@ -320,7 +324,7 @@ export class Router {
      * task" names a task. Agent output is not included, and neither are old answers to questions: they approved only what was asked then.
      */
     earlier(threadId, retry) {
-        const rows = this.store.all("SELECT * FROM deliveries WHERE thread_id=? AND origin IN ('task','project_relay','direct_thread') ORDER BY created_at, id", threadId)
+        const rows = this.store.all("SELECT * FROM deliveries WHERE thread_id=? AND origin IN ('task','project_relay','direct_thread','system') ORDER BY created_at, id", threadId)
             .filter((d) => d.status === "applied" || (retry && d.origin === "task"));
         const texts = rows.map((d) => this.compose(d).message.replace(` delivery="${d.id}"`, ""));
         let room = 60_000 - (texts[0]?.length ?? 0);
@@ -651,8 +655,8 @@ export class Router {
     }
     insertDecision(d) {
         const id = this.store.nextId("DEC");
-        this.store.run(`INSERT INTO decisions (id,project_id,thread_id,run_id,source,rpc_request_id,rpc_method,kind,question,options_json,allow_freeform,status,created_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?)`, id, this.store.projectId, d.threadId, d.runId, d.source, d.requestId ?? null, d.method ?? null, d.kind, d.question, d.options ? JSON.stringify(d.options) : null, d.freeform ? 1 : 0, Date.now());
+        this.store.run(`INSERT INTO decisions (id,project_id,thread_id,run_id,source,work_order_id,rpc_request_id,rpc_method,kind,question,options_json,allow_freeform,status,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'pending',?)`, id, this.store.projectId, d.threadId, d.runId, d.source, d.workOrderId ?? null, d.requestId ?? null, d.method ?? null, d.kind, d.question, d.options ? JSON.stringify(d.options) : null, d.freeform ? 1 : 0, Date.now());
         this.store.setThreadState(d.threadId, "waiting_user");
         const view = this.store.decisionView(this.store.get("SELECT * FROM decisions WHERE id=?", id));
         this.store.emit("decision_requested", d.threadId, { ...view, title: this.store.threadRow(d.threadId).title }, d.runId);
@@ -684,6 +688,10 @@ export class Router {
             this.settleDecision(decision, outcome, "The user ignored this question. No permission was granted.", "user", null);
             if (decision.source === "rpc_ui")
                 this.store.after(() => answerDialog(decision, dialogResponse(decision, "declined", "")));
+            if (decision.source === "work_order") {
+                this.workOrderChoice(decision, outcome, "The user ignored this question.");
+                return { decisionId: decision.id, threadId: decision.thread_id, outcome };
+            }
             // A finished worktree must not start another run just to repeat the question.
             const deliveryId = this.createDelivery({ threadId: decision.thread_id, origin: "decision_answer", sourceRef: decision.id, reason: "ignored", wakes: decision.source !== "worktree" });
             return { decisionId: decision.id, threadId: decision.thread_id, outcome, deliveryId };
@@ -712,11 +720,19 @@ export class Router {
                 if (outcome === "approved")
                     answer = this.approvedToolAnswer(decision, message, answer, b.confirmed);
             }
+            else if (source === "work_order") {
+                // The work-order question is a normal question with options; the coordinator interprets the user's reply, as for tool questions.
+            }
             else if (outcome !== "declined") {
                 if (method !== "confirm")
                     dialogResponse(decision, outcome, answer); // Refuse an unusable answer before asking.
                 this.requireApproval(decision, message, method !== "confirm" ? (options.length ? options.filter((o) => o.toLowerCase() === answer.trim().toLowerCase()) : [answer]) : YES, method === "select" || method === "input" || method === "editor" ? `answer "${answer.slice(0, 80)}"` : "approve", b.confirmed, method === "confirm" ? "approval" : "exact");
             }
+        }
+        if (decision.source === "work_order") {
+            this.settleDecision(decision, outcome, answer, by, message?.id ?? null);
+            this.workOrderChoice(decision, outcome, answer);
+            return { decisionId: decision.id, threadId: decision.thread_id, outcome };
         }
         if (decision.source === "rpc_ui") {
             const response = dialogResponse(decision, outcome, answer);
@@ -783,12 +799,21 @@ export class Router {
         const body = text(b.message, "message", 4000);
         if (target.state === "resolved")
             return { delivered: false, reason: "TARGET_RESOLVED" };
-        const lastUser = this.store.get(`SELECT MAX(created_at) AS at FROM deliveries WHERE thread_id IN (?,?)
-      AND origin IN ('task','project_relay','direct_thread','decision_answer')`, fromId, target.id)?.at ?? 0;
-        const since = Math.max(Date.now() - PEER_WINDOW_MS, lastUser);
+        const deliveryGate = this.delivery?.peerGate(fromId, target.id) ?? null;
+        let since = 0;
+        if (deliveryGate)
+            since = deliveryGate.since;
+        else {
+            const lastUser = this.store.get(`SELECT MAX(created_at) AS at FROM deliveries WHERE thread_id IN (?,?)
+        AND origin IN ('task','project_relay','direct_thread','decision_answer')`, fromId, target.id)?.at ?? 0;
+            since = Math.max(Date.now() - PEER_WINDOW_MS, lastUser);
+        }
         const count = this.store.get("SELECT COUNT(*) AS n FROM peer_messages WHERE from_thread_id=? AND to_thread_id=? AND created_at>? AND status<>'rejected'", fromId, target.id, since).n;
-        if (count >= PEER_LIMIT)
-            throw new WireError("PEER_LOOP_LIMIT", `${PEER_LIMIT} messages already went to ${target.id} in 10 minutes without the user stepping in. Use request_decision to involve the user.`);
+        if (count >= PEER_LIMIT) {
+            throw new WireError("PEER_LOOP_LIMIT", deliveryGate
+                ? `${PEER_LIMIT} messages already went to ${target.id} this round without settling it. The coordinator has been told about the communication breakdown; use request_decision if the user must decide.`
+                : `${PEER_LIMIT} messages already went to ${target.id} in 10 minutes without the user stepping in. Use request_decision to involve the user.`, deliveryGate ? { deliveryEscalation: { orderId: deliveryGate.order.id, fromId, toId: target.id } } : undefined);
+        }
         const id = this.store.nextId("P");
         this.store.run("INSERT INTO peer_messages VALUES (?,?,?,?,?,?,'queued',?)", id, this.store.projectId, fromId, target.id, summary, body, Date.now());
         this.store.emit("peer_message", target.id, { id, from: fromId, to: target.id, summary, fromTitle: this.store.threadRow(fromId).title, toTitle: target.title });

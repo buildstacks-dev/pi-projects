@@ -11,7 +11,7 @@ const LEFT = "[A Pi Projects message about a project this conversation has left.
 /** Present for as long as a conversation holds a project, or is a worker. */
 const POLICIES = ["pi-projects-policy", "pi-projects-worker"];
 /** Every section that holds one project's data. */
-const PROJECT = ["project-instructions", MEMORY, STATE, "project-worktree", "project-files"];
+const PROJECT = ["project-instructions", MEMORY, STATE, "project-worktree", "project-delivery", "project-files"];
 export const memorySection = (dir, index) => index.trim() ? `Notes are in ${dir}. Read one when its title is relevant.\n${index.trim()}` : "";
 const unwrap = (name, value) => value.startsWith(`<${name}>\n`) && value.endsWith(`\n</${name}>`) ? value.slice(name.length + 3, -name.length - 4) : value;
 /** The project a section describes, so one project's data is never patched onto another's. */
@@ -29,7 +29,7 @@ export function recordedSection(ctx, name, projectId) {
     return projectId && ownerOf(name, text) !== projectId ? undefined : text;
 }
 /** How each list is joined, and where it can be split. Titles may hold a separator too, so an item has to start with its ID. */
-const LISTS = { "Available models": [", ", /, /], Resolved: ["; ", /; (?=T\d+ )/], "Kept worktrees": ["; ", /; (?=T\d+ on )/], "Pinned files": ["; ", /; (?=A\d+ )/] };
+const LISTS = { "Available models": [", ", /, /], Resolved: ["; ", /; (?=T\d+ )/], "Kept worktrees": ["; ", /; (?=T\d+ on )/], "Pinned files": ["; ", /; (?=A\d+ )/], Workflows: ["; ", /; /] };
 /** Splits a section into items that can change on their own. */
 function parse(name, text) {
     const items = new Map();
@@ -41,7 +41,7 @@ function parse(name, text) {
         items.set(key, { kind, id, line, list });
     };
     for (const line of text.split("\n")) {
-        if (!line.trim() || line === "Open threads:" || line === "Questions waiting for the user:")
+        if (!line.trim() || line === "Open threads:" || line === "Questions waiting for the user:" || line === "Active deliveries:")
             continue;
         let match;
         if (name === MEMORY) {
@@ -50,13 +50,15 @@ function parse(name, text) {
             else
                 add("other", line, line);
         }
+        else if ((match = /^- (D\d+) · /.exec(line)))
+            add("delivery", match[1], line);
         else if ((match = /^- (T\d+) · /.exec(line)))
             add("thread", thread = match[1], line);
         else if (thread && line.startsWith("  latest report: "))
             add("report", thread, `${thread} ${line.trim()}`);
         else if ((match = /^\d+\. (DEC\d+) /.exec(line)))
             add("question", match[1], line);
-        else if ((match = /^(Project ID|Project progress|Project|Folders|Default model|Available models|Kept worktrees|Resolved|Pinned files)(?: \([^)]*\))?: /.exec(line))) {
+        else if ((match = /^(Project ID|Project progress|Project data|Project|Folders|Default model|Available models|Workflows|Kept worktrees|Resolved|Pinned files)(?: \([^)]*\))?: /.exec(line))) {
             const how = LISTS[match[1]];
             add("label", match[1], line, how ? [match[1], how[0], line.slice(match[0].length).split(how[1])] : undefined);
         }
