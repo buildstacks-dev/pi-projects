@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The docs are reorganized: `docs/ARCHITECTURE.md` replaces the old `docs/architecture.html` page with a one-page description of the processes, the life of a message, state ownership and known structural smells. The original engineering spec moved into `docs/` and is marked historical, and the README now leads with what the plugin does so its value is visible in the first seconds.
+
 ## [0.1.0-beta]
 
 First npm beta candidate. The earlier `0.8.0-beta.1` was a development build. If you used that build, select `0.1.0-beta` explicitly: Pi may skip the changelog because the version number is lower.

@@ -2,7 +2,7 @@
 
 A Pi extension that runs several Pi agents from one conversation: a coordinator, worker threads, worktrees and background jobs, with panes in Rex. TypeScript, no runtime dependencies.
 
-Read this first. Then open only what your task needs: [DEVELOPMENT.md](DEVELOPMENT.md) for how to build, test and debug, [docs/architecture.html](docs/architecture.html) for how it works and why, [README.md](README.md) for what users see. `Pi-Projects-Engineering-Spec-v0.4.md` is the original plan and is out of date; the code wins.
+Read this first. Then open only what your task needs: [DEVELOPMENT.md](DEVELOPMENT.md) for how to build, test and debug, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how it works and why, [README.md](README.md) for what users see. `docs/Pi-Projects-Engineering-Spec-v0.4.md` is the original plan and is out of date; the code wins.
 
 ## The one thing that can hurt someone
 
@@ -63,7 +63,7 @@ npm run build && node --test --test-name-pattern="part of the name" dist/src/tes
 - Make the smallest change that fixes the cause. Report unrelated problems instead of fixing them.
 - Text for the user is plain and short: what happened, then what to do.
 - Every behaviour change gets a test that fails without it. Never weaken a test to get it to pass.
-- User-visible changes also update `README.md`, `HELP` in `extensions/policy.ts` and `CHANGELOG.md` under "Unreleased". Changes to how it works update `docs/architecture.html`.
+- User-visible changes also update `README.md`, `HELP` in `extensions/policy.ts` and `CHANGELOG.md` under "Unreleased". Changes to how it works update `docs/ARCHITECTURE.md`.
 
 ## Traps we have already hit
 

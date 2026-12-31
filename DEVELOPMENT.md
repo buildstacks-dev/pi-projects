@@ -1,6 +1,6 @@
 # Developing Pi Projects
 
-How to set up, build, test, debug and ship a change. For the rules a change must respect, read [AGENTS.md](AGENTS.md). For how the parts work and why, open [docs/architecture.html](docs/architecture.html) in a browser.
+How to set up, build, test, debug and ship a change. For the rules a change must respect, read [AGENTS.md](AGENTS.md). For how the parts work and why, read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Set up
 
@@ -156,7 +156,7 @@ For panes, check a normal, a narrow and a very short size, and both a dark and a
 
 ## Send a change
 
-1. Update `CHANGELOG.md` under "Unreleased", in words a user would understand. Update the README, `HELP` and the architecture page where they no longer match.
+1. Update `CHANGELOG.md` under "Unreleased", in words a user would understand. Update the README, `HELP` and `docs/ARCHITECTURE.md` where they no longer match.
 2. Build, run all tests, and commit the source together with `dist/`.
 3. Push your branch and open a pull request: what changed, how you checked it, known gaps. Use "Fixes #N", or "Part of #N" when the issue should stay open.
 4. Someone other than the author reviews it by running it, not only by reading it. The review is a comment on the pull request that names the commit, with blocking and optional findings kept apart.
