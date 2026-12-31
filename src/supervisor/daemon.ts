@@ -17,7 +17,7 @@ import { JobManager } from "./jobs.js";
 import { type DeliveryPrecheck, DeliveryManager } from "./deliver.js";
 import { listMemory, readMemoryIndex, retireMemory, updateMemory } from "./memory.js";
 import { LEVELS, modelName, Router, text } from "./router.js";
-import { type ModelEntry, outsideAgentFor, parseLearnedApis, parseModelCatalog, piDefaultFromSettings } from "./outside.js";
+import { type ModelEntry, outsideAgentFor, parseLearnedApis, parseModelCatalog, parseModelCost, piDefaultFromSettings } from "./outside.js";
 import { Scheduler } from "./scheduler.js";
 import { UpdateWatch } from "./update-watch.js";
 import { killGroup, killProcess, Logger, pidStartedAt, sameProcess } from "./util.js";
@@ -548,10 +548,11 @@ export class Daemon {
         if (outside && !this.acked(thread.id) && b.outsideConfirmed !== true) throw new WireError("NEEDS_CONFIRM", outside.notice, { outside });
         if (outside && b.outsideConfirmed === true) this.markAcked(thread.id);
         const busy = this.runner.isBusy(thread.id);
-        store.run("UPDATE threads SET model=?, thinking_level=?, model_reason=NULL, rev=rev+1 WHERE id=?", model, level, thread.id);
+        const reason = typeof b.modelReason === "string" && b.modelReason.trim() ? b.modelReason.trim().slice(0, 200) : null;
+        store.run("UPDATE threads SET model=?, thinking_level=?, model_reason=?, rev=rev+1 WHERE id=?", model, level, reason, thread.id);
         const again = !busy && b.retry === true && ["failed", "interrupted", "stopped"].includes(thread.state);
         if (again) this.retry(thread);
-        store.emit("thread_model_changed", thread.id, { model, thinkingLevel: level });
+        store.emit("thread_model_changed", thread.id, { model, thinkingLevel: level, reason });
         store.after(() => this.runner.reconfigure(thread.id));
         return {
           threadId: thread.id, title: thread.title, model: model ?? store.projectRow().default_model ?? "Pi's default", thinkingLevel: level,
@@ -599,7 +600,8 @@ export class Daemon {
           if (!model || seen.has(model)) continue;
           seen.add(model);
           const provider = typeof raw.provider === "string" && raw.provider.trim() ? raw.provider.trim().slice(0, 80) : model.slice(0, model.indexOf("/"));
-          models.push({ model, api, provider });
+          const cost = parseModelCost(raw.cost);
+          models.push({ model, api, provider, ...(cost ? { cost } : {}) });
         }
         const json = JSON.stringify(models);
         if (store.state("model_catalog") !== json) {

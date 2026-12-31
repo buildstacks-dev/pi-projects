@@ -798,6 +798,7 @@ describe("deliver workflows", { concurrency: 4 }, () => {
       const old = new DatabaseSync(paths.db);
       for (const table of ["work_orders", "work_order_members", "work_order_rounds", "work_order_reviews", "work_order_answers"]) old.exec(`DROP TABLE ${table}`);
       old.exec("ALTER TABLE decisions DROP COLUMN work_order_id");
+      old.exec("ALTER TABLE runs DROP COLUMN model");
       old.exec("UPDATE schema_migrations SET version=3");
       old.prepare("INSERT INTO threads (id,project_id,title,brief,state,cwd,session_file,thinking_level,last_activity_at,created_at) VALUES ('T01',?,?,?,?,?,?,?,?,?)")
         .run("P-old00001", "Old thread", "old brief", "idle", paths.dir, path.join(paths.sessions, "T01.jsonl"), "low", 1, 1);
@@ -808,7 +809,8 @@ describe("deliver workflows", { concurrency: 4 }, () => {
         assert.equal(reopened.threadRow("T01")!.title, "Old thread");
         assert.ok(reopened.get("SELECT 1 AS x FROM work_orders LIMIT 1") === undefined);
         reopened.run("UPDATE decisions SET work_order_id=NULL WHERE 1=0");
-        assert.equal(Number(reopened.get("SELECT MAX(version) AS version FROM schema_migrations")!.version), 4);
+        assert.ok(reopened.all("PRAGMA table_info(runs)").some((c: any) => c.name === "model"), "the v5 runs.model column is back");
+        assert.equal(Number(reopened.get("SELECT MAX(version) AS version FROM schema_migrations")!.version), 5);
       } finally { reopened.close(); }
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });

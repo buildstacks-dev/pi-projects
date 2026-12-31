@@ -176,9 +176,9 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
       return next.client.request(op, body, timeoutMs, id);
     });
   }
-  /** Every model Pi knows in this conversation, with its API and the provider's own name. */
-  function modelCatalog(ctx: ExtensionContext): { model: string; api: string; provider: string }[] {
-    const models = new Map<string, { model: string; api: string; provider: string }>();
+  /** Every model Pi knows in this conversation, with its API, the provider's own name and its prices per million tokens. */
+  function modelCatalog(ctx: ExtensionContext): { model: string; api: string; provider: string; cost?: unknown }[] {
+    const models = new Map<string, { model: string; api: string; provider: string; cost?: unknown }>();
     let all: any[] = [];
     try { all = [...(ctx.scopedModels ?? []).map((s) => s.model), ...ctx.modelRegistry.getAll()]; } catch { return []; }
     for (const m of all) {
@@ -187,7 +187,13 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
       if (models.has(model)) continue;
       let provider = m.provider;
       try { provider = ctx.modelRegistry.getProviderDisplayName(m.provider) || m.provider; } catch {}
-      models.set(model, { model, api: String(m.api ?? ""), provider });
+      // Prices let the supervisor's /project report break cost down by token kind; only plain numbers cross the wire.
+      const cost = m.cost && typeof m.cost === "object" ? Object.fromEntries(
+        ["input", "output", "cacheRead", "cacheWrite"].flatMap((k) => typeof m.cost[k] === "number" ? [[k, m.cost[k]]] : []))
+        : undefined;
+      const tiers = Array.isArray(m.cost?.tiers) ? m.cost.tiers.slice(0, 8).map((t: any) => Object.fromEntries(
+        ["inputTokensAbove", "input", "output", "cacheRead", "cacheWrite"].flatMap((k) => typeof t?.[k] === "number" ? [[k, t[k]]] : []))) : undefined;
+      models.set(model, { model, api: String(m.api ?? ""), provider, ...(cost && Object.keys(cost).length ? { cost: tiers?.length ? { ...cost, tiers } : cost } : {}) });
     }
     return [...models.values()];
   }
@@ -960,6 +966,7 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     threadId: Type.String(), userMessageId: Type.String({ description: "The user message that asks for the change" }),
     model: Type.Optional(Type.String({ description: 'provider/modelId, or "default" for the project default' })),
     thinkingLevel: Type.Optional(StringEnum(thinkingLevels)),
+    modelReason: Type.Optional(Type.String({ maxLength: 200, description: "One short line saying why, for example what the user asked for; shown in the thread header and the project report" })),
     retry: Type.Optional(Type.Boolean({ description: "Also run a failed, interrupted or stopped thread again" })),
   }), (r) => `${r.threadId} · ${r.title} uses ${r.model} (${r.thinkingLevel}) ${r.applies}.`,
   (params, ctx) => { if (params.model !== "default") checkModel(params.model, ctx); return params; });
