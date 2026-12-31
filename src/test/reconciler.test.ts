@@ -19,7 +19,13 @@ const writeState = (s) => { const tmp = file + "." + process.pid + ".tmp"; fs.wr
 const REX = `#!${process.execPath}
 ${LOCK}
 const a = process.argv.slice(2), out = (v) => console.log(typeof v === "string" ? v : JSON.stringify(v));
-if (a[0] === "events") setInterval(() => {}, 1000);
+if (a[0] === "events") {
+  const parent = process.ppid;
+  process.stdin.resume();
+  process.stdin.on("end", () => process.exit(0));
+  process.stdin.on("error", () => process.exit(0));
+  setInterval(() => { if (process.ppid !== parent || process.ppid === 1) process.exit(0); }, 250);
+}
 else {
   let code = 0;
   acquire();
@@ -103,7 +109,13 @@ test("opening a thread switches the app that owns the pane where the key was pre
 const SLOW_REX = `#!${process.execPath}
 ${LOCK}
 const a = process.argv.slice(2), out = (v) => console.log(typeof v === "string" ? v : JSON.stringify(v));
-if (a[0] === "events") setInterval(() => {}, 1000);
+if (a[0] === "events") {
+  const parent = process.ppid;
+  process.stdin.resume();
+  process.stdin.on("end", () => process.exit(0));
+  process.stdin.on("error", () => process.exit(0));
+  setInterval(() => { if (process.ppid !== parent || process.ppid === 1) process.exit(0); }, 250);
+}
 else if (a[0] === "split") {
   let id;
   acquire();

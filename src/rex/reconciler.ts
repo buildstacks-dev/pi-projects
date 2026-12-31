@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { WireError } from "../protocol/wire.js";
 import { pidStartedAt } from "../supervisor/util.js";
-import { RexAdapter } from "./adapter.js";
+import { RexAdapter, type EventProcess } from "./adapter.js";
 
 interface View { blockId: string; windowId?: string; attached: boolean; seenAt: number }
 type Saved = Record<string, { blockId: string; windowId?: string }>;
@@ -17,6 +17,7 @@ export class RexReconciler {
   private views = new Map<string, View>();
   private opening = new Map<string, { epoch: number; work: Promise<void> }>();
   private stopEvents?: () => void;
+  private eventPid?: number;
   private rex?: RexAdapter;
   private block?: string;
   /** Bumped when panes are closed, so an open that was already in flight closes what it made. */
@@ -24,7 +25,8 @@ export class RexReconciler {
   /** Pane ids that belonged to an older epoch; a late viewer hello for one must not become the scope's pane again. */
   private staleBlocks = new Set<string>();
 
-  constructor(private readonly command: ViewerCommand, private readonly log: (message: string) => void, private readonly saved?: ViewStore) {
+  constructor(private readonly command: ViewerCommand, private readonly log: (message: string) => void, private readonly saved?: ViewStore,
+    private readonly onEvents?: (process: EventProcess | null) => void) {
     for (const [scope, view] of Object.entries(saved?.load() ?? {})) this.views.set(scope, { ...view, attached: false, seenAt: Date.now() });
   }
   private set(scope: string, view: View): void { this.views.set(scope, view); this.save(); }
@@ -33,11 +35,20 @@ export class RexReconciler {
 
   get available(): boolean { return !!this.rex && !!this.block; }
 
+  private stopListening(): void {
+    const stop = this.stopEvents;
+    this.stopEvents = undefined;
+    if (!stop) return;
+    const pid = this.eventPid;
+    this.eventPid = undefined;
+    if (pid !== undefined) this.onEvents?.(null);
+    stop();
+  }
   /** The coordinator can move to another pane or reopen, so its latest hello always wins. */
   setCoordinator(bin: string | undefined, block: string | undefined): void {
-    if (!bin || !block) { this.stopEvents?.(); this.stopEvents = this.rex = this.block = undefined; return; }
+    if (!bin || !block) { this.stopListening(); this.rex = this.block = undefined; return; }
     if (this.block === block && this.rex?.bin === bin) return;
-    this.stopEvents?.();
+    this.stopListening();
     this.rex = new RexAdapter(bin);
     this.block = block;
     // The user may have started Pi in a pane that Rex restored as a shell.
@@ -46,6 +57,13 @@ export class RexReconciler {
       if (!/clos|remov|exit/.test(String(event.type))) return;
       const ids = JSON.stringify(event);
       for (const [scope, view] of this.views) if (!view.attached && ids.includes(view.blockId)) this.forget(scope);
+    }, {
+      started: (proc) => { this.eventPid = proc.pid; this.onEvents?.(proc); },
+      ended: (proc) => {
+        if (this.eventPid !== proc.pid) return;
+        this.eventPid = undefined;
+        this.onEvents?.(null);
+      },
     });
   }
   attached(scope: string, blockId: string | undefined): void {
@@ -214,7 +232,7 @@ export class RexReconciler {
     }));
     for (const [scope, view] of [...this.views]) if (closing.has(view.blockId) && this.views.get(scope) === view) this.forget(scope);
   }
-  dispose(): void { this.stopEvents?.(); }
+  dispose(): void { this.stopListening(); }
 }
 const commandOf = (pid: number): string => { try { return execFileSync("ps", ["-ww", "-o", "command=", "-p", String(pid)], { encoding: "utf8" }); } catch { return ""; } };
 const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

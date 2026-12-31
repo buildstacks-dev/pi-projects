@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { isExecutable, which } from "../config/preflight.js";
 import { LineDecoder } from "../protocol/wire.js";
+import { pidStartedAt } from "../supervisor/util.js";
 const MIN_REVISION = 31;
 // Never run Rex.app/Contents/MacOS/Rex: that is the GUI, which ignores CLI flags and hangs.
 const HELPER = "Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";
@@ -99,14 +100,43 @@ export class RexAdapter {
         await this.exec(["-C", pane.block.owner, "do", "session.select", `session_id=${pane.session_id}`, `window_id=${windowId}`], 5000);
     }
     /** Layout events, pushed by Rex. Returns a function that stops listening. */
-    events(block, onEvent) {
-        const child = spawn(this.bin, ["events", "-s", block, "--json"], { stdio: ["ignore", "pipe", "ignore"] });
+    events(block, onEvent, hooks) {
+        // Keeping stdin open gives the child EOF when this process dies, even by SIGKILL.
+        const child = spawn(this.bin, ["events", "-s", block, "--json"], { stdio: ["pipe", "pipe", "ignore"] });
+        child.stdin?.on("error", () => { });
         const decoder = new LineDecoder((line) => { try {
             onEvent(JSON.parse(line));
         }
         catch { } });
         child.stdout.on("data", (chunk) => decoder.push(chunk));
         child.on("error", () => { });
-        return () => { child.kill(); };
+        const proc = { pid: child.pid ?? 0, startedAt: child.pid ? pidStartedAt(child.pid) : null };
+        if (proc.pid)
+            hooks?.started?.(proc);
+        let exited = false, killTimer, stopped = false;
+        child.on("exit", () => {
+            exited = true;
+            if (killTimer)
+                clearTimeout(killTimer);
+            if (proc.pid)
+                hooks?.ended?.(proc);
+        });
+        return () => {
+            if (stopped)
+                return;
+            stopped = true;
+            if (exited)
+                return;
+            try {
+                child.kill("SIGTERM");
+            }
+            catch { }
+            killTimer = setTimeout(() => { if (!exited)
+                try {
+                    child.kill("SIGKILL");
+                }
+                catch { } }, 1000);
+            killTimer.unref?.();
+        };
     }
 }

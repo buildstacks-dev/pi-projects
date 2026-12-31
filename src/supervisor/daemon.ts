@@ -9,6 +9,7 @@ import { formatSystem } from "../protocol/relay.js";
 import { type Palette, parsePalette } from "../protocol/palette.js";
 import { type DurableEvent, LineDecoder, PROTOCOL, type ProgressItem, type Role, type Snapshot, type ThreadDetail, type ThreadView, VERSION, WireError, type Work as ProjectWork, workOf } from "../protocol/wire.js";
 import { RexReconciler } from "../rex/reconciler.js";
+import type { EventProcess } from "../rex/adapter.js";
 import { createRepo, firstCommitProblem, inspectRepo, previewFirstCommit, type Work } from "../git/worktrees.js";
 import { checkedPath, stageArtifact } from "./artifacts.js";
 import { allowedRoots, type Core, DEFAULT_TIMINGS, threadRoots, type Timings } from "./core.js";
@@ -18,7 +19,7 @@ import { LEVELS, modelName, Router, text } from "./router.js";
 import { type ModelEntry, outsideAgentFor, parseLearnedApis, parseModelCatalog, piDefaultFromSettings } from "./outside.js";
 import { Scheduler } from "./scheduler.js";
 import { UpdateWatch } from "./update-watch.js";
-import { killGroup, Logger, pidStartedAt, sameProcess } from "./util.js";
+import { killGroup, killProcess, Logger, pidStartedAt, sameProcess } from "./util.js";
 import { WorkerRunner } from "./worker-runner.js";
 import { LogWriter } from "./log-writer.js";
 import { parseAction, WorktreeManager, worktreeOf } from "./worktree-manager.js";
@@ -119,7 +120,7 @@ export class Daemon {
       }, (message) => this.log.write(message), {
         load: () => JSON.parse(this.store.state("rex_views") ?? "{}"),
         save: (views) => this.store.tx(() => this.store.setState("rex_views", JSON.stringify(views))),
-      });
+      }, (process) => this.trackRexEvents(process));
       this.store.onEvents = (events) => this.broadcast(events);
       await this.recover();
       this.grandfatherOutside();
@@ -185,14 +186,26 @@ export class Daemon {
     if (code !== "ECONNREFUSED") throw new Error(`Another process answers on ${file} (${code})`);
     rmSync(file, { force: true });
   }
+  private trackRexEvents(process: EventProcess | null): void {
+    if (!this.store || this.finished) return;
+    try {
+      this.store.tx(() => process
+        ? this.store.setState("rex_events_process", JSON.stringify({ pid: process.pid, pid_started_at: process.startedAt }))
+        : this.store.run("DELETE FROM project_state WHERE key = 'rex_events_process'"));
+    } catch {}
+  }
   /** Runs before any client can connect. Nothing interrupted is rerun automatically. */
   private async recover(): Promise<void> {
     const { store } = this;
     const live = store.all("SELECT * FROM runs WHERE status IN ('starting','running')");
     const processes = [...store.all("SELECT pid, pid_started_at FROM worker_processes"), ...live];
     await Promise.all(processes.filter((p) => sameProcess(p.pid, p.pid_started_at)).map((p) => killGroup(p.pid)));
+    let rexEvents: { pid?: number; pid_started_at?: string | null } = {};
+    try { rexEvents = JSON.parse(store.state("rex_events_process") ?? "{}"); } catch {}
+    if (rexEvents.pid) await killProcess(rexEvents.pid, rexEvents.pid_started_at ?? null);
     store.tx(() => {
       store.run("DELETE FROM worker_processes");
+      store.run("DELETE FROM project_state WHERE key = 'rex_events_process'");
       for (const run of live) {
         store.run("UPDATE runs SET status='interrupted', ended_at=?, stop_reason='supervisor restarted' WHERE id=?", Date.now(), run.id);
         if (store.threadRow(run.thread_id)!.state !== "resolved")
@@ -729,7 +742,7 @@ export class Daemon {
     if ((tree || by === "user") && store.pendingDecisions(thread.id).length) throw new WireError("BAD_REQUEST", `Answer ${thread.id}'s open questions first`);
     if (by === "user" || (tree && by === "coordinator")) {
       if (this.runner.isBusy(thread.id) || !["idle", "stopped", "failed", "interrupted"].includes(thread.state))
-        throw new WireError("BAD_REQUEST", `Wait for ${thread.id} to finish or stop it first with /stop-task ${thread.id}`);
+        throw new WireError("BAD_REQUEST", `Wait for ${thread.id} to finish or stop it first with /project stop-task ${thread.id}`);
     }
     const jobs = this.jobs.running(thread.id);
     if (jobs.length) throw new WireError("JOBS_RUNNING", `${thread.id} still has running jobs: ${jobs.map((j) => `${j.id} ${j.description}`).join(", ")}. Stop them first, or leave the thread open.`);

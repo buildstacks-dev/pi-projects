@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A supervisor that crashes or is killed no longer leaves its `rex events` child running: the child exits when its stdin closes, and a new supervisor stops any surviving child from the previous one before accepting clients. The test harness now cleans up its supervisors, coordinators and Rex stand-in processes on failure or interruption, so `npm test` leaves no test processes behind.
 - The docs are reorganized: `docs/ARCHITECTURE.md` replaces the old `docs/architecture.html` page with a one-page description of the processes, the life of a message, state ownership and known structural smells. The original engineering spec moved into `docs/` and is marked historical, and the README now leads with what the plugin does so its value is visible in the first seconds.
 
 ## [0.1.0-beta]
