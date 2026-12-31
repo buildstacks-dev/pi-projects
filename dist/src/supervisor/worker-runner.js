@@ -60,6 +60,7 @@ export class WorkerRunner {
     wireDialogs = new Map();
     screen;
     shuttingDown = false;
+    delivery;
     constructor(core, router) {
         this.core = core;
         this.router = router;
@@ -156,9 +157,11 @@ export class WorkerRunner {
         w.settingsTrusted = trust.trusted;
         w.freshSession = !existsSync(thread.session_file);
         this.store.setState(`notice:${thread.id}`, trust.notice);
+        const deliveryRole = this.delivery?.roleOf(thread.id)?.role;
         const env = {
             ...workerEnv(), ...extra, PI_PROJECT_ROLE: "worker", PI_PROJECT_ID: this.store.projectId, PI_THREAD_ID: thread.id,
             PI_WORKER_TOKEN: w.token, PI_SUPERVISOR_SOCK: this.core.paths.socket, PI_CODING_AGENT_DIR: this.core.agentDir,
+            ...(deliveryRole ? { PI_DELIVERY_ROLE: deliveryRole } : {}),
         };
         w.proc = new RpcWorkerProcess(this.core.piBin, ["--mode", "rpc", "--session", thread.session_file, "-e", this.core.workerBridge, ...trust.args], { cwd: thread.cwd, env }, (event) => this.onEvent(w, event));
         if (w.proc.pid)
@@ -401,8 +404,10 @@ export class WorkerRunner {
         w.active = false;
         w.idleSince = Date.now();
         const settledRun = w.runId;
+        let settledFailure = null;
         const resolved = this.store.tx(() => {
             const failure = this.finish(w, aborted, stats);
+            settledFailure = failure;
             const thread = this.store.threadRow(w.threadId);
             if (thread.state === "resolved")
                 return true;
@@ -423,6 +428,12 @@ export class WorkerRunner {
         });
         if (resolved)
             await this.end(w);
+        if (!resolved && !this.shuttingDown && this.delivery && this.delivery.isMember(w.threadId)) {
+            if (settledFailure || aborted)
+                this.delivery.onMemberFailure(w.threadId, settledFailure ?? "The run was interrupted.");
+            else if (this.store.threadRow(w.threadId)?.state === "idle")
+                this.delivery.onMemberSettled(w.threadId);
+        }
         this.core.wake();
     }
     keepResolved(w, state) {
@@ -435,7 +446,7 @@ export class WorkerRunner {
         const failure = aborted ? "The run was interrupted." : w.lastError;
         const runId = w.runId;
         this.endRun(w, aborted ? "aborted" : failure ? "failed" : "settled", failure, stats);
-        if (!failure && run && run.channel_actions === 0 && w.lastText.trim())
+        if (!failure && run && run.channel_actions === 0 && w.lastText.trim() && !this.delivery?.isMember(w.threadId))
             this.postUpdate(w.threadId, runId, { text: clip(w.lastText.trim(), 6000), notifyProjectChat: true, fallback: true });
         return failure;
     }
@@ -457,6 +468,8 @@ export class WorkerRunner {
             this.store.run("UPDATE deliveries SET status='queued' WHERE thread_id=? AND status='accepted'", w.threadId);
             this.store.setThreadState(w.threadId, "failed", { error: message });
         });
+        if (!this.shuttingDown && this.delivery?.isMember(w.threadId))
+            this.delivery.onMemberFailure(w.threadId, message);
         void this.end(w);
     }
     dropDialogs(threadId) {
@@ -468,11 +481,13 @@ export class WorkerRunner {
         if (w.dying || w.stopping || this.shuttingDown)
             return;
         this.workers.delete(w.threadId);
+        let ended = null;
         this.store.tx(() => {
             this.store.run("DELETE FROM worker_processes WHERE thread_id=?", w.threadId);
             if (!w.active)
                 return;
             const message = `The worker process ended unexpectedly (${signal ?? `exit ${code}`}). ${w.proc.stderrTail.trim().slice(-500)}`.trim();
+            ended = message;
             this.endRun(w, "interrupted", message);
             this.dropDialogs(w.threadId);
             this.store.run("UPDATE deliveries SET status='queued' WHERE thread_id=? AND status='accepted'", w.threadId);
@@ -481,6 +496,8 @@ export class WorkerRunner {
         });
         w.active = false;
         w.dying = true;
+        if (ended && !this.shuttingDown && this.delivery?.isMember(w.threadId) && this.store.threadRow(w.threadId)?.state !== "resolved")
+            this.delivery.onMemberFailure(w.threadId, ended);
         this.core.wake();
     }
     // Events from Pi --------------------------------------------------------------------------------------------------------------

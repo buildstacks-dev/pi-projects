@@ -67,6 +67,18 @@ export async function inspectRepo(cwd: string): Promise<RepoState> {
     throw new GitError(`${cwd} is not in the last commit of ${root}, so it would be missing from a worktree. Commit it first`);
   return { state: "ready", root, branch, head, changed: await changes(root) };
 }
+export async function worktreeStatus(folder: string): Promise<{ head: string; branch: string | null; dirty: string[] }> {
+  return {
+    head: (await git(folder, ["rev-parse", "HEAD"])).trim(),
+    branch: await line(folder, ["symbolic-ref", "-q", "--short", "HEAD"]),
+    dirty: await changes(folder),
+  };
+}
+export async function resolveCommit(root: string, ref: string): Promise<string> {
+  if (!ref.trim() || ref.startsWith("-")) throw new GitError(`${ref} is not a valid commit`);
+  try { return (await git(root, ["rev-parse", "--verify", `${ref}^{commit}`])).trim(); }
+  catch { throw new GitError(`${ref} is not a commit in ${root}`); }
+}
 async function changes(cwd: string): Promise<string[]> {
   const fields = list(await git(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=normal"]));
   const files: string[] = [];
@@ -135,6 +147,38 @@ export async function removeWorktree(root: string, folder: string, branch: strin
   if (await branchExists(root, branch)) await git(root, ["branch", "-D", branch]);
 }
 
+/** A detached worktree at one commit, for a reviewer or a check. No branch is created or touched. */
+export async function addDetachedWorktree(root: string, folder: string, commit: string): Promise<void> {
+  await mkdir(path.dirname(folder), { recursive: true, mode: 0o700 });
+  await git(root, ["worktree", "prune"]).catch(() => {});
+  await rm(folder, { recursive: true, force: true, maxRetries: 3 });
+  await git(root, ["worktree", "add", "--detach", "--force", folder, commit], { timeout: SLOW });
+}
+export async function removeDetachedWorktree(root: string, folder: string): Promise<void> {
+  await git(root, ["worktree", "remove", "--force", "--force", folder]).catch(() => {});
+  await rm(folder, { recursive: true, force: true, maxRetries: 3 });
+  await git(root, ["worktree", "prune"]).catch(() => {});
+}
+/** Makes (or repairs) a branch-backed worktree. Returns whether it was created or recreated. */
+export async function ensureBranchWorktree(root: string, folder: string, branch: string, base?: string): Promise<boolean> {
+  const exists = await branchExists(root, branch);
+  if (exists && existsSync(folder)) {
+    const status = await worktreeStatus(folder).catch(() => null);
+    if (status?.branch === branch) return false;
+  }
+  if (exists) {
+    await git(root, ["worktree", "remove", "--force", "--force", folder]).catch(() => {});
+    await rm(folder, { recursive: true, force: true, maxRetries: 3 });
+    await git(root, ["worktree", "prune"]).catch(() => {});
+    await addWorktree(root, folder, branch);
+    return true;
+  }
+  await mkdir(path.dirname(folder), { recursive: true, mode: 0o700 });
+  await git(root, ["worktree", "prune"]).catch(() => {});
+  await rm(folder, { recursive: true, force: true, maxRetries: 3 });
+  await addWorktree(root, folder, branch, base);
+  return true;
+}
 /** How to copy a folder without using disk space, or null where the disk cannot do that and a copy could take gigabytes. */
 async function cloneMode(from: string, to: string): Promise<number | null> {
   if (process.platform !== "darwin") return constants.COPYFILE_FICLONE_FORCE; // Fails at the first file if it cannot.

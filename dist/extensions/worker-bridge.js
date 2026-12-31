@@ -40,10 +40,32 @@ export function usesScreen(name, source) {
     const file = /[^/]+(\/index)?\.[a-z]+$/i.exec(source.path)?.[0] ?? "";
     return (/^(npm|git):/.test(source.source) && SCREEN.test(source.source)) || SCREEN.test(file);
 }
+function deliverySection(d) {
+    if (!d)
+        return "";
+    const where = d.role === "implementer"
+        ? (d.output === "commit"
+            ? `Work in your own branch${d.branch ? ` ${d.branch}` : ""}${d.worktreePath ? ` in ${d.worktreePath}` : ""}. Commit your work there; nothing is pushed.`
+            : `Work in the project folder and put the phase's result in the output folder ${d.outputDir ?? "(given in the phase task)"}.`)
+        : `Work in your own copy at the exact version: ${d.worktreePath ?? "(given in the review request)"}. Do not change the implementer's branch or the submitted files.`;
+    const roleLine = d.role === "implementer"
+        ? "You are this phase's worker. Do the work and call submit_work once. When reviews ask for changes, answer every finding ID in submit_work. Do not call resolve_self."
+        : "You are a reviewer for this phase. Review the exact version yourself, run what you need, then call submit_review once with the version, a verdict and findings. Do not call resolve_self and do not edit the submitted result.";
+    return [
+        `You are the ${d.role} for delivery ${d.id} — ${d.title} (workflow ${d.workflowName}, brief version ${d.briefVersion}).`,
+        `Your phase is "${d.phaseName}" (${d.phaseType}, phase ${Number(d.phaseIndex) + 1}): ${d.phaseDescription}`,
+        roleLine, where,
+        ...(d.focus ? [`Focus this review on: ${d.focus}`] : []),
+        "All reviews of a round are handed over together; only the user's words or key press give consent. Later brief versions arrive as updates.",
+        "", `Instructions for "${d.phaseName}":`, "", d.phaseInstructions || "(none)",
+        "", `Brief (version ${d.briefVersion}):`, "", d.brief,
+    ].filter(Boolean).join("\n");
+}
 export default function workerBridge(pi) {
     if (process.env.PI_PROJECT_ROLE !== "worker")
         return;
     const { PI_SUPERVISOR_SOCK: socketPath = "", PI_WORKER_TOKEN: token = "", PI_PROJECT_ID: projectId = "" } = process.env;
+    const deliveryRole = process.env.PI_DELIVERY_ROLE === "implementer" || process.env.PI_DELIVERY_ROLE === "reviewer" ? process.env.PI_DELIVERY_ROLE : "";
     // Commands the model runs should not inherit the credential that identifies this worker.
     delete process.env.PI_WORKER_TOKEN;
     let client;
@@ -101,7 +123,7 @@ export default function workerBridge(pi) {
             sections[name] = value; };
         // A supervisor that does not answer has not removed anything.
         if (!context) {
-            for (const name of ["project-instructions", MEMORY, "project-worktree", "project-files"])
+            for (const name of ["project-instructions", MEMORY, "project-worktree", "project-delivery"])
                 keep(name);
             return;
         }
@@ -117,6 +139,7 @@ export default function workerBridge(pi) {
         else
             keep(MEMORY);
         set("project-worktree", context.worktree ?? "");
+        set("project-delivery", deliverySection(context.delivery));
         set("project-files", context.files.map((f) => `- ${f.id} ${f.title}: ${f.path}`).join("\n"));
     });
     pi.on("message_start", (event) => {
@@ -125,7 +148,8 @@ export default function workerBridge(pi) {
         const content = event.message.content;
         const text = typeof content === "string" ? content : content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
         decisionAsked = false;
-        if (/^<(task|relay|direct-message|decision-answer) /.test(text))
+        if (/^<(task|relay|direct-message|decision-answer)[ >]/.test(text)
+            || (deliveryRole && /^<(review-request|delivery-reviews|delivery-check|delivery-update|delivery-reminder|project-system)[ >]/.test(text)))
             mustReply = true;
     });
     // request_decision ends the turn. Pi stops only when every result in the batch terminates, so later calls are blocked too.
@@ -151,7 +175,11 @@ export default function workerBridge(pi) {
         return {
             entries: [...event.entries, {
                     type: "custom_message", customType: "pi-projects-settle-guard", display: false,
-                    content: "You are about to finish without updating the user. Call post_update, request_decision, resolve_self, react_to_message, or no_reply_needed now.",
+                    content: deliveryRole === "implementer"
+                        ? "You are about to finish without submitting. Call submit_work with the result, summary and answers, or post_update/request_decision if you need to stop."
+                        : deliveryRole === "reviewer"
+                            ? "You are about to finish without submitting your review. Call submit_review with the version, verdict and findings now."
+                            : "You are about to finish without updating the user. Call post_update, request_decision, resolve_self, react_to_message, or no_reply_needed now.",
                 }],
             continue: true,
         };
@@ -226,12 +254,45 @@ export default function workerBridge(pi) {
         parameters: Type.Object({ reason: Type.String({ maxLength: 160 }) }),
         say: () => "Noted.",
     });
-    tool({
-        name: "resolve_self", label: "Resolve", op: "worker_resolve", channel: true, terminate: true,
-        description: "Mark this thread resolved once the work and its checks are complete. Ends your turn.",
-        parameters: Type.Object({ summary: Type.String({ maxLength: 400 }) }),
-        say: (r) => (r.decisionId ? `The user is being asked whether to merge, keep or discard the branch (${r.decisionId}). Stop here.` : "Thread resolved."),
-    });
+    if (!deliveryRole)
+        tool({
+            name: "resolve_self", label: "Resolve", op: "worker_resolve", channel: true, terminate: true,
+            description: "Mark this thread resolved once the work and its checks are complete. Ends your turn.",
+            parameters: Type.Object({ summary: Type.String({ maxLength: 400 }) }),
+            say: (r) => (r.decisionId ? `The user is being asked whether to merge, keep or discard the branch (${r.decisionId}). Stop here.` : "Thread resolved."),
+        });
+    if (deliveryRole === "implementer")
+        tool({
+            name: "submit_work", label: "Submit work", op: "worker_submit_work", channel: true, terminate: true,
+            description: "Submit this phase's result (a commit for commit output, or the output folder for files output) for checks and review. Ends your turn.",
+            parameters: Type.Object({
+                commit: Type.Optional(Type.String({ description: "For commit output: the committed HEAD of your worktree" })),
+                summary: Type.String({ maxLength: 4000 }), testResults: Type.Optional(Type.String({ maxLength: 4000 })),
+                knownGaps: Type.Optional(Type.String({ maxLength: 4000 })),
+                answers: Type.Optional(Type.Array(Type.Object({
+                    finding: Type.String({ description: "Finding ID such as R1-A2" }),
+                    answer: StringEnum(["fixed", "not_changed", "disagree"]),
+                    detail: Type.Optional(Type.String({ maxLength: 2000, description: "Why, or which test covers it" })),
+                }))),
+            }),
+            say: (r) => `Submitted ${r.kind} version ${String(r.version).slice(0, 24)} for ${r.workOrderId}. Checks run before the next step. Stop here.`,
+        });
+    if (deliveryRole === "reviewer")
+        tool({
+            name: "submit_review", label: "Submit review", op: "worker_submit_review", channel: true, terminate: true,
+            description: "Submit your one verdict for this review round at the exact version given. Ends your turn.",
+            parameters: Type.Object({
+                version: Type.String({ description: "The version (commit or files hash) given in the review request" }),
+                verdict: StringEnum(["approved", "changes_needed"]),
+                findings: Type.Optional(Type.Array(Type.Object({
+                    blocking: Type.Optional(Type.Boolean({ default: true })), title: Type.Optional(Type.String({ maxLength: 160 })),
+                    what: Type.String({ maxLength: 4000 }), steps: Type.Optional(Type.String({ maxLength: 4000 })),
+                    expected: Type.Optional(Type.String({ maxLength: 2000 })), where: Type.Optional(Type.String({ maxLength: 1000 })),
+                    criterion: Type.Optional(Type.String({ maxLength: 1000 })),
+                }))),
+            }),
+            say: (r) => `Review for ${r.workOrderId} round ${r.round} saved (${r.verdict}). Stop here; the supervisor hands reviews over together.`,
+        });
     tool({
         name: "publish_artifact", label: "Publish file", op: "worker_publish_artifact",
         description: "Share a file with the user in the project's Context. Publishing the same path again adds a version.",

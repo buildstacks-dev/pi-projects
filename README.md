@@ -3,6 +3,7 @@
 **Run several Pi agents from one conversation.** Ask one to investigate a failing test while another updates the docs. See their progress side by side in [Rex](https://www.superlogical.com/rex), answer questions, and get both reports back in the same chat.
 
 - One **coordinator** routes the work: it starts worker **threads**, forwards your messages word for word, and collects their reports and questions.
+- **Deliveries** run a workflow config: work phases hand over files or a commit, reviewers review the exact version, and all reviews of a round go back together, without the coordinator relaying between threads.
 - Each thread is its own Pi process, working in the project folder or in its own git worktree; two run at once by default.
 - [Rex](https://www.superlogical.com/rex) shows an Overview pane and a tab per thread, while you answer and steer from the same chat.
 
@@ -104,6 +105,22 @@ A worktree gets `.env` files, files listed in `.worktreeinclude`, and, where the
 
 </details>
 
+## Deliver work with a workflow
+
+Ask in chat (`deliver this with the data-report workflow`) or use `/project deliver`. You can also define your own workflow as a folder with `workflow.json` and prompt files under `<project data>/deliver/workflows/<name>/` (this project) or `<projectsRoot>/deliver/workflows/<name>/` (all your projects). The project's folder wins over the user's, which wins over the built-ins `build` (Build → Review commit) and `plan-build` (Plan files, waits for you, then Build → Review).
+
+A workflow lists its phases in order. A work phase has an `output` of `files` (written to an output folder Pi Projects gives the thread; submitted as a read-only hash snapshot) or `commit` (its own local branch and worktree), and may have one shell `check` command. A review phase follows a work phase, has one or more reviewers (each with optional `model`, `thinkingLevel` and `focus`) and `rounds`, and hands all its reviews to the work thread together. Any phase can set `askBeforeNext` to wait for your own answer before going on.
+
+```text
+/project deliver                        List workflows and deliveries
+/project deliver <request | T12>        Start with the default build workflow
+/project deliver <workflow> <request>   Start with a named workflow
+/project deliver status [D01]           Phase, versions, checks, reviews and findings
+/project deliver pause|resume|stop [D01]
+```
+
+Before anything starts, a card shows the workflow, its phases and each phase's model, effort, reviewers, rounds and checks. If the coordinator chose any of those itself, the card waits for your approval with no timeout; otherwise it starts after 15 seconds. Reviewer-to-implementer messages are refused only while reviews of a round are still coming in; during fixing the threads talk freely. A crash or supervisor restart resumes from the saved phase, round and submitted version. Finished deliveries stop at `done` with local branches and file snapshots kept; nothing is pushed or merged in this version. Full design in [docs/deliver.md](docs/deliver.md).
+
 ## Close, stop, resume
 
 | Action | What happens |
@@ -129,7 +146,7 @@ A supervisor from before this update mechanism cannot notice the change. After y
 
 - **Your model accounts pay for the work.** The coordinator and every worker use your Pi model login or API key. Pi Projects has no separate service or fee, but provider charges and quotas apply to all of those turns.
 - **Two threads run at once by default.** More parallel work can mean more usage. `/project workers 1` lowers the limit; `/project stop` ends the project's work.
-- **Only you approve.** A permission or pending question waits for your own words or key press; a report, model text or timeout never answers it. A plain "yes" picks a one-off or simple allow option, not a wider persistent one. **Ignore** dismisses a question without granting permission.
+- **Only you approve.** A permission or pending question waits for your own words or key press; a report, model text or timeout never answers it. A plain "yes" picks a one-off or simple allow option, not a wider persistent one. **Ignore** dismisses a question without granting permission. A delivery start card with settings the coordinator chose also waits for your approval with no timeout, and deliveries never merge or push in this version.
 - **Approvals guide honest agents; they are not a security boundary.** A malicious or mistaken agent is not contained by them. Project-local extensions and settings still depend on Pi's project trust.
 - **Interruptions happen.** Mac sleep or a dropped network marks a thread interrupted; use `/project retry-task T01`. A model quota failure shows the provider's message; retry with another model if needed.
 - **Some screens cannot be shown.** A thread stops a step whose extension draws its own screen. One thread at a time uses a screen or browser, even across projects.

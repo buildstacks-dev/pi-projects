@@ -242,6 +242,12 @@ export async function world(respond: (ask: Ask) => Say | Promise<Say>, options: 
       }
       if (others.some((other) => sameProcess(other.pid, other.startedAt)))
         await until("the killed secondary supervisors to exit", () => !others.some((other) => sameProcess(other.pid, other.startedAt)), 1000).catch(() => {});
+      // Read-only delivery snapshots use 0555 folders; make the test folder removable first.
+      const unlock = (folder: string) => {
+        try { chmodSync(folder, 0o700); } catch {}
+        try { for (const entry of readdirSync(folder, { withFileTypes: true })) { const child = path.join(folder, entry.name); if (entry.isSymbolicLink()) continue; if (entry.isDirectory()) unlock(child); else try { chmodSync(child, 0o600); } catch {} } } catch {}
+      };
+      unlock(dir);
       // Processes the test started may still be writing their last files on a slow machine.
       for (let tries = 1; ; tries++) {
         try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); break; } catch (error) { if (tries === 10) throw error; await sleep(500); }

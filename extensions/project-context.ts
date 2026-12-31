@@ -14,7 +14,7 @@ const LEFT = "[A Pi Projects message about a project this conversation has left.
 /** Present for as long as a conversation holds a project, or is a worker. */
 const POLICIES = ["pi-projects-policy", "pi-projects-worker"];
 /** Every section that holds one project's data. */
-const PROJECT = ["project-instructions", MEMORY, STATE, "project-worktree", "project-files"];
+const PROJECT = ["project-instructions", MEMORY, STATE, "project-worktree", "project-delivery", "project-files"];
 
 export const memorySection = (dir: string, index: string) => index.trim() ? `Notes are in ${dir}. Read one when its title is relevant.\n${index.trim()}` : "";
 
@@ -33,9 +33,9 @@ export function recordedSection(ctx: ExtensionContext, name: string, projectId?:
   return projectId && ownerOf(name, text) !== projectId ? undefined : text;
 }
 
-interface Item { line: string; kind: "thread" | "report" | "question" | "note" | "label" | "other"; id: string; list?: [label: string, separator: string, items: string[]] }
+interface Item { line: string; kind: "thread" | "delivery" | "report" | "question" | "note" | "label" | "other"; id: string; list?: [label: string, separator: string, items: string[]] }
 /** How each list is joined, and where it can be split. Titles may hold a separator too, so an item has to start with its ID. */
-const LISTS: Record<string, [string, RegExp]> = { "Available models": [", ", /, /], Resolved: ["; ", /; (?=T\d+ )/], "Kept worktrees": ["; ", /; (?=T\d+ on )/], "Pinned files": ["; ", /; (?=A\d+ )/] };
+const LISTS: Record<string, [string, RegExp]> = { "Available models": [", ", /, /], Resolved: ["; ", /; (?=T\d+ )/], "Kept worktrees": ["; ", /; (?=T\d+ on )/], "Pinned files": ["; ", /; (?=A\d+ )/], Workflows: ["; ", /; /] };
 /** Splits a section into items that can change on their own. */
 function parse(name: string, text: string): Map<string, Item> {
   const items = new Map<string, Item>();
@@ -46,15 +46,16 @@ function parse(name: string, text: string): Map<string, Item> {
     items.set(key, { kind, id, line, list });
   };
   for (const line of text.split("\n")) {
-    if (!line.trim() || line === "Open threads:" || line === "Questions waiting for the user:") continue;
+    if (!line.trim() || line === "Open threads:" || line === "Questions waiting for the user:" || line === "Active deliveries:") continue;
     let match: RegExpExecArray | null;
     if (name === MEMORY) {
       if ((match = /\(([^()\s]+\.md)\)\s*$/.exec(line))) add("note", match[1]!, line);
       else add("other", line, line);
-    } else if ((match = /^- (T\d+) · /.exec(line))) add("thread", thread = match[1]!, line);
+    } else if ((match = /^- (D\d+) · /.exec(line))) add("delivery", match[1]!, line);
+    else if ((match = /^- (T\d+) · /.exec(line))) add("thread", thread = match[1]!, line);
     else if (thread && line.startsWith("  latest report: ")) add("report", thread, `${thread} ${line.trim()}`);
     else if ((match = /^\d+\. (DEC\d+) /.exec(line))) add("question", match[1]!, line);
-    else if ((match = /^(Project ID|Project progress|Project|Folders|Default model|Available models|Kept worktrees|Resolved|Pinned files)(?: \([^)]*\))?: /.exec(line))) {
+    else if ((match = /^(Project ID|Project progress|Project data|Project|Folders|Default model|Available models|Workflows|Kept worktrees|Resolved|Pinned files)(?: \([^)]*\))?: /.exec(line))) {
       const how = LISTS[match[1]!];
       add("label", match[1]!, line, how ? [match[1]!, how[0], line.slice(match[0].length).split(how[1])] : undefined);
     } else add("other", line, line);

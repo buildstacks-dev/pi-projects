@@ -9,7 +9,7 @@ import { PRAGMAS } from "./index-db.js";
 import { migrate } from "./schema.js";
 
 type Row = Record<string, any>;
-const PAD: Record<string, number> = { T: 2, M: 3, DLV: 4, DEC: 3, J: 3, A: 3, R: 4, U: 4, P: 4 };
+const PAD: Record<string, number> = { T: 2, M: 3, D: 2, DLV: 4, DEC: 3, J: 3, A: 3, R: 4, U: 4, P: 4 };
 
 /** Transactional access to one project's ledger. All writes go through tx(), which publishes events after COMMIT. */
 export class Store {
@@ -137,7 +137,8 @@ export class Store {
       now, state === "resolved" ? now : null, id);
     // State changes make an earlier wake stale; a fresh idle finish with a delivered report records its own.
     this.clearWake(id);
-    const wakeAt = state === "idle" && extra.reportDelivered === true ? now : null;
+    const member = !!this.get("SELECT 1 AS x FROM work_order_members WHERE thread_id=? LIMIT 1", id);
+    const wakeAt = state === "idle" && extra.reportDelivered === true && !member ? now : null;
     if (wakeAt !== null) this.recordWake(id, row.title, "finished", null, wakeAt);
     this.emit("thread_state_changed", id, { state, from: row.state, title: row.title, error: extra.error ?? null, reportDelivered: extra.reportDelivered === true, wakeAt });
   }
@@ -213,6 +214,7 @@ export class Store {
       id: r.id, threadId: r.thread_id, source: r.source, method: r.rpc_method, kind: r.kind, question: r.question,
       options: r.options_json ? JSON.parse(r.options_json) : null, allowFreeform: !!r.allow_freeform, status: r.status,
       outcome: r.outcome, answer: r.answer_json ? JSON.parse(r.answer_json) : null, createdAt: r.created_at,
+      workOrderId: r.work_order_id ?? null,
     };
   }
   pendingDecisions(threadId?: string): Row[] {

@@ -7,6 +7,7 @@ import { type DeliveryMode, type TimelineItem, WireError } from "../protocol/wir
 import { checkedPath, storeBlob } from "./artifacts.js";
 import { allowedRoots, type Core, scratchIdentity } from "./core.js";
 import type { OutsideAgent } from "./outside.js";
+import type { DeliveryManager } from "./deliver.js";
 
 type Row = Record<string, any>;
 export const LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -154,6 +155,15 @@ function optionLabels(decision: Row): string[] {
     return Array.isArray(raw) ? raw.map((o: any) => typeof o === "string" ? o : String(o?.label ?? "")).filter(Boolean) : [];
   } catch { return []; }
 }
+function optionEntries(decision: Row): { id: string; label: string }[] {
+  if (!decision.options_json) return [];
+  try {
+    const raw = JSON.parse(decision.options_json);
+    if (!Array.isArray(raw)) return [];
+    return raw.map((o: any, i: number) => typeof o === "string" ? { id: String(i + 1), label: o } : { id: String(o?.id ?? i + 1), label: String(o?.label ?? "") })
+      .filter((o) => o.id || o.label);
+  } catch { return []; }
+}
 /** An option that grants something. Labels such as "Proceed once" count too, although they do not start with allow or yes. */
 function grants(info: LabelInfo): boolean {
   return info.choice === "allow" || (info.choice === undefined && ["once", "generic", "session", "always"].includes(info.scope));
@@ -178,6 +188,10 @@ export class Router {
   worktreeChoice: (threadId: string, answer: string) => void = () => {};
   /** Set by the daemon. Says whether the effective model (given or the project default) is an outside agent. */
   outside: (cwd: string, model: string | null) => OutsideAgent | undefined = () => undefined;
+  /** Set by the daemon. Carries out the delivery answer to a work-order question. */
+  workOrderChoice: (decision: Row, outcome: string, chosenId: string, chosenLabel: string) => void = () => {};
+  /** Set by the daemon. Applies delivery peer rules. */
+  delivery?: DeliveryManager;
   constructor(private readonly core: Core) {}
   private get store() { return this.core.store; }
 
@@ -279,8 +293,10 @@ export class Router {
    * task" names a task. Agent output is not included, and neither are old answers to questions: they approved only what was asked then.
    */
   earlier(threadId: string, retry: boolean): string {
-    const rows = this.store.all("SELECT * FROM deliveries WHERE thread_id=? AND origin IN ('task','project_relay','direct_thread') ORDER BY created_at, id", threadId)
-      .filter((d) => d.status === "applied" || (retry && d.origin === "task"));
+    const member = !!this.delivery?.isMember(threadId);
+    const rows = this.store.all("SELECT * FROM deliveries WHERE thread_id=? AND origin IN ('task','project_relay','direct_thread','system') ORDER BY created_at, id", threadId)
+      .filter((d) => d.status === "applied" || (retry && d.origin === "task"))
+      .filter((d) => d.origin !== "system" || member);
     const texts = rows.map((d) => this.compose(d).message.replace(` delivery="${d.id}"`, ""));
     let room = 60_000 - (texts[0]?.length ?? 0);
     const kept = texts.filter((_t, i) => i === 0);
@@ -555,10 +571,10 @@ export class Router {
     const options = Array.isArray(b.options) && b.options.length ? b.options : null;
     return { decisionId: this.insertDecision({ threadId, runId, source: "tool", kind: "question", question, options, freeform: b.allowFreeform !== false }) };
   }
-  insertDecision(d: { threadId: string; runId: string | null; source: "tool" | "rpc_ui" | "worktree"; kind: string; question: string; options: any[] | null; freeform: boolean; requestId?: string; method?: string }): string {
+  insertDecision(d: { threadId: string; runId: string | null; source: "tool" | "rpc_ui" | "worktree" | "work_order"; kind: string; question: string; options: any[] | null; freeform: boolean; requestId?: string; method?: string; workOrderId?: string | null }): string {
     const id = this.store.nextId("DEC");
-    this.store.run(`INSERT INTO decisions (id,project_id,thread_id,run_id,source,rpc_request_id,rpc_method,kind,question,options_json,allow_freeform,status,created_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?)`, id, this.store.projectId, d.threadId, d.runId, d.source, d.requestId ?? null, d.method ?? null, d.kind, d.question,
+    this.store.run(`INSERT INTO decisions (id,project_id,thread_id,run_id,source,work_order_id,rpc_request_id,rpc_method,kind,question,options_json,allow_freeform,status,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'pending',?)`, id, this.store.projectId, d.threadId, d.runId, d.source, d.workOrderId ?? null, d.requestId ?? null, d.method ?? null, d.kind, d.question,
       d.options ? JSON.stringify(d.options) : null, d.freeform ? 1 : 0, Date.now());
     this.store.setThreadState(d.threadId, "waiting_user");
     const view = this.store.decisionView(this.store.get("SELECT * FROM decisions WHERE id=?", id)!);
@@ -582,6 +598,37 @@ export class Router {
   }
 
   /**
+   * A delivery question is answered by the user's own words or key press. A coordinator's interpretation is not trusted for it:
+   * the option is matched against the user's message (or the option the user selected directly), and a plain yes never grants
+   * extra rounds or widens anything.
+   */
+  private workOrderOption(decision: Row, message: Row | null, answer: string, direct: boolean): { id: string; label: string } {
+    const options = optionEntries(decision);
+    if (direct) {
+      const wanted = normalizeText(answer);
+      const picked = options.find((o) => normalizeText(o.id) === wanted || normalizeText(o.label) === wanted || legacyText(o.label) === legacyText(answer));
+      if (!picked) throw new WireError("BAD_REQUEST", `answer must be one of: ${options.map((o) => o.label || o.id).join(" | ") || "(no options)"}`);
+      return picked;
+    }
+    if (!message) throw new WireError("BAD_REQUEST", `${decision.id} needs the user's own message`);
+    const parsed = this.addressed(message);
+    if (!this.isBound(decision, message, parsed, true))
+      throw new WireError("NEEDS_CONFIRM", `${message.id} does not answer ${decision.id}`, { title: `answer ${decision.id}?`, question: decision.question, words: message.body });
+    const variants = new Set(wordingVariants(parsed.words).map((v) => normalizeText(v)));
+    const plainYes = isPlainApproval(parsed.words);
+    const byLabel = options.find((o) => variants.has(normalizeText(o.label)) || variants.has(normalizeText(o.id)));
+    if (byLabel) return byLabel;
+    const more = options.find((o) => o.id === "more");
+    if (more && [...variants].some((v) => /^(yes )?(allow )?((2|two) )?more rounds$|^(yes )?more rounds$|^(yes )?allow more rounds$/.test(v))) return more;
+    const cont = options.find((o) => o.id === "continue"), stop = options.find((o) => o.id === "stop");
+    if (cont && stop && plainYes) return cont;
+    // Anything else (wait, not yet, plain no, unrelated words) is ambiguous: leave the question open for the user to choose.
+    // Only an explicit option label or id, or a plain yes at a Continue/Stop checkpoint, chooses an option.
+    throw new WireError("NEEDS_CONFIRM", `${message.id} does not plainly select an option for ${decision.id}`, {
+      title: `answer ${decision.id}?`, question: `${decision.question} Choose one of: ${options.map((o) => o.label || o.id).join(" | ")}. You wrote: "${message.body.slice(0, 500)}"`, words: message.body,
+    });
+  }
+  /**
    * Records what the user decided. It checks who wrote the answer and when, never what the words mean: that judgment belongs to the
    * agent that read them. Viewers pass `direct` instead of a message when the user picked an option with a key.
    */
@@ -592,6 +639,10 @@ export class Router {
       // Never interpret a label or user-supplied answer as a worktree action or permission.
       this.settleDecision(decision, outcome, "The user ignored this question. No permission was granted.", "user", null);
       if (decision.source === "rpc_ui") this.store.after(() => answerDialog(decision, dialogResponse(decision, "declined", "")));
+      if (decision.source === "work_order") {
+        this.workOrderChoice(decision, outcome, "ignore", "Ignored");
+        return { decisionId: decision.id, threadId: decision.thread_id, outcome };
+      }
       // A finished worktree must not start another run just to repeat the question.
       const deliveryId = this.createDelivery({ threadId: decision.thread_id, origin: "decision_answer", sourceRef: decision.id, reason: "ignored", wakes: decision.source !== "worktree" });
       return { decisionId: decision.id, threadId: decision.thread_id, outcome, deliveryId };
@@ -602,6 +653,7 @@ export class Router {
     const direct = role === "viewer";
     const message = direct ? null : this.userReplyAfter(decision, b.userMessageId);
     const by = direct || b.confirmed === true ? "user" : "coordinator";
+    let workOrderChosen: { id: string; label: string } | null = null;
     if (message) {
       // Saying no is always safe. Everything a paused dialog accepts, and every yes, needs the user's own clear word or a key press.
       const { source, rpc_method: method } = decision;
@@ -617,11 +669,20 @@ export class Router {
       else if (source === "tool") {
         if (outcome === "approved") answer = this.approvedToolAnswer(decision, message, answer, b.confirmed);
       }
+      else if (source === "work_order") {
+        workOrderChosen = this.workOrderOption(decision, message, answer, false);
+      }
       else if (outcome !== "declined") {
         if (method !== "confirm") dialogResponse(decision, outcome, answer); // Refuse an unusable answer before asking.
         this.requireApproval(decision, message, method !== "confirm" ? (options.length ? options.filter((o) => o.toLowerCase() === answer.trim().toLowerCase()) : [answer]) : YES,
           method === "select" || method === "input" || method === "editor" ? `answer "${answer.slice(0, 80)}"` : "approve", b.confirmed, method === "confirm" ? "approval" : "exact");
       }
+    }
+    if (decision.source === "work_order") {
+      const chosen = workOrderChosen ?? this.workOrderOption(decision, null, answer, true);
+      this.settleDecision(decision, outcome, chosen.label, by, message?.id ?? null);
+      this.workOrderChoice(decision, outcome, chosen.id, chosen.label);
+      return { decisionId: decision.id, threadId: decision.thread_id, outcome, chosen: chosen.id };
     }
     if (decision.source === "rpc_ui") {
       const response = dialogResponse(decision, outcome, answer);
@@ -682,12 +743,21 @@ export class Router {
     const summary = text(b.summary, "summary", 100);
     const body = text(b.message, "message", 4000);
     if (target.state === "resolved") return { delivered: false, reason: "TARGET_RESOLVED" };
-    const lastUser = this.store.get(`SELECT MAX(created_at) AS at FROM deliveries WHERE thread_id IN (?,?)
-      AND origin IN ('task','project_relay','direct_thread','decision_answer')`, fromId, target.id)?.at ?? 0;
-    const since = Math.max(Date.now() - PEER_WINDOW_MS, lastUser);
+    const deliveryGate = this.delivery?.peerGate(fromId, target.id) ?? null;
+    let since = 0;
+    if (deliveryGate) since = deliveryGate.since;
+    else {
+      const lastUser = this.store.get(`SELECT MAX(created_at) AS at FROM deliveries WHERE thread_id IN (?,?)
+        AND origin IN ('task','project_relay','direct_thread','decision_answer')`, fromId, target.id)?.at ?? 0;
+      since = Math.max(Date.now() - PEER_WINDOW_MS, lastUser);
+    }
     const count = this.store.get("SELECT COUNT(*) AS n FROM peer_messages WHERE from_thread_id=? AND to_thread_id=? AND created_at>? AND status<>'rejected'", fromId, target.id, since)!.n;
-    if (count >= PEER_LIMIT)
-      throw new WireError("PEER_LOOP_LIMIT", `${PEER_LIMIT} messages already went to ${target.id} in 10 minutes without the user stepping in. Use request_decision to involve the user.`);
+    if (count >= PEER_LIMIT) {
+      throw new WireError("PEER_LOOP_LIMIT", deliveryGate
+        ? `${PEER_LIMIT} messages already went to ${target.id} this round without settling it. The coordinator has been told about the communication breakdown; use request_decision if the user must decide.`
+        : `${PEER_LIMIT} messages already went to ${target.id} in 10 minutes without the user stepping in. Use request_decision to involve the user.`,
+        deliveryGate ? { deliveryEscalation: { orderId: deliveryGate.order.id, fromId, toId: target.id } } : undefined);
+    }
     const id = this.store.nextId("P");
     this.store.run("INSERT INTO peer_messages VALUES (?,?,?,?,?,?,'queued',?)", id, this.store.projectId, fromId, target.id, summary, body, Date.now());
     this.store.emit("peer_message", target.id, { id, from: fromId, to: target.id, summary, fromTitle: this.store.threadRow(fromId)!.title, toTitle: target.title });

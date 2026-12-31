@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 const V1 = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version INTEGER PRIMARY KEY,
@@ -118,7 +118,7 @@ CREATE TABLE IF NOT EXISTS decisions (
   project_id TEXT NOT NULL REFERENCES projects(id),
   thread_id TEXT NOT NULL REFERENCES threads(id),
   run_id TEXT REFERENCES runs(id),
-  source TEXT NOT NULL DEFAULT 'tool',          -- tool (request_decision) | rpc_ui (extension_ui_request) | worktree (merge, keep or discard)
+  source TEXT NOT NULL DEFAULT 'tool',          -- tool (request_decision) | rpc_ui (extension_ui_request) | worktree (merge, keep or discard) | work_order
   rpc_request_id TEXT,                          -- Non-null when source = 'rpc_ui'
   rpc_method TEXT,                              -- confirm|select|input|editor
   kind TEXT NOT NULL DEFAULT 'question',        -- question|permission
@@ -212,6 +212,87 @@ CREATE TABLE IF NOT EXISTS worker_processes (
 -- Small per-project values: the last event the coordinator handled, coordinator trust, supervisor bookkeeping.
 CREATE TABLE IF NOT EXISTS project_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `;
+const V4 = `
+CREATE TABLE IF NOT EXISTS work_orders (
+  id TEXT PRIMARY KEY,                          -- D01, D02, ...
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  title TEXT NOT NULL,
+  workflow_name TEXT NOT NULL,
+  workflow_json TEXT NOT NULL,                  -- the workflow snapshot used by this delivery (phases, prompts, overrides)
+  source TEXT NOT NULL DEFAULT 'chat',          -- chat | thread
+  brief TEXT NOT NULL,
+  brief_version INTEGER NOT NULL DEFAULT 1,
+  cited_message_ids_json TEXT NOT NULL DEFAULT '[]',
+  overrides_json TEXT NOT NULL DEFAULT '{}',    -- what the user said for this delivery on top of the workflow
+  phase_index INTEGER NOT NULL DEFAULT 0,       -- current phase in workflow_json
+  status TEXT NOT NULL,                         -- working|checking|reviewing|fixing|waiting_user|paused|done|stopped|failed
+  status_reason TEXT,
+  resume_status TEXT,
+  waiting_action TEXT,                          -- what a waiting_user answer continues (for example continue or more_rounds)
+  round INTEGER NOT NULL DEFAULT 0,             -- round in the current review phase
+  input_json TEXT,                              -- review-first input: files path or commit
+  repo TEXT, target_branch TEXT, base_commit TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  ended_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_work_orders_status ON work_orders(project_id, status);
+
+CREATE TABLE IF NOT EXISTS work_order_members (
+  work_order_id TEXT NOT NULL REFERENCES work_orders(id),
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  role TEXT NOT NULL,                           -- implementer|reviewer
+  phase_index INTEGER NOT NULL DEFAULT 0,
+  position INTEGER NOT NULL DEFAULT 0,
+  focus TEXT,
+  model TEXT,
+  thinking_level TEXT,
+  branch TEXT,
+  worktree_path TEXT,
+  output_dir TEXT,
+  retries INTEGER NOT NULL DEFAULT 0,
+  reminders INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (work_order_id, thread_id)
+);
+CREATE INDEX IF NOT EXISTS idx_work_order_members_thread ON work_order_members(thread_id);
+
+CREATE TABLE IF NOT EXISTS work_order_rounds (
+  work_order_id TEXT NOT NULL REFERENCES work_orders(id),
+  phase_index INTEGER NOT NULL,                 -- phase that produced the version
+  number INTEGER NOT NULL,                      -- round number (1-based), or 1 for a work phase without review
+  version TEXT NOT NULL,                        -- commit SHA or content hash of submitted files
+  kind TEXT NOT NULL,                           -- commit|files
+  summary TEXT,
+  test_results TEXT,
+  known_gaps TEXT,
+  check_json TEXT,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (work_order_id, phase_index, number)
+);
+
+CREATE TABLE IF NOT EXISTS work_order_reviews (
+  work_order_id TEXT NOT NULL REFERENCES work_orders(id),
+  phase_index INTEGER NOT NULL,                 -- review phase index
+  round INTEGER NOT NULL,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  version TEXT NOT NULL,
+  brief_version INTEGER NOT NULL,
+  verdict TEXT NOT NULL,                        -- approved|changes_needed
+  findings_json TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (work_order_id, phase_index, round, thread_id)
+);
+
+CREATE TABLE IF NOT EXISTS work_order_answers (
+  work_order_id TEXT NOT NULL REFERENCES work_orders(id),
+  finding_id TEXT NOT NULL,
+  answer TEXT NOT NULL,                         -- fixed|not_changed|disagree
+  detail TEXT,
+  version TEXT,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (work_order_id, finding_id, version)
+);
+`;
 export function migrate(db) {
     db.exec("BEGIN IMMEDIATE");
     try {
@@ -220,6 +301,13 @@ export function migrate(db) {
             db.exec("ALTER TABLE threads ADD COLUMN worktree_json TEXT");
         if (!db.prepare("PRAGMA table_info(threads)").all().some((column) => column.name === "model_reason"))
             db.exec("ALTER TABLE threads ADD COLUMN model_reason TEXT");
+        db.exec(V4);
+        if (!db.prepare("PRAGMA table_info(decisions)").all().some((column) => column.name === "work_order_id"))
+            db.exec("ALTER TABLE decisions ADD COLUMN work_order_id TEXT");
+        for (const column of ["summary", "test_results", "known_gaps"]) {
+            if (!db.prepare("PRAGMA table_info(work_order_rounds)").all().some((existing) => existing.name === column))
+                db.exec(`ALTER TABLE work_order_rounds ADD COLUMN ${column} TEXT`);
+        }
         db.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(SCHEMA_VERSION, Date.now());
         db.exec("COMMIT");
     }

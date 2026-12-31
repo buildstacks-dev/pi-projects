@@ -21,6 +21,16 @@ export type ThreadState =
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export type DeliveryMode = "steer" | "followUp";
 export type DeliveryStatus = "queued" | "accepted" | "applied" | "failed" | "cancelled";
+export type WorkOrderStatus = "working" | "checking" | "reviewing" | "fixing" | "waiting_user" | "paused" | "done" | "stopped" | "failed";
+export type DeliveryRole = "implementer" | "reviewer";
+export type WorkflowPhaseType = "work" | "review";
+export type WorkflowOutput = "files" | "commit";
+export interface WorkflowPhaseView {
+  name: string; description: string; type: WorkflowPhaseType;
+  instructions?: string | null; output?: WorkflowOutput | null; check?: string | null;
+  reviewers?: number; rounds?: number; model?: string | null; models?: string[]; thinkingLevel?: string | null; askBeforeNext?: boolean;
+}
+export interface WorkflowCatalogEntry { name: string; description: string; source: "project" | "user" | "built-in"; phases: WorkflowPhaseView[]; errors?: string[] }
 export type Role = "coordinator" | "viewer" | "worker";
 
 export type ProgressStatus = "done" | "in_progress" | "pending";
@@ -49,9 +59,11 @@ export interface ThreadView {
   outsideAgent?: string | null;
 }
 export interface DecisionView {
-  id: string; threadId: string; source: "tool" | "rpc_ui" | "worktree"; method: string | null; kind: "question" | "permission";
+  id: string; threadId: string; source: "tool" | "rpc_ui" | "worktree" | "work_order"; method: string | null; kind: "question" | "permission";
   question: string; options: { id: string; label: string; description?: string }[] | null; allowFreeform: boolean;
   status: string; outcome: string | null; answer: string | null; createdAt: number;
+  /** Set when this question belongs to a delivery rather than only one thread. */
+  workOrderId?: string | null;
 }
 export interface ArtifactView {
   id: string; version: number; title: string; path: string | null; sourcePath: string | null; mimeType: string;
@@ -69,6 +81,18 @@ export interface MemoryView { slug: string; title: string; path: string; updated
 export interface WakeView { threadId: string; title: string; kind: "finished" | "resolved"; summary: string | null; at: number }
 /** The plugin's code changed on disk. The supervisor restarts once the turns in `holding` have ended; new ones wait for that. */
 export interface RestartView { holding: string[]; problem: string | null }
+/** One /project deliver work order as shown to the coordinator and panes. */
+export interface WorkOrderView {
+  id: string; title: string; workflowName: string; workflowDescription: string; phases: WorkflowPhaseView[];
+  source: string; brief: string; briefVersion: number;
+  phaseIndex: number; phaseName: string; status: WorkOrderStatus; statusReason: string | null;
+  round: number; roundsLimit: number; input: string | null;
+  branch: string | null; branches: string[]; targetBranch: string | null; worktreePath: string | null;
+  version: string | null; checkStatus: string | null; checkSummary: string | null;
+  implementerThreadIds: string[]; reviewerThreadIds: string[];
+  reviewsIn: number; reviewsTotal: number; blockingFindings: number;
+  createdAt: number; updatedAt: number; endedAt: number | null;
+}
 export interface Snapshot {
   seq: number; version: string; project: ProjectView; threads: ThreadView[]; decisions: DecisionView[];
   artifacts: ArtifactView[]; jobs: JobView[]; deliveries: DeliveryView[]; memory: MemoryView[];
@@ -76,6 +100,9 @@ export interface Snapshot {
   rexAvailable: boolean; coordinatorAttached: boolean;
   /** Missing from a supervisor that does not notice updates itself. */
   restart?: RestartView | null;
+  /** Missing from an older supervisor. */
+  workOrders?: WorkOrderView[];
+  workflows?: WorkflowCatalogEntry[];
 }
 /** What stopping would end. A turn is named with its start, so that a yes to one turn does not cover the thread's next one. */
 export interface Work { turns: string[]; queued: string[]; jobs: string[] }
