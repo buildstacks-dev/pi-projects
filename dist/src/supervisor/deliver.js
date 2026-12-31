@@ -1221,11 +1221,16 @@ export class DeliveryManager {
                 throw new WireError("BAD_REQUEST", `${field} must be text`);
             return value.trim().slice(0, 4000) || null;
         };
-        return { orderId: order.id, phaseIndex: member.phase_index, kind, version, commit, snapshotDir,
+        return { orderId: order.id, phaseIndex: member.phase_index, briefVersion: Number(order.brief_version), round: Number(order.round), kind, version, commit, snapshotDir,
             summary: note(b.summary, "summary"), testResults: note(b.testResults, "testResults"), knownGaps: note(b.knownGaps, "knownGaps"), answers };
     }
     submitWork(threadId, b, facts) {
         const order = this.find(facts.orderId);
+        const member = this.roleOf(threadId)?.member;
+        const active = ["working", "fixing"].includes(order.status) || (order.status === "paused" && ["working", "fixing"].includes(String(order.resume_status)));
+        // The precheck awaited Git; the brief, phase, round or status may have changed meanwhile. Nothing stale may be recorded.
+        if (!member || member.phase_index !== facts.phaseIndex || order.phase_index !== facts.phaseIndex || Number(order.brief_version) !== facts.briefVersion || Number(order.round) !== facts.round || !active)
+            throw new WireError("BAD_REQUEST", "The delivery changed while this submission was being checked (the brief or phase restarted). Nothing was submitted; continue with the current brief and call submit_work again.");
         const nextRound = order.round + 1;
         const now = Date.now();
         for (const answer of facts.answers) {
@@ -1281,10 +1286,18 @@ export class DeliveryManager {
             throw new WireError("BAD_REQUEST", "A review cannot be approved while it has blocking findings. Use changes_needed or mark them optional.");
         if (JSON.stringify({ verdict: b.verdict, findings: b.findings }).length > 60_000)
             throw new WireError("BAD_REQUEST", "The review is too long; keep findings concise.");
-        return { orderId: order.id, phaseIndex: member.phase_index, round, version };
+        return { orderId: order.id, phaseIndex: member.phase_index, briefVersion: Number(order.brief_version), round, version };
     }
     submitReview(threadId, b, facts) {
         const order = this.find(facts.orderId);
+        const member = this.roleOf(threadId)?.member;
+        const reviewing = order.status === "reviewing" || (order.status === "paused" && order.resume_status === "reviewing");
+        const subject = this.subjectFor(order, facts.phaseIndex, facts.round);
+        if (!member || member.phase_index !== facts.phaseIndex || order.phase_index !== facts.phaseIndex || Number(order.round) !== facts.round
+            || Number(order.brief_version) !== facts.briefVersion || !reviewing || !subject || subject.version !== facts.version)
+            throw new WireError("BAD_REQUEST", "The delivery changed while this review was being submitted. Nothing was recorded; review the current request again.");
+        if (this.store.get("SELECT 1 AS x FROM work_order_reviews WHERE work_order_id=? AND phase_index=? AND round=? AND thread_id=?", order.id, facts.phaseIndex, facts.round, threadId))
+            throw new WireError("BAD_REQUEST", `${threadId} already submitted a review for round ${facts.round}. Only one verdict per round.`);
         const reviewers = this.reviewersForPhase(order.id, facts.phaseIndex);
         const index = Math.max(0, reviewers.findIndex((r) => r.thread_id === threadId));
         const letter = String.fromCharCode(65 + index);
@@ -1429,8 +1442,7 @@ export class DeliveryManager {
         if (order.status === "stopped" || order.status === "failed")
             throw new WireError("BAD_REQUEST", `${order.id} is ${order.status}; a new brief cannot revive it. Start a new delivery.`);
         const version = Number(order.brief_version) + 1;
-        this.store.run("UPDATE work_orders SET brief=?, brief_version=?, updated_at=? WHERE id=?", brief, version, Date.now(), order.id);
-        return this.restartOrder(order, version);
+        return this.restartOrder(order, version, brief);
     }
     /**
      * One rule for a new brief version: the workflow restarts at its first phase and nothing from an older version counts.
@@ -1438,7 +1450,7 @@ export class DeliveryManager {
      * cancelled, and the member threads, branches and outputs stay so the work is revised. A paused or waiting delivery
      * stays paused until the user resumes it.
      */
-    restartOrder(original, version) {
+    restartOrder(original, version, brief) {
         const order = this.find(original.id);
         const members = this.members(order.id);
         const phases = this.phases(order);
@@ -1449,6 +1461,7 @@ export class DeliveryManager {
         const resumeStatus = hold ? target : null;
         const now = Date.now();
         this.store.tx(() => {
+            this.store.run("UPDATE work_orders SET brief=?, brief_version=?, updated_at=? WHERE id=?", brief, version, now, order.id);
             this.checks.stopPrefix(`${order.id}-`);
             for (const d of this.store.pendingDecisions())
                 if (d.work_order_id === order.id)

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -1677,5 +1677,64 @@ describe("deliver workflows", { concurrency: 4 }, () => {
       assert.match(roundsAgain.question, /ran out of rounds \(1\)/);
       await w.client.request("deliver_stop", { workOrderId: d7 });
     } finally { await w.close(); }
+  });
+
+  test("a submission prechecked under the old brief is refused after a restart even when Git was slow", async () => {
+    const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    const binDir = mkdtempSync(path.join(tmpdir(), "pi-slow-git-"));
+    const marker = path.join(binDir, "delayed");
+    const wrapper = path.join(binDir, "git");
+    writeFileSync(wrapper, `#!/bin/sh\nif [ ! -f ${q(marker)} ]; then\n  case "$*" in\n    *"rev-parse --verify"*) touch ${q(marker)}; sleep 1.2;;\n  esac\nfi\nexec ${q(realGit)} "$@"\n`);
+    chmodSync(wrapper, 0o755);
+    let w!: World;
+    let pendingVersion = 1;
+    const res = await world(async (ask) => {
+      const r = role(ask);
+      if (!r) return done;
+      if (r === "reviewer") return scripted({ verdict: () => "approved" })(ask);
+      if (ask.lastRole === "tool") {
+        if (ask.last.includes("HEAD_SHA=")) return call("submit_work", { commit: sha(ask), summary: `brief v${pendingVersion} submission` });
+        return done;
+      }
+      if (ask.last.includes("<phase-task") || ask.last.includes("kind=\"continue\"") || ask.last.includes("brief version")) {
+        pendingVersion = Number(/brief version (\d+)/.exec(ask.system)?.[1] ?? "1");
+        if (pendingVersion >= 2) await sleep(3000);
+        return call("bash", { command: `printf '%s\\n' ${q(`version ${pendingVersion}`)} > a.txt && git add a.txt && git commit -qm change && echo HEAD_SHA=$(git rev-parse HEAD)` });
+      }
+      return done;
+    }, {
+      supervisorEnv: { PATH: `${binDir}:${process.env.PATH ?? ""}` },
+      setup: (x) => {
+        workflow(x.projectDir, "commitwork", { description: "commit work", phases: [
+          { name: "Work", type: "work", description: "work", output: "commit" },
+          { name: "Review", type: "review", description: "review" },
+        ] });
+        repo(x.workspace);
+      },
+    });
+    w = res;
+    try {
+      await start(w, { workflow: "commitwork" });
+      await until("precheck delayed in git", () => existsSync(marker), 15_000);
+      const oldSha = w.asks.map((a) => /HEAD_SHA=([0-9a-f]{40})/.exec(a.last)?.[1]).find((v) => !!v)!;
+      assert.ok(oldSha);
+      const note = await w.ask("Change brief while submit precheck is slow");
+      const updated = await w.client.request("update_delivery", { workOrderId: "D01", action: "brief", brief: "Brief v2 requirement", citedMessageIds: [note] });
+      assert.equal(updated.briefVersion, 2);
+      await sleep(1600);
+      const mid = await w.client.request("delivery_status", { workOrderId: "D01" });
+      assert.equal(mid.order.status, "working", "the stale v1 submission did not advance the delivery");
+      assert.equal(mid.rounds.length, 0, "the stale v1 submission recorded no round");
+      await until("done under brief v2", async () => (await w.snapshot()).workOrders?.[0]?.status === "done", 25_000);
+      const status = await w.client.request("delivery_status", { workOrderId: "D01" });
+      assert.equal(status.order.briefVersion, 2);
+      assert.equal(status.rounds.length, 1);
+      assert.equal(status.rounds[0].summary, "brief v2 submission");
+      assert.notEqual(status.rounds[0].version, oldSha);
+      assert.ok(w.asks.some((a) => role(a) === "implementer" && /brief version 2/.test(a.last) && a.all.includes("<project-system")));
+      assert.equal(status.reviews.length, 1);
+      assert.equal(status.reviews[0].briefVersion, 2);
+      assert.equal(status.reviews[0].version, status.rounds[0].version);
+    } finally { await w.close(); rmSync(binDir, { recursive: true, force: true }); }
   });
 });
