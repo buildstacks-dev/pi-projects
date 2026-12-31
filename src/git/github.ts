@@ -169,9 +169,14 @@ export async function listPrsForHead(cwd: string, repo: string, branch: string):
   const data = Array.isArray(parsed) ? parsed : [];
   return data.map((raw: any) => parseGithubPr(raw, repo));
 }
-export async function createPr(cwd: string, repo: string, payload: { title: string; body: string; head: string; base: string }): Promise<void> {
+export async function createPr(cwd: string, repo: string, payload: { title: string; body: string; head: string; base: string }): Promise<number> {
   // gh api accepts JSON through stdin, so title and body never enter argv.
-  await gh(cwd, ["api", `repos/${repo}/pulls`, "--method", "POST", "--input", "-"], { input: JSON.stringify(payload) });
+  const { stdout } = await gh(cwd, ["api", `repos/${repo}/pulls`, "--method", "POST", "--input", "-"], { input: JSON.stringify(payload) });
+  let data: any;
+  try { data = JSON.parse(stdout); } catch { throw new GithubError("gh api returned an unreadable pull request response", "network"); }
+  const number = Number(data?.number);
+  if (!Number.isInteger(number) || number <= 0) throw new GithubError("gh api did not return the created pull request number", "network");
+  return number;
 }
 export interface GithubComment { id?: number; body: string; author?: string }
 /** Parses one or more JSON values from gh --paginate output, including concatenated JSON arrays. */

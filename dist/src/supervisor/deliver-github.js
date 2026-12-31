@@ -597,6 +597,13 @@ export class GithubManager {
         return { title, body };
     }
     // Publish --------------------------------------------------------------------------------------------------------------------
+    /** The exact PR this delivery creates, never a fork or an unrelated PR that happens to share the branch. */
+    ownsPrIdentity(order, state, branch, pr) {
+        const payload = this.publicPrPayload(order, state);
+        return pr.state === "OPEN" && !pr.isCrossRepository && pr.headRepo.toLowerCase() === state.repo.toLowerCase()
+            && pr.headRefName === branch && pr.base === state.base
+            && pr.body.replace(/\r\n/g, "\n").trim() === payload.body.trim();
+    }
     async publishStep(orderId) {
         let order = this.host.readOrder(orderId);
         const briefVersion = Number(order.brief_version);
@@ -627,8 +634,8 @@ export class GithubManager {
                 const fresh = await readPr(repoPath, state.repo, state.pr.number);
                 if (fresh.state === "MERGED" || fresh.state === "CLOSED")
                     return this.stopActing(orderId, `PR #${fresh.number} was ${fresh.state.toLowerCase()} by hand. Projects stopped acting.`, { state: fresh.state === "MERGED" ? "merged" : "closed", pr: this.toPr(fresh) }, briefVersion);
-                if (fresh.base !== state.base)
-                    return this.stopActing(orderId, `PR #${fresh.number} base changed to ${fresh.base}, not ${state.base}. Projects stopped acting.`, { state: "hand-changed", pr: this.toPr(fresh) }, briefVersion);
+                if (!this.ownsPrIdentity(order, state, branch, fresh))
+                    return this.stopActing(orderId, `PR #${fresh.number} for branch ${branch} no longer matches the PR this delivery created. Projects stopped acting.`, { state: "hand-changed", pr: this.toPr(fresh) }, briefVersion);
                 state = { ...state, pr: this.toPr(fresh) };
             }
             // Remote branch truth.
@@ -674,8 +681,8 @@ export class GithubManager {
                 const fresh = await readPr(repoPath, state.repo, state.pr.number);
                 if (fresh.state !== "OPEN")
                     return this.stopActing(orderId, `PR #${fresh.number} was ${fresh.state.toLowerCase()} by hand. Projects stopped acting.`, { state: fresh.state === "MERGED" ? "merged" : "closed", pr: this.toPr(fresh) }, briefVersion);
-                if (fresh.base !== state.base)
-                    return this.stopActing(orderId, `PR #${fresh.number} base changed to ${fresh.base}, not ${state.base}. Projects stopped acting.`, { state: "hand-changed", pr: this.toPr(fresh) }, briefVersion);
+                if (!this.ownsPrIdentity(order, state, branch, fresh))
+                    return this.stopActing(orderId, `PR #${fresh.number} for branch ${branch} no longer matches the PR this delivery created. Projects stopped acting.`, { state: "hand-changed", pr: this.toPr(fresh) }, briefVersion);
                 pr = fresh;
             }
             else {
@@ -686,11 +693,8 @@ export class GithubManager {
                     return this.stopActing(orderId, `Several open pull requests already exist for ${branch}; Projects did not choose between them.`, { state: "hand-changed" }, briefVersion);
                 if (open.length === 1) {
                     const candidate = await readPr(repoPath, state.repo, open[0].number);
-                    const payload = this.publicPrPayload(order, state);
                     const sameRepo = !candidate.isCrossRepository && candidate.headRepo.toLowerCase() === state.repo.toLowerCase();
-                    const owned = candidate.state === "OPEN" && sameRepo && candidate.headRefName === branch && candidate.base === state.base && candidate.head === commit
-                        && candidate.body.replace(/\r\n/g, "\n").trim() === payload.body.trim();
-                    if (!owned) {
+                    if (!this.ownsPrIdentity(order, state, branch, candidate) || candidate.head !== commit) {
                         const where = !sameRepo ? `is from fork ${candidate.headRepo || "another repository"}` : "was not created by this delivery";
                         return this.stopActing(orderId, `An existing open PR #${candidate.number} for branch ${branch} ${where}. Projects did not adopt, comment on or merge a PR it did not create. Close it before starting a new delivery.`, { state: "hand-changed", pr: this.toPr(candidate) }, briefVersion);
                     }
@@ -704,12 +708,12 @@ export class GithubManager {
                         return;
                     attempt = began.attempt;
                     const payload = this.publicPrPayload(began.order, began.state);
-                    await createPr(repoPath, state.repo, { ...payload, head: branch, base: state.base });
-                    const afterList = await listPrsForHead(repoPath, state.repo, branch);
-                    const created = afterList.find((p) => p.state === "OPEN");
-                    if (!created)
-                        throw new GithubError("The pull request was created but could not be found for the branch yet.", "network");
-                    pr = await readPr(repoPath, state.repo, created.number);
+                    const createdNumber = await createPr(repoPath, state.repo, { ...payload, head: branch, base: state.base });
+                    const created = await readPr(repoPath, state.repo, createdNumber);
+                    if (!this.ownsPrIdentity(began.order, began.state, branch, created) || created.head !== commit) {
+                        return this.stopActing(orderId, `PR #${createdNumber} read back after creation did not match this delivery (head ${created.head.slice(0, 12)}, repo ${created.headRepo}). Projects stopped rather than use another PR.`, { state: "hand-changed", pr: this.toPr(created) }, briefVersion);
+                    }
+                    pr = created;
                     const saved = this.txSave(orderId, { briefVersion, status: "publishing", attempt }, (cur) => ({ ...cur, pr: this.toPr(pr), pushedSha: commit, retry: undefined, branch }));
                     if (!saved.saved)
                         return;

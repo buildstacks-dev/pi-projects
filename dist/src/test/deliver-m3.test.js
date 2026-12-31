@@ -209,8 +209,14 @@ try {
     const number = st.nextPrNumber++;
     const pr = { number, url: "https://github.com/" + (st.repo || "owner/repo") + "/pull/" + number, state: "OPEN", headRefName: body.head, baseRefName: body.base, headRefOid: "", derived: true, headRepo: st.repo, title: body.title, body: body.body };
     st.prs[String(number)] = pr; st.createCalls = (st.createCalls || 0) + 1;
+    if (st.addForkPrAfterCreate) {
+      const forkNumber = Number(st.addForkPrAfterCreate.number || 40);
+      const fork = { number: forkNumber, url: "https://github.com/" + (st.repo || "owner/repo") + "/pull/" + forkNumber, state: "OPEN", headRefName: body.head, baseRefName: body.base, headRefOid: "", derived: true, headRepo: "forker/repo", isCrossRepository: true, title: "Fork PR", body: "not ours" };
+      st.prs[String(forkNumber)] = fork;
+    }
     maybeCrash(); save(); if (crashed) { process.kill(process.ppid, "SIGKILL"); process.exit(0); }
-    out({ number, html_url: pr.url, state: "open" });
+    const responseNumber = Number(st.createReturnsPrNumber || number);
+    out({ number: responseNumber, html_url: "https://github.com/" + (st.repo || "owner/repo") + "/pull/" + responseNumber, state: "open" });
   } else if (action === "comment-list") {
     const n = /issues\\/(\\d+)\\/comments/.exec(raw[1])[1];
     if (st.delayCommentListMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(st.delayCommentListMs));
@@ -1900,6 +1906,57 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
             assert.equal(st.commentCalls || 0, 0, "no comments posted on unowned PRs");
             assert.equal(st.mergeCalls || 0, 0, "no auto-merge of unowned PRs");
             assert.equal((await w.snapshot()).decisions.some((d) => d.workOrderId === "D01" && d.options?.some((o) => o.id === "merge")), false);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("post-create readback uses the create response PR number, revalidates ownership and stops on a mismatched readback", async () => {
+        let gh;
+        const env = {};
+        const w = await world(scripted(), { supervisorEnv: env, setup: (x) => {
+                initWithRemote(x);
+                workflow(x.projectDir, "ghauto", { description: "auto GitHub build", github: true, autoMerge: true, phases: [
+                        { name: "Build", type: "work", description: "build", output: "commit" },
+                        { name: "Review", type: "review", description: "review" },
+                    ] });
+                gh = fakeGh(path.dirname(x.agentDir), {
+                    workRepo: x.workspace, nextPrNumber: 101,
+                    checks: { "*": [{ name: "ci", state: "SUCCESS", bucket: "pass" }] },
+                    addForkPrAfterCreate: { number: 40 },
+                });
+                env.PATH = gh.env.PATH;
+            } });
+        try {
+            const cited = await w.ask("build it");
+            const preview = await w.client.request("preview_delivery", { workflow: "ghauto", title: "Race PR", brief: "Do it", citedMessageIds: [cited] });
+            await w.client.request("confirm_start_card", { fingerprint: preview.fingerprint });
+            await w.client.request("deliver", { workflow: "ghauto", title: "Race PR", brief: "Do it", citedMessageIds: [cited], previewFingerprint: preview.fingerprint });
+            const merged = await until("own PR merged, not fork PR added after create", async () => {
+                const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
+                return o?.mergeState === "merged" ? o : undefined;
+            }, 35_000);
+            let st = ghState(gh);
+            assert.equal(st.createCalls, 1);
+            assert.equal(st.mergeCalls, 1);
+            assert.equal(st.prs["101"].state, "MERGED", "the PR created by this delivery was merged");
+            assert.equal(st.prs["40"].state, "OPEN", "the injected fork PR was not adopted or merged");
+            assert.equal(merged.githubPr, 101);
+            // A mismatched post-create readback stops instead of adopting another PR.
+            ghUpdate(gh, (s) => { s.addForkPrAfterCreate = { number: 42 }; s.createReturnsPrNumber = 42; });
+            const cited2 = await w.ask("build second");
+            const preview2 = await w.client.request("preview_delivery", { workflow: "ghauto", title: "Mismatch PR", brief: "Do it", citedMessageIds: [cited2] });
+            await w.client.request("confirm_start_card", { fingerprint: preview2.fingerprint });
+            await w.client.request("deliver", { workflow: "ghauto", title: "Mismatch PR", brief: "Do it", citedMessageIds: [cited2], previewFingerprint: preview2.fingerprint });
+            const stopped = await until("mismatched readback stops", async () => {
+                const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D02");
+                return o?.status === "stopped" ? o : undefined;
+            }, 30_000);
+            assert.equal(stopped.githubState, "hand-changed");
+            assert.match(stopped.statusReason ?? "", /did not match this delivery|another PR/i);
+            st = ghState(gh);
+            assert.equal(st.mergeCalls, 1, "no second merge when readback mismatched");
+            assert.equal(st.prs["42"].state, "OPEN");
         }
         finally {
             await w.close();

@@ -206,7 +206,18 @@ export async function listPrsForHead(cwd, repo, branch) {
 }
 export async function createPr(cwd, repo, payload) {
     // gh api accepts JSON through stdin, so title and body never enter argv.
-    await gh(cwd, ["api", `repos/${repo}/pulls`, "--method", "POST", "--input", "-"], { input: JSON.stringify(payload) });
+    const { stdout } = await gh(cwd, ["api", `repos/${repo}/pulls`, "--method", "POST", "--input", "-"], { input: JSON.stringify(payload) });
+    let data;
+    try {
+        data = JSON.parse(stdout);
+    }
+    catch {
+        throw new GithubError("gh api returned an unreadable pull request response", "network");
+    }
+    const number = Number(data?.number);
+    if (!Number.isInteger(number) || number <= 0)
+        throw new GithubError("gh api did not return the created pull request number", "network");
+    return number;
 }
 /** Parses one or more JSON values from gh --paginate output, including concatenated JSON arrays. */
 export function parseJsonValues(text) {
