@@ -119,6 +119,7 @@ export class Daemon {
       this.logs = new LogWriter(this.store, this.paths);
       this.worktrees = new WorktreeManager(core, this.router, this.runner);
       this.deliver = new DeliveryManager(core, this.router, this.runner, this.worktrees);
+      this.worktrees.onDiscard = (threadId) => this.deliver.onWorktreeDiscarded(threadId);
       this.deliver.outside = (model) => this.outsideFor(model);
       this.deliver.defaultModel = (cwd) => this.defaultModel(cwd);
       this.runner.delivery = this.deliver;

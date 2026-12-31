@@ -1,10 +1,8 @@
-// Gated local merge: checks and Git operations for moving a target branch forward by strict fast-forward only.
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import path from "node:path";
-import { branchExists, git, gitBytes, resolveCommit, worktreeStatus } from "../git/worktrees.js";
+import { branchExists, git, resolveCommit, worktreeStatus } from "../git/worktrees.js";
 import { WireError } from "../protocol/wire.js";
 const SLOW = 10 * 60_000;
 const clip = (value, max) => (value.length > max ? `${value.slice(0, max)}…` : value);
+const quote = (value) => `'${value.replace(/'/g, `'\\''`)}'`;
 export function mergeStateOf(order) {
     if (!order.merge_json)
         return null;
@@ -45,47 +43,6 @@ export async function checkMergeFolder(repo, target) {
         return { ok: false, reason: `${repo} has uncommitted changes: ${status.dirty.slice(0, 8).join(", ")}${status.dirty.length > 8 ? ` and ${status.dirty.length - 8} more` : ""}. Commit or stash them first.` };
     return { ok: true };
 }
-/** Files the change from fromHead to toHead would overwrite that exist untracked/ignored in the folder now. */
-export async function incomingConflicts(repo, fromHead, toHead) {
-    if (!fromHead || fromHead === toHead)
-        return [];
-    let changed;
-    try {
-        changed = (await git(repo, ["diff", "--name-only", "-z", fromHead, toHead])).split("\0").filter(Boolean);
-    }
-    catch {
-        return [];
-    }
-    const blocked = [];
-    for (const rel of changed) {
-        if (!existsSync(path.join(repo, rel)))
-            continue;
-        const tracked = await git(repo, ["cat-file", "-e", `${fromHead}:${rel}`]).then(() => true, () => false);
-        if (!tracked)
-            blocked.push(rel);
-    }
-    return blocked;
-}
-/**
- * Checks the clean folder plus any ignored or untracked file the incoming fast-forward would overwrite.
- * Porcelain status leaves ignored files out, so a force-added .env in the delivery branch could otherwise replace the user's .env.
- */
-export async function checkMergeIncoming(repo, target, commit) {
-    const folder = await checkMergeFolder(repo, target);
-    if (!folder.ok)
-        return folder;
-    let head = "";
-    try {
-        head = (await git(repo, ["rev-parse", `refs/heads/${target}`])).trim();
-    }
-    catch {
-        return { ok: false, reason: `Branch ${target} no longer exists in ${repo}.` };
-    }
-    const blocked = await incomingConflicts(repo, head, commit);
-    if (blocked.length)
-        return { ok: false, reason: `${repo} has untracked or ignored files that the merge would overwrite: ${blocked.slice(0, 8).join(", ")}${blocked.length > 8 ? ` and ${blocked.length - 8} more` : ""}. Move or remove them first.` };
-    return { ok: true };
-}
 /** Whether the target branch is contained in the approved commit (strict fast-forward is safe), or has moved past it. */
 export async function inspectMergeTarget(repo, target, commit) {
     if (!await branchExists(repo, target))
@@ -105,248 +62,101 @@ export async function inspectMergeTarget(repo, target, commit) {
 }
 const branchName = (repo) => git(repo, ["symbolic-ref", "-q", "--short", "HEAD"]).then((out) => out.trim(), () => null);
 const revParse = (repo, ref) => git(repo, ["rev-parse", ref]).then((out) => out.trim(), () => null);
-const readCurrent = (abs) => {
-    try {
-        if (!lstatSync(abs).isFile())
-            return null;
-        return readFileSync(abs);
-    }
-    catch {
-        return null;
-    }
-};
-const opState = (repo, op) => {
-    const abs = path.join(repo, op.rel);
-    const current = readCurrent(abs);
-    if (op.kind === "A") {
-        if (!current)
-            return existsSync(abs) || lstatSafe(abs) ? "conflict" : "needs";
-        return op.newBytes && current.equals(op.newBytes) ? "done" : "conflict";
-    }
-    if (op.kind === "M") {
-        if (!current)
-            return "conflict";
-        if (op.newBytes && current.equals(op.newBytes))
-            return "done";
-        return op.oldBytes && current.equals(op.oldBytes) ? "needs" : "conflict";
-    }
-    if (!lstatSafe(abs))
-        return "done";
-    return current && op.oldBytes && current.equals(op.oldBytes) ? "needs" : "conflict";
-};
-const lstatSafe = (abs) => { try {
-    lstatSync(abs);
-    return true;
-}
-catch {
-    return false;
-} };
-/** Reads the files a fast-forward changes and checks the folder can accept every one of them, without writing anything. */
-async function planTreeChange(repo, oldHead, newHead) {
-    if (oldHead === newHead)
-        return { ok: true, ops: [] };
-    const raw = await git(repo, ["diff", "--name-status", "-z", "--no-renames", oldHead, newHead]);
-    const parts = raw.split("\0").filter(Boolean);
-    const ops = [];
-    const conflicts = [];
-    for (let i = 0; i + 1 < parts.length; i += 2) {
-        const status = parts[i], rel = parts[i + 1];
-        const abs = path.resolve(repo, rel);
-        if (!abs.startsWith(path.resolve(repo) + path.sep)) {
-            conflicts.push(rel);
-            continue;
-        }
-        let op;
-        if (status === "A")
-            op = { kind: "A", rel, newBytes: await gitBytes(repo, ["cat-file", "blob", `${newHead}:${rel}`]) };
-        else if (status === "M" || status === "T")
-            op = { kind: "M", rel, oldBytes: await gitBytes(repo, ["cat-file", "blob", `${oldHead}:${rel}`]), newBytes: await gitBytes(repo, ["cat-file", "blob", `${newHead}:${rel}`]) };
-        else if (status === "D")
-            op = { kind: "D", rel, oldBytes: await gitBytes(repo, ["cat-file", "blob", `${oldHead}:${rel}`]) };
-        else {
-            conflicts.push(rel);
-            continue;
-        }
-        if (opState(repo, op) === "conflict")
-            conflicts.push(rel);
-        ops.push(op);
-    }
-    if (conflicts.length)
-        return { ok: false, reason: `${repo} has files that the merge would overwrite or that changed: ${conflicts.slice(0, 8).join(", ")}${conflicts.length > 8 ? ` and ${conflicts.length - 8} more` : ""}. Move or remove them first; nothing was merged.` };
-    return { ok: true, ops };
-}
-/** Applies planned worktree changes safely, re-checking every path first and rolling back its own work on failure. */
-function applyTreeOps(repo, ops) {
-    const conflicted = ops.filter((op) => opState(repo, op) === "conflict").map((op) => op.rel);
-    if (conflicted.length)
-        return { ok: false, reason: `${repo} has files that the merge would overwrite or that changed: ${conflicted.slice(0, 8).join(", ")}${conflicted.length > 8 ? ` and ${conflicted.length - 8} more` : ""}. Move or remove them first; nothing was merged.` };
-    const applied = [];
-    const undo = () => {
-        for (const entry of [...applied].reverse()) {
-            const abs = path.join(repo, entry.op.rel);
-            try {
-                if (entry.op.kind === "A")
-                    rmSync(abs, { force: true });
-                else if (entry.op.kind === "D")
-                    writeFileSync(abs, entry.op.oldBytes);
-                else
-                    writeFileSync(abs, entry.op.oldBytes, { mode: entry.mode });
-            }
-            catch { }
-        }
-    };
-    try {
-        for (const op of ops) {
-            if (opState(repo, op) !== "needs")
-                continue;
-            const abs = path.join(repo, op.rel);
-            if (op.kind === "A") {
-                mkdirSync(path.dirname(abs), { recursive: true });
-                writeFileSync(abs, op.newBytes, { flag: "wx" });
-                applied.push({ op });
-            }
-            else if (op.kind === "M") {
-                const mode = statSync(abs).mode & 0o777;
-                const temp = `${abs}.pi-deliver-${process.pid}-${Date.now()}`;
-                try {
-                    writeFileSync(temp, op.newBytes, { flag: "wx", mode });
-                    if (opState(repo, op) !== "needs")
-                        throw new Error("changed while merging");
-                    renameSync(temp, abs);
-                }
-                catch (error) {
-                    rmSync(temp, { force: true });
-                    throw error;
-                }
-                applied.push({ op, mode });
-            }
-            else {
-                unlinkSync(abs);
-                applied.push({ op });
-            }
-        }
-        return { ok: true };
-    }
-    catch (error) {
-        undo();
-        return { ok: false, reason: `Projects could not update ${repo} safely: ${error.message}. Your files were restored and nothing was merged.` };
-    }
-}
-/** Sets the index to the resolved tree and applies the worktree change safely; used by recovery after a ref move. */
-export async function finishMergeFiles(repo, target, oldHead, resolved) {
-    if (await branchName(repo) !== target)
-        return { ok: false, reason: `${repo} is not on ${target}.` };
-    const indexOld = await git(repo, ["diff", "--cached", "--quiet", oldHead]).then(() => true, () => false);
-    const indexNew = await git(repo, ["diff", "--cached", "--quiet", resolved]).then(() => true, () => false);
-    let changedIndex = false;
-    if (indexOld) {
-        try {
-            await git(repo, ["read-tree", resolved]);
-            changedIndex = true;
-        }
-        catch (error) {
-            return { ok: false, reason: `Projects could not update the index: ${error.message}` };
-        }
-    }
-    else if (!indexNew)
-        return { ok: false, reason: "The index has other staged changes." };
-    const rollbackIndex = async () => { if (changedIndex || indexNew)
-        await git(repo, ["read-tree", oldHead]).catch(() => { }); };
-    const planned = await planTreeChange(repo, oldHead, resolved);
-    if (!planned.ok) {
-        await rollbackIndex();
-        return planned;
-    }
-    const applied = applyTreeOps(repo, planned.ops);
-    if (!applied.ok) {
-        await rollbackIndex();
-        return applied;
-    }
-    return { ok: true };
-}
+const short = (value) => (value ? value.slice(0, 12) : "unknown");
 /**
- * Strict fast-forward of the exact approved commit into the explicit target branch only.
- * The target ref moves with a compare-and-swap on that ref alone. The index is read to the resolved tree and the worktree
- * files are updated by Projects with per-path checks and exclusive creation for added files, so an ignored/untracked file
- * appearing at any moment is never overwritten. No force checkout, and no other branch is rewritten; on failure only our
- * own target ref update is rolled back.
+ * Looks at what is true in the user's folder after the one Git fast-forward (or after a crash). It never changes anything.
+ * Only "target at the approved commit, folder on that branch at that commit and clean" counts as merged; every other state
+ * is described exactly with what to do, including another branch moved by a branch-switch race and its undo command.
  */
-export async function fastForward(repo, target, commit) {
+export async function lookAtMerge(repo, target, commit, oldHead) {
     let resolved;
     try {
         resolved = await resolveCommit(repo, commit);
     }
     catch (error) {
-        return { ok: false, reason: error.message, moved: false };
+        return { state: "failed", reason: `The approved commit ${clip(commit, 12)} is no longer in ${repo}: ${error.message}. Nothing was merged.` };
     }
-    const oldHead = await revParse(repo, `refs/heads/${target}`);
-    if (!oldHead)
-        return { ok: false, reason: `Branch ${target} no longer exists in ${repo}.`, moved: false };
-    const current = await branchName(repo);
-    if (current !== target)
-        return { ok: false, reason: `${repo} is on branch ${current ?? "(detached)"} now, not on ${target}. Switch it back to ${target} first.`, moved: false };
-    if (oldHead === resolved) {
-        const status = await worktreeStatus(repo).catch(() => null);
-        if (status?.branch === target && status.head === resolved && status.dirty.length === 0)
-            return { ok: true, head: resolved };
-        return { ok: false, reason: `The folder has changes or is not on ${target} at the approved commit.`, moved: false };
+    const targetRef = await revParse(repo, `refs/heads/${target}`);
+    const branch = await branchName(repo);
+    const head = await revParse(repo, "HEAD");
+    const status = await worktreeStatus(repo).catch(() => null);
+    const dirty = status?.dirty ?? [];
+    if (targetRef === resolved && branch === target && head === resolved && dirty.length === 0)
+        return { state: "merged", head: resolved };
+    // Name any other branch the fast-forward may have moved when the folder was switched to it.
+    const otherMoved = [];
+    if (branch !== target && branch && head === resolved) {
+        const refs = await git(repo, ["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads"]).catch(() => "");
+        for (const line of refs.split("\n").filter(Boolean)) {
+            const [name, sha] = [line.slice(0, line.indexOf(" ")), line.slice(line.indexOf(" ") + 1)];
+            if (!name || name === target || sha !== resolved)
+                continue;
+            const prev = await revParse(repo, `refs/heads/${name}@{1}`);
+            const back = prev ?? oldHead ?? resolved;
+            otherMoved.push({ name, undo: `git -C ${quote(repo)} checkout ${quote(target)} && git -C ${quote(repo)} branch -f ${quote(name)} ${back}` });
+        }
     }
-    const contained = await git(repo, ["merge-base", "--is-ancestor", oldHead, resolved]).then(() => true, () => false);
-    if (!contained)
-        return { ok: false, reason: `The target branch ${target} moved while merging.`, moved: true };
-    const planned = await planTreeChange(repo, oldHead, resolved);
-    if (!planned.ok)
-        return { ok: false, reason: planned.reason, moved: false };
-    let movedRef = false;
+    const wrong = otherMoved.length
+        ? ` The folder was on branch ${branch} instead of ${target}, and ${otherMoved.map((m) => m.name).join(", ")} moved to the approved commit. Projects did not record a merge; undo with: ${otherMoved.map((m) => m.undo).join(" ; ")}. Then switch ${repo} back to ${target} and run /project deliver merge again.`
+        : "";
+    if (targetRef === resolved) {
+        const parts = [`${target} is at ${short(resolved)}`];
+        if (branch !== target)
+            parts.push(`the folder is on ${branch ? `branch ${branch}` : "no branch"}`);
+        if (head !== resolved)
+            parts.push(`HEAD is at ${short(head)}`);
+        if (dirty.length)
+            parts.push(`the folder has uncommitted changes: ${dirty.slice(0, 8).join(", ")}`);
+        const todo = branch !== target
+            ? `Switch ${repo} back to ${target} first, then run /project deliver merge again.`
+            : dirty.length ? `Commit or stash those changes, then run /project deliver merge again.` : `Inspect ${repo} with git status, then run /project deliver merge again.`;
+        return { state: "failed", reason: `${parts.join("; ")}.${wrong} ${todo}` };
+    }
+    const unchanged = !!oldHead && targetRef === oldHead && branch === target && head === oldHead && dirty.length === 0;
+    const noMove = !oldHead && branch === target && head === targetRef && dirty.length === 0;
+    if (unchanged || noMove)
+        return { state: "not-moved", reason: `${target} is still at ${short(targetRef)} and the folder is unchanged.` };
+    const parts = [`${target} is at ${short(targetRef)} (not the approved ${short(resolved)})`];
+    if (branch !== target)
+        parts.push(`the folder is on ${branch ? `branch ${branch}` : "no branch"}`);
+    else if (head !== targetRef)
+        parts.push(`HEAD is at ${short(head)}`);
+    if (dirty.length)
+        parts.push(`the folder has uncommitted changes: ${dirty.slice(0, 8).join(", ")}`);
+    const todo = branch !== target
+        ? `Switch ${repo} back to ${target}, check git status there, then run /project deliver merge again.`
+        : dirty.length ? `Commit or stash those changes, then run /project deliver merge again.` : `Inspect ${repo} with git status, then run /project deliver merge again.`;
+    return { state: "failed", reason: `${parts.join("; ")}.${wrong} ${todo}` };
+}
+/**
+ * Runs Git's own strict fast-forward of the exact approved commit, protecting ignored files with --no-overwrite-ignore,
+ * then reports what is true in the folder. Nothing is reset, restored or forced.
+ */
+export async function fastForward(repo, target, commit, oldHead) {
+    let resolved;
     try {
-        await git(repo, ["update-ref", "-m", `deliver: fast-forward ${target}`, `refs/heads/${target}`, resolved, oldHead]);
-        movedRef = true;
+        resolved = await resolveCommit(repo, commit);
     }
     catch (error) {
-        const now = await inspectMergeTarget(repo, target, resolved).catch(() => null);
-        if (now?.kind === "moved")
-            return { ok: false, reason: `The target branch ${target} moved while merging.`, moved: true };
-        if (!(now?.kind === "contained" && now.head === resolved))
-            return { ok: false, reason: `Git refused the fast-forward: ${clip(error.message, 400)}`, moved: false };
+        return { ok: false, reason: error.message, notMoved: false };
     }
-    const rollbackRef = async () => { if (movedRef)
-        await git(repo, ["update-ref", `refs/heads/${target}`, oldHead, resolved]).catch(() => { }); };
-    const branch1 = await branchName(repo);
-    if (branch1 !== target) {
-        await rollbackRef();
-        return { ok: false, reason: `The folder was on branch ${branch1 ?? "(detached)"} during the merge instead of ${target}; nothing merged, and the user's folder was not changed.`, moved: false };
+    const before = await branchName(repo);
+    if (before !== target) {
+        const look = await lookAtMerge(repo, target, resolved, oldHead);
+        return { ok: false, reason: look.state === "merged" ? "The folder changed branch during the merge." : look.reason, notMoved: look.state === "not-moved" };
     }
+    let gitError = null;
     try {
-        // Index-only: never updates worktree files, so it cannot overwrite an ignored/untracked file.
-        await git(repo, ["read-tree", resolved]);
+        await git(repo, ["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", resolved], { timeout: SLOW });
     }
     catch (error) {
-        await rollbackRef();
-        return { ok: false, reason: `Git refused the fast-forward without changing your files: ${clip(error.message, 400)}`, moved: false };
+        gitError = error.message;
     }
-    const branch2 = await branchName(repo);
-    if (branch2 !== target) {
-        await git(repo, ["read-tree", "HEAD"]).catch(() => { });
-        await rollbackRef();
-        return { ok: false, reason: `The folder was on branch ${branch2 ?? "(detached)"} during the merge instead of ${target}; nothing merged, and the user's folder was not changed.`, moved: false };
-    }
-    const applied = applyTreeOps(repo, planned.ops);
-    if (!applied.ok) {
-        await git(repo, ["read-tree", oldHead]).catch(() => { });
-        await rollbackRef();
-        return { ok: false, reason: applied.reason, moved: false };
-    }
-    const targetNow = await revParse(repo, `refs/heads/${target}`);
-    if (targetNow !== resolved) {
-        // The user moved the target ref during the merge: undo only the worktree files this merge wrote, then restore the index.
-        const reverse = planned.ops.map((op) => op.kind === "A" ? { kind: "D", rel: op.rel, oldBytes: op.newBytes }
-            : op.kind === "D" ? { kind: "A", rel: op.rel, newBytes: op.oldBytes }
-                : { kind: "M", rel: op.rel, oldBytes: op.newBytes, newBytes: op.oldBytes });
-        applyTreeOps(repo, reverse);
-        await git(repo, ["read-tree", oldHead]).catch(() => { });
-        return { ok: false, reason: `The target branch ${target} changed during the merge; nothing was recorded as merged.`, moved: false };
-    }
-    return { ok: true, head: resolved };
+    const look = await lookAtMerge(repo, target, resolved, oldHead);
+    if (look.state === "merged")
+        return { ok: true, head: look.head };
+    const detail = gitError ? ` Git said: ${clip(gitError.split("\n").slice(-6).join(" ").trim(), 400)}` : "";
+    return { ok: false, reason: `${look.reason}${detail}`, notMoved: look.state === "not-moved" };
 }
 /** Rejects a merge that has no consent, or whose delivery or phases cannot be merged. */
 export function requireMergeable(order, plan, reason = null) {

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
-  addDetachedWorktree, authorIfMissing, branchExists, copyIgnored, ensureBranchWorktree, freeBranch, git as rawGit, resolveCommit, removeDetachedWorktree, worktreeStatus,
+  addDetachedWorktree, authorIfMissing, branchExists, copyIgnored, ensureBranchWorktree, freeBranch, resolveCommit, removeDetachedWorktree, worktreeStatus,
 } from "../git/worktrees.js";
 import {
   type RelayFinding, type RelayInput, formatBriefUpdate, formatCheckFailure, formatDeliveryMessage, formatDeliveryReminder, formatPhaseTask, formatReviewRequest, formatReviewsHandover, titleFrom,
@@ -13,7 +13,7 @@ import { checkedPath, isSensitive, stageArtifact } from "./artifacts.js";
 import { allowedRoots, type Core } from "./core.js";
 import { CheckRunner, type CheckResult } from "./check-runner.js";
 import { chooseBackup, classifyModelFailure, providerOf } from "./deliver-backups.js";
-import { checkMergeFolder, checkMergeIncoming, fastForward, finishMergeFiles, incomingConflicts, inspectMergeTarget, mergePlan, mergeStateOf, requireMergeable, type MergePlan, type MergeState } from "./deliver-merge.js";
+import { checkMergeFolder, fastForward, inspectMergeTarget, lookAtMerge, mergePlan, mergeStateOf, requireMergeable, type MergePlan, type MergeState } from "./deliver-merge.js";
 import {
   type DeliveryOverrides, type LoadedWorkflow, type PhaseOverrideInput, type WorkflowPhase,
   catalog, loadWorkflows, resolveDeliveryWorkflow, snapshotWorkflow,
@@ -1427,7 +1427,7 @@ export class DeliveryManager {
       this.store.run("DELETE FROM work_order_reviews WHERE work_order_id=?", order.id);
       this.store.run("DELETE FROM work_order_answers WHERE work_order_id=?", order.id);
       this.store.run("DELETE FROM work_order_rounds WHERE work_order_id=?", order.id);
-      this.store.run("UPDATE work_orders SET merge_json=NULL WHERE id=?", order.id);
+      this.store.run("UPDATE work_orders SET merge_json=NULL, cost_ack=0 WHERE id=?", order.id);
       if (first.type === "review") {
         const input = order.input_json ? JSON.parse(order.input_json) : null;
         if (input) this.store.run("INSERT INTO work_order_rounds (work_order_id,phase_index,number,version,kind,check_json,created_at) VALUES (?,?,?,?,?,?,?)",
@@ -1711,9 +1711,22 @@ export class DeliveryManager {
 
 
   // Gated local merge ----------------------------------------------------------------------------------------------------------
+  /** A discarded delivery worktree/branch ends its merge flow and cancels any pending merge question. */
+  onWorktreeDiscarded(threadId: string): void {
+    const found = this.roleOf(threadId);
+    if (!found || found.role !== "implementer") return;
+    const order = this.store.get("SELECT * FROM work_orders WHERE id=?", found.orderId);
+    if (!order || order.status !== "done") return;
+    this.store.tx(() => {
+      for (const d of this.store.pendingDecisions()) if (d.work_order_id === order.id) this.router.cancelDecision(d.id);
+      this.saveMerge(order.id, { state: "discarded", briefVersion: Number(this.find(order.id).brief_version), message: "The worktree and branch were discarded; there is nothing left to merge." });
+    });
+  }
   private mergeReadiness(order: Row, plan: MergePlan): { ok: boolean; reason: string | null; commit?: string; target?: string; repo?: string; workIndex?: number; reviewIndex?: number } {
     if (order.status === "paused") return { ok: false, reason: "it is paused. Resume it before merging." };
     if (order.status !== "done") return { ok: false, reason: `it is ${order.status}, not finished and approved.` };
+    const mergeNow = this.mergeInfo(order);
+    if (mergeNow?.state === "discarded") return { ok: false, reason: mergeNow.message ?? "its worktree and branch were discarded; there is nothing left to merge." };
     const pending = this.store.all("SELECT id FROM decisions WHERE work_order_id=? AND status='pending'", order.id).map((d) => d.id);
     if (pending.length) return { ok: false, reason: `it has an open question (${pending.join(", ")}). Answer it first.` };
     if (!plan.canMerge) return { ok: false, reason: plan.reason };
@@ -1834,7 +1847,7 @@ export class DeliveryManager {
   /** The delivery to merge: an explicit ID, or the only finished delivery that is waiting to merge. */
   private mergeOrder(id?: unknown): Row {
     if (id !== undefined && String(id).trim() !== "") return this.find(id);
-    const ready = this.orders().filter((o) => o.status === "done" && mergePlan(this.phases(o)).canMerge && this.mergeInfo(o)?.state !== "merged");
+    const ready = this.orders().filter((o) => o.status === "done" && mergePlan(this.phases(o)).canMerge && !["merged", "discarded"].includes(this.mergeInfo(o)?.state ?? ""));
     if (ready.length === 1) return ready[0]!;
     if (ready.length > 1)
       throw new WireError("BAD_REQUEST", `Several deliveries are ready to merge (${ready.map((o) => o.id).join(", ")}). Name one, for example /project deliver merge ${ready[0]!.id}.`);
@@ -1867,7 +1880,7 @@ export class DeliveryManager {
     }
     const memberIds = this.members(order.id).map((m) => m.thread_id as string);
     const target = info?.target ?? order.target_branch ?? null;
-    const readyIds = this.orders().filter((o) => o.status === "done" && mergePlan(this.phases(o)).canMerge && this.mergeInfo(o)?.state !== "merged").map((o) => o.id);
+    const readyIds = this.orders().filter((o) => o.status === "done" && mergePlan(this.phases(o)).canMerge && !["merged", "discarded"].includes(this.mergeInfo(o)?.state ?? "")).map((o) => o.id);
     const message = this.router.requireMergeWords(messageId, mergeDecision, order, memberIds, target, readyIds);
     if (mergeDecision) this.router.settleDecision(mergeDecision, "approved", "Merge", "user", message.id);
     const latest = this.find(order.id);
@@ -1875,7 +1888,6 @@ export class DeliveryManager {
     return this.requestMerge(latest.id, { source: "words", decisionId: mergeDecision?.id ?? info?.decisionId });
   }
   private async performMerge(orderId: string): Promise<void> {
-    let sayText = "";
     const outcome = await this.worktrees.runGit(async (): Promise<{ kind: "none" } | { kind: "merged"; target: string; commit: string; already: boolean; message: string } | { kind: "blocked"; message: string } | { kind: "reconfirm"; message: string }> => {
       let order = this.find(orderId);
       let info = this.mergeInfo(order);
@@ -1893,44 +1905,34 @@ export class DeliveryManager {
         return { kind: "blocked", message };
       }
       const target = readiness.target!, repo = readiness.repo!, commit = readiness.commit!;
-      // A crash between the Git merge and the save comes back here with state "merging". The target already at the
-      // approved commit means the merge happened; never merge twice.
+      // A crash during the merge comes back here in state "merging": look at what is true and change nothing.
       if (info.state === "merging") {
-        const resolved = await resolveCommit(repo, commit).catch(() => null);
-        if (resolved) {
-          const targetRef = await resolveCommit(repo, `refs/heads/${target}`).catch(() => null);
-          if (targetRef === resolved) {
-            const oldHead = info.oldHead;
-            if (oldHead && oldHead !== resolved) {
-              const finished = await finishMergeFiles(repo, target, oldHead, resolved);
-              if (finished.ok) {
-                const message = `Merged into ${target} at ${resolved.slice(0, 12)}. Nothing was pushed.`;
-                this.store.tx(() => this.saveMerge(orderId, { ...info!, state: "merged", commit: resolved, target, briefVersion, consent: true, mergedAt: Date.now(), message }));
-                return { kind: "merged", target, commit: resolved, already: true, message };
-              }
-              // Only our own target ref update is rolled back; user files, index and other branches are left as they are.
-              await rawGit(repo, ["update-ref", `refs/heads/${target}`, oldHead, resolved]).catch(() => {});
-              const message = `${repo} was restored to ${oldHead.slice(0, 12)} and nothing was merged. ${finished.reason} Move or remove any conflicting files, then run /project deliver merge ${orderId}.`;
-              this.store.tx(() => this.saveMerge(orderId, { ...info!, state: "blocked", commit: resolved, target, briefVersion, message }));
-              return { kind: "blocked", message };
-            }
-            const status = await worktreeStatus(repo).catch(() => null);
-            if (status?.branch === target && status.head === resolved && status.dirty.length === 0) {
-              const message = `Merged into ${target} at ${resolved.slice(0, 12)}. Nothing was pushed.`;
-              this.store.tx(() => this.saveMerge(orderId, { ...info!, state: "merged", commit: resolved, target, briefVersion, consent: true, mergedAt: Date.now(), message }));
-              return { kind: "merged", target, commit: resolved, already: true, message };
-            }
-            if (oldHead) {
-              await rawGit(repo, ["update-ref", `refs/heads/${target}`, oldHead, resolved]).catch(() => {});
-              const message = `${repo} was restored to ${oldHead.slice(0, 12)} and nothing was merged. The folder was not cleanly at the approved commit; run git status in ${repo}, resolve it, then run /project deliver merge ${orderId}.`;
-              this.store.tx(() => this.saveMerge(orderId, { ...info!, state: "blocked", commit: resolved, target, briefVersion, message }));
-              return { kind: "blocked", message };
-            }
-            const message = `${repo} is not cleanly at ${resolved.slice(0, 12)} and Projects has no old target to restore. Run git status in ${repo}, finish or reset it, then run /project deliver merge ${orderId}.`;
-            this.store.tx(() => this.saveMerge(orderId, { ...info!, state: "blocked", commit: resolved, target, briefVersion, message }));
-            return { kind: "blocked", message };
-          }
+        const look = await lookAtMerge(repo, target, info.commit ?? commit, info.oldHead);
+        if (look.state === "merged") {
+          const message = `Merged into ${target} at ${look.head.slice(0, 12)}. Nothing was pushed.`;
+          this.store.tx(() => this.saveMerge(orderId, { ...info!, state: "merged", commit: look.head, target, mergedAt: Date.now(), message }));
+          return { kind: "merged", target, commit: look.head, already: true, message };
         }
+        if (look.state === "not-moved") {
+          // Nothing moved: clear the stale attempt and ask the user again.
+          let asked = false;
+          this.store.tx(() => {
+            const latest = this.find(orderId);
+            const cur = this.mergeInfo(latest);
+            if (!cur || cur.state !== "merging" || Number(latest.brief_version) !== briefVersion || latest.status !== "done") return;
+            this.saveMerge(orderId, null);
+            asked = true;
+          });
+          if (asked) this.askMergeQuestion(orderId);
+          return { kind: "none" };
+        }
+        const message = look.reason;
+        this.store.tx(() => {
+          const latest = this.find(orderId);
+          if (Number(latest.brief_version) !== briefVersion) return;
+          this.saveMerge(orderId, { ...(this.mergeInfo(latest) ?? info!), state: "blocked", commit: info!.commit ?? commit, target, message });
+        });
+        return { kind: "blocked", message };
       }
       // Every await is followed by a re-read of the brief version, status and gates before anything is saved.
       order = this.find(orderId);
@@ -1974,46 +1976,8 @@ export class DeliveryManager {
         return { kind: "blocked", message };
       }
       const resolvedCommit = await resolveCommit(repo, commit).catch(() => commit);
-      if (targetState.kind === "contained" && targetState.head === resolvedCommit) {
-        const status = await worktreeStatus(repo).catch(() => null);
-        const oldHead = info.oldHead;
-        const conflicts = oldHead && oldHead !== resolvedCommit ? await incomingConflicts(repo, oldHead, resolvedCommit) : [];
-        if (conflicts.length) {
-          const message = `${repo} has untracked or ignored files that the merge would overwrite: ${conflicts.slice(0, 8).join(", ")}. Move or remove them first. Then run /project deliver merge ${orderId}.`;
-          this.store.tx(() => {
-            const latest = this.find(orderId);
-            if (Number(latest.brief_version) !== briefVersion) return;
-            this.saveMerge(orderId, { ...(this.mergeInfo(latest) ?? info!), state: "blocked", commit: resolvedCommit, target, briefVersion, message });
-          });
-          return { kind: "blocked", message };
-        }
-        if (status?.branch === target && status.head === resolvedCommit && status.dirty.length === 0) {
-          const message = `Merged into ${target} at ${resolvedCommit.slice(0, 12)}. Nothing was pushed.`;
-          this.store.tx(() => {
-            const latest = this.find(orderId);
-            if (Number(latest.brief_version) !== briefVersion) return;
-            this.saveMerge(orderId, { ...(this.mergeInfo(latest) ?? info!), state: "merged", commit: resolvedCommit, target, briefVersion, consent: true, mergedAt: Date.now(), message });
-          });
-          return { kind: "merged", target, commit: resolvedCommit, already: true, message };
-        }
-      }
       if (targetState.kind === "moved") return this.reworkForMovedTarget(orderId, briefVersion, info, target, plan, resolvedCommit);
-      // Ignored uncommitted files (such as .env) do not show in status; never let the fast-forward overwrite one.
-      const incoming = await checkMergeIncoming(repo, target, resolvedCommit);
-      order = this.find(orderId);
-      info = this.mergeInfo(order);
-      if (!info || !["pending", "merging"].includes(info.state) || Number(order.brief_version) !== briefVersion) return { kind: "none" };
-      if (!incoming.ok) {
-        const message = `${incoming.reason} Then run /project deliver merge ${orderId}.`;
-        this.store.tx(() => {
-          const latest = this.find(orderId);
-          if (Number(latest.brief_version) !== briefVersion) return;
-          this.saveMerge(orderId, { ...(this.mergeInfo(latest) ?? info!), state: "blocked", commit: resolvedCommit, target, briefVersion, message });
-        });
-        return { kind: "blocked", message };
-      }
-      // All gates hold now; record "merging" with the old target head before changing the user's branch so a crash can finish cleanly.
-      const oldHeadNow = await resolveCommit(repo, `refs/heads/${target}`).catch(() => null);
+      const oldHeadNow = targetState.kind === "contained" ? targetState.head : await resolveCommit(repo, `refs/heads/${target}`).catch(() => null);
       order = this.find(orderId);
       info = this.mergeInfo(order);
       if (!info || !["pending", "merging"].includes(info.state) || Number(order.brief_version) !== briefVersion) return { kind: "none" };
@@ -2028,25 +1992,18 @@ export class DeliveryManager {
         proceed = true;
       });
       if (!proceed) return { kind: "none" };
-      const result = await fastForward(repo, target, resolvedCommit);
+      const result = await fastForward(repo, target, resolvedCommit, oldHeadNow ?? resolvedCommit);
       if (result.ok) {
         const message = `Merged into ${target} at ${result.head.slice(0, 12)}. Nothing was pushed.`;
         this.store.tx(() => {
           const latest = this.find(orderId);
           const cur = this.mergeInfo(latest);
-          // A restarted brief has its own merge state; never overwrite it with the old merge.
           if (Number(latest.brief_version) !== briefVersion || !cur) return;
-          this.saveMerge(orderId, { ...cur, state: "merged", commit: resolvedCommit, target, briefVersion, consent: true, mergedAt: Date.now(), message });
+          this.saveMerge(orderId, { ...cur, state: "merged", commit: result.head, target, briefVersion, consent: true, mergedAt: Date.now(), message });
         });
         return { kind: "merged", target, commit: result.head, already: false, message };
       }
-      // A merge that was refused because the target moved goes back through work and review under the same consent.
-      const latestOrder = this.find(orderId);
-      if (result.moved && Number(latestOrder.brief_version) === briefVersion) {
-        const cur = this.mergeInfo(latestOrder) ?? info;
-        return this.reworkForMovedTarget(orderId, briefVersion, cur, target, mergePlan(this.phases(latestOrder)), resolvedCommit);
-      }
-      const message = `${result.reason} Nothing was merged in ${repo}. Commit or stash any changes, stay on ${target}, then run /project deliver merge ${orderId}.`;
+      const message = result.reason;
       this.store.tx(() => {
         const latest = this.find(orderId);
         if (Number(latest.brief_version) !== briefVersion) return;
@@ -2055,14 +2012,19 @@ export class DeliveryManager {
       return { kind: "blocked", message };
     });
     if (outcome.kind === "merged") {
-      sayText = outcome.message;
       const order = this.find(orderId);
       const plan = mergePlan(this.phases(order));
       const member = plan.canMerge ? this.implementerForPhase(orderId, plan.workIndex) : undefined;
-      const kept = member?.branch && member.worktree_path
-        ? ` Kept worktree ${member.worktree_path} on branch ${member.branch}. Nothing was pushed; discard it later with /project worktree ${member.thread_id} discard.`
-        : "";
-      this.say(order, `${sayText}${kept}`);
+      let kept = "";
+      if (member?.branch && member.worktree_path) {
+        const branchThere = order.repo ? await this.worktrees.runGit(() => branchExists(order.repo!, member.branch!)).catch(() => false) : false;
+        const folderThere = existsSync(member.worktree_path);
+        if (branchThere && folderThere) kept = ` Kept worktree ${member.worktree_path} on branch ${member.branch}. Nothing was pushed; discard it later with /project worktree ${member.thread_id} discard.`;
+        else if (branchThere) kept = ` Branch ${member.branch} is kept; its worktree folder ${member.worktree_path} is gone. /project worktree ${member.thread_id} discard removes the branch.`;
+        else if (folderThere) kept = ` Worktree folder ${member.worktree_path} is kept; branch ${member.branch} is gone.`;
+        else kept = ` No delivery worktree or branch remains to keep.`;
+      }
+      this.say(order, `${outcome.message}${kept}`);
     } else if (outcome.kind === "blocked") {
       this.say(this.find(orderId), `Not merged. ${outcome.message}`);
     } else if (outcome.kind === "reconfirm") {

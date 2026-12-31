@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -299,11 +299,19 @@ describe("deliver M2", { concurrency: 4 }, () => {
       await mergeQuestion(w, "D02");
       const o2 = (await w.snapshot()).workOrders!.find((o) => o.id === "D02")!;
       const commit2 = o2.version!;
+      const main2 = git(w.workspace, "rev-parse", "main");
       w.store((s) => s.tx(() => {
         s.run("UPDATE decisions SET status='cancelled' WHERE work_order_id='D02' AND status='pending'");
-        s.run("UPDATE work_orders SET merge_json=? WHERE id='D02'", JSON.stringify({ state: "merging", commit: commit2, target: "main", briefVersion: 1, consent: true, workIndex: 0, reviewIndex: 1 }));
+        s.run("UPDATE work_orders SET merge_json=? WHERE id='D02'", JSON.stringify({ state: "merging", commit: commit2, target: "main", briefVersion: 1, consent: true, workIndex: 0, reviewIndex: 1, oldHead: main2 }));
       }));
       await crashAndReconnect(w);
+      // Nothing moved during the crash: the merge is not recorded, the user is asked again.
+      const again = await until("asked again after crash", async () => {
+        const snap = await w.snapshot();
+        return snap.workOrders?.find((o) => o.id === "D02")?.mergeState === "asked" ? snap.decisions.find((d) => d.workOrderId === "D02" && d.options?.some((x: any) => x.id === "merge")) : undefined;
+      }, 15_000);
+      assert.equal(git(w.workspace, "rev-parse", "main"), main2, "nothing was merged while the question is asked again");
+      await answerDecision(w, again.id, "merge D02", "approved");
       await until("resumed merge finishes", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D02")?.mergeState === "merged", 15_000);
       assert.equal(git(w.workspace, "rev-parse", "HEAD"), commit2);
     } finally { await w.close(); }
@@ -663,7 +671,7 @@ describe("deliver M2 review round 1", { concurrency: 4 }, () => {
         return o?.mergeState === "blocked" ? o : undefined;
       }, 15_000);
       assert.match(blocked.mergeMessage!, /\.env/);
-      assert.match(blocked.mergeMessage!, /untracked or ignored|overwrite/i);
+      assert.match(blocked.mergeMessage!, /untracked|overwritten/i);
       assert.equal(git(w.workspace, "rev-parse", "HEAD"), base, "main did not move");
       assert.equal(readFileSync(path.join(w.workspace, ".env"), "utf8"), "user-secret\n", "the user's ignored secret is untouched");
     } finally { await w.close(); }
@@ -675,7 +683,7 @@ describe("deliver M2 review round 1", { concurrency: 4 }, () => {
     try {
       let repoDir = "";
       const wrapper = path.join(bin, "git");
-      writeFileSync(wrapper, `#!/bin/sh\nif [ "$1" = "update-ref" ] && [ -f ${JSON.stringify(path.join(bin, "trigger"))} ]; then\n  rm -f ${JSON.stringify(path.join(bin, "trigger"))}\n  ${JSON.stringify(realGit)} -C ${JSON.stringify("%REPO%")} checkout -q other\nfi\nexec ${JSON.stringify(realGit)} "$@"\n`);
+      writeFileSync(wrapper, `#!/bin/sh\nif [ "$1" = "merge" ] && [ -f ${JSON.stringify(path.join(bin, "trigger"))} ]; then\n  rm -f ${JSON.stringify(path.join(bin, "trigger"))}\n  ${JSON.stringify(realGit)} -C ${JSON.stringify("%REPO%")} checkout -q other\nfi\nexec ${JSON.stringify(realGit)} "$@"\n`);
       chmodSync(wrapper, 0o755);
       const w = await world(scripted(), { supervisorEnv: { PATH: `${bin}:${process.env.PATH}` }, setup: (x) => { repo(x.workspace); repoDir = x.workspace; } });
       // Replace the placeholder with the actual workspace path in the wrapper.
@@ -692,11 +700,13 @@ describe("deliver M2 review round 1", { concurrency: 4 }, () => {
           const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
           return o?.mergeState === "blocked" ? o : undefined;
         }, 15_000);
-        assert.match(blocked.mergeMessage!, /during the merge|not recorded as merged|nothing merged/i);
+        assert.match(blocked.mergeMessage!, /other/);
+        assert.match(blocked.mergeMessage!, /checkout .*main.*branch -f .*other/);
         assert.equal(git(w.workspace, "rev-parse", "main"), base, "main did not move");
-        assert.equal(git(w.workspace, "rev-parse", "other"), base, "other did not move");
-        assert.notEqual(git(w.workspace, "rev-parse", "HEAD"), commit);
+        assert.equal(git(w.workspace, "rev-parse", "other"), commit, "other moved by the race; the message names the undo");
+        assert.equal(git(w.workspace, "rev-parse", "HEAD"), commit);
         git(w.workspace, "checkout", "-q", "main");
+        git(w.workspace, "branch", "-f", "other", base);
         await w.client.request("deliver_merge", { workOrderId: "D01" });
         await until("merged after race", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.mergeState === "merged", 15_000);
         assert.equal(git(w.workspace, "rev-parse", "main"), commit);
@@ -711,7 +721,7 @@ describe("deliver M2 review round 1", { concurrency: 4 }, () => {
     try {
       const entered = path.join(bin, "entered"), release = path.join(bin, "release");
       const wrapper = path.join(bin, "git");
-      writeFileSync(wrapper, `#!/bin/sh\nif [ "$1" = "update-ref" ] && [ -f ${JSON.stringify(path.join(bin, "trigger"))} ]; then\n  rm -f ${JSON.stringify(path.join(bin, "trigger"))}\n  touch ${JSON.stringify(entered)}\n  while [ ! -f ${JSON.stringify(release)} ]; do sleep 0.05; done\nfi\nexec ${JSON.stringify(realGit)} "$@"\n`);
+      writeFileSync(wrapper, `#!/bin/sh\nif [ "$1" = "merge" ] && [ -f ${JSON.stringify(path.join(bin, "trigger"))} ]; then\n  rm -f ${JSON.stringify(path.join(bin, "trigger"))}\n  touch ${JSON.stringify(entered)}\n  while [ ! -f ${JSON.stringify(release)} ]; do sleep 0.05; done\nfi\nexec ${JSON.stringify(realGit)} "$@"\n`);
       chmodSync(wrapper, 0o755);
       const w = await world(scripted(), { supervisorEnv: { PATH: `${bin}:${process.env.PATH}` }, setup: (x) => { repo(x.workspace); } });
       try {
@@ -750,7 +760,7 @@ describe("deliver M2 review round 1", { concurrency: 4 }, () => {
         const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
         return o?.mergeState === "blocked" ? o : undefined;
       }, 15_000);
-      assert.match(blocked.mergeMessage!, /not on main|Switch it back/i);
+      assert.match(blocked.mergeMessage!, /branch other|branch -f|Switch .* back to main/i);
       assert.equal(git(w.workspace, "rev-parse", "main"), base, "main was not marked merged");
       git(w.workspace, "checkout", "-q", "main");
       await w.client.request("deliver_merge", { workOrderId: "D01" });
@@ -774,9 +784,8 @@ describe("deliver M2 review round 1", { concurrency: 4 }, () => {
       git(dir, "add", "c.txt"); git(dir, "commit", "-qm", "target moved");
       const moved = git(dir, "rev-parse", "HEAD");
       const { fastForward } = await import("../supervisor/deliver-merge.js");
-      const result = await fastForward(dir, "main", approved);
+      const result = await fastForward(dir, "main", approved, base);
       assert.equal(result.ok, false);
-      assert.equal(result.moved, true);
       assert.equal(git(dir, "rev-parse", "main"), moved, "the target is not overwritten by a non-fast-forward");
       assert.equal(git(dir, "rev-parse", "approval"), approved);
       assert.notEqual(base, approved);
@@ -865,7 +874,7 @@ describe("deliver M2 review round 2", { concurrency: 4 }, () => {
     try {
       let repoDir = "";
       const wrapper = path.join(bin, "git");
-      writeFileSync(wrapper, `#!/bin/sh\nif [ "$1" = "update-ref" ] && [ -f ${JSON.stringify(path.join(bin, "trigger"))} ]; then\n  rm -f ${JSON.stringify(path.join(bin, "trigger"))}\n  ${JSON.stringify(realGit)} -C ${JSON.stringify("%REPO%")} checkout -q other\n  printf 'user-work\\n' >> ${JSON.stringify("%REPO%")}/a.txt\nfi\nexec ${JSON.stringify(realGit)} "$@"\n`);
+      writeFileSync(wrapper, `#!/bin/sh\nif [ "$1" = "merge" ] && [ -f ${JSON.stringify(path.join(bin, "trigger"))} ]; then\n  rm -f ${JSON.stringify(path.join(bin, "trigger"))}\n  ${JSON.stringify(realGit)} -C ${JSON.stringify("%REPO%")} checkout -q other\n  printf 'user-work\\n' >> ${JSON.stringify("%REPO%")}/a.txt\nfi\nexec ${JSON.stringify(realGit)} "$@"\n`);
       chmodSync(wrapper, 0o755);
       const w = await world(scripted(), { supervisorEnv: { PATH: `${bin}:${process.env.PATH}` }, setup: (x) => { repo(x.workspace); repoDir = x.workspace; } });
       writeFileSync(wrapper, readFileSync(wrapper, "utf8").replaceAll(JSON.stringify("%REPO%"), JSON.stringify(repoDir)));
@@ -880,7 +889,7 @@ describe("deliver M2 review round 2", { concurrency: 4 }, () => {
           const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
           return o?.mergeState === "blocked" ? o : undefined;
         }, 15_000);
-        assert.match(blocked.mergeMessage!, /during the merge|nothing merged|not recorded/i);
+        assert.match(blocked.mergeMessage!, /folder is on branch other|uncommitted changes: a\.txt/i);
         assert.equal(readFileSync(path.join(w.workspace, "a.txt"), "utf8"), "one\nuser-work\n", "the user's edit was not discarded");
         assert.equal(git(w.workspace, "rev-parse", "main"), base);
         assert.equal(git(w.workspace, "rev-parse", "other"), base);
@@ -896,7 +905,7 @@ describe("deliver M2 review round 2", { concurrency: 4 }, () => {
       const commitFile = path.join(bin, "commit");
       const trigger = path.join(bin, "trigger");
       const wrapper = path.join(bin, "git");
-      writeFileSync(wrapper, `#!/bin/sh\nif [ "$1" = "read-tree" ] && [ -f ${JSON.stringify(trigger)} ]; then\n  rm -f ${JSON.stringify(trigger)}\n  ${JSON.stringify(realGit)} -C ${JSON.stringify("%REPO%")} update-ref refs/heads/other "$(cat ${JSON.stringify(commitFile)})"\nfi\nexec ${JSON.stringify(realGit)} "$@"\n`);
+      writeFileSync(wrapper, `#!/bin/sh\nif [ "$1" = "merge" ] && [ -f ${JSON.stringify(trigger)} ]; then\n  rm -f ${JSON.stringify(trigger)}\n  ${JSON.stringify(realGit)} -C ${JSON.stringify("%REPO%")} update-ref refs/heads/other "$(cat ${JSON.stringify(commitFile)})"\nfi\nexec ${JSON.stringify(realGit)} "$@"\n`);
       chmodSync(wrapper, 0o755);
       const w = await world(scripted(), { supervisorEnv: { PATH: `${bin}:${process.env.PATH}` }, setup: (x) => { repo(x.workspace); repoDir = x.workspace; } });
       writeFileSync(wrapper, readFileSync(wrapper, "utf8").replaceAll(JSON.stringify("%REPO%"), JSON.stringify(repoDir)));
@@ -917,27 +926,26 @@ describe("deliver M2 review round 2", { concurrency: 4 }, () => {
     } finally { execFileSync("rm", ["-rf", bin]); }
   });
 
-  test("crash after moving the target ref but before updating files finishes the fast-forward cleanly", async () => {
+  test("a crash before the merge ran asks again instead of merging", async () => {
     const w = await world(scripted(), { setup: (x) => { repo(x.workspace); } });
     try {
       const base = git(w.workspace, "rev-parse", "HEAD");
-      await start(w, { workflow: "build", title: "Crash mid fast-forward" });
+      await start(w, { workflow: "build", title: "Crash before fast-forward" });
       await mergeQuestion(w, "D01");
       const commit = (await w.snapshot()).workOrders!.find((o) => o.id === "D01")!.version!;
-      // Simulate crash after update-ref moved main, before read-tree updated the folder.
-      git(w.workspace, "update-ref", "refs/heads/main", commit, base);
-      assert.equal(readFileSync(path.join(w.workspace, "a.txt"), "utf8"), "one\n", "worktree is still old");
       w.store((s) => s.tx(() => {
         s.run("UPDATE decisions SET status='cancelled' WHERE work_order_id='D01' AND status='pending'");
         s.run("UPDATE work_orders SET merge_json=? WHERE id='D01'", JSON.stringify({ state: "merging", commit, target: "main", briefVersion: 1, consent: true, workIndex: 0, reviewIndex: 1, oldHead: base }));
       }));
       await crashAndReconnect(w);
-      await until("recovered and finished", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.mergeState === "merged", 15_000);
+      const again = await until("asked again", async () => {
+        const snap = await w.snapshot();
+        return snap.workOrders?.find((o) => o.id === "D01")?.mergeState === "asked" ? snap.decisions.find((d) => d.workOrderId === "D01" && d.options?.some((x: any) => x.id === "merge")) : undefined;
+      }, 15_000);
+      assert.equal(git(w.workspace, "rev-parse", "main"), base, "main unchanged while asked again");
+      await answerDecision(w, again.id, "merge D01", "approved");
+      await until("merged after re-answer", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.mergeState === "merged", 15_000);
       assert.equal(git(w.workspace, "rev-parse", "main"), commit);
-      const head = git(w.workspace, "rev-parse", "HEAD");
-      assert.equal(head, commit);
-      assert.notEqual(readFileSync(path.join(w.workspace, "a.txt"), "utf8"), "one\n", "the worktree was updated to the approved commit");
-      assert.equal(git(w.workspace, "status", "--porcelain"), "", "the folder is clean after the finished recovery");
     } finally { await w.close(); }
   });
 
@@ -1038,7 +1046,7 @@ describe("deliver M2 review round 3", { concurrency: 4 }, () => {
       let repoDir = "";
       const trigger = path.join(bin, "trigger");
       const wrapper = path.join(bin, "git");
-      writeFileSync(wrapper, `#!/bin/sh\nif [ "$1" = "read-tree" ] && [ -f ${JSON.stringify(trigger)} ]; then\n  rm -f ${JSON.stringify(trigger)}\n  printf 'user-secret\\n' > ${JSON.stringify("%REPO%")}/.env\nfi\nexec ${JSON.stringify(realGit)} "$@"\n`);
+      writeFileSync(wrapper, `#!/bin/sh\nif [ "$1" = "merge" ] && [ -f ${JSON.stringify(trigger)} ]; then\n  rm -f ${JSON.stringify(trigger)}\n  printf 'user-secret\\n' > ${JSON.stringify("%REPO%")}/.env\nfi\nexec ${JSON.stringify(realGit)} "$@"\n`);
       chmodSync(wrapper, 0o755);
       const w = await world(async (ask) => {
         const r = role(ask);
@@ -1075,7 +1083,7 @@ describe("deliver M2 review round 3", { concurrency: 4 }, () => {
     } finally { execFileSync("rm", ["-rf", bin]); }
   });
 
-  test("conflicted crash recovery rolls back the target ref and preserves the user's file", async () => {
+  test("conflicted crash recovery leaves everything as it is and says what to do", async () => {
     const w = await world(async (ask) => {
       const r = role(ask);
       if (!r) return done;
@@ -1092,23 +1100,105 @@ describe("deliver M2 review round 3", { concurrency: 4 }, () => {
       await start(w, { workflow: "build", title: "Conflicted recovery" });
       await mergeQuestion(w, "D01");
       const commit = (await w.snapshot()).workOrders!.find((o) => o.id === "D01")!.version!;
-      // Simulate crash after update-ref before read-tree, then user creates b.txt while supervisor is down.
-      git(w.workspace, "update-ref", "refs/heads/main", commit, base);
       w.store((s) => s.tx(() => {
         s.run("UPDATE decisions SET status='cancelled' WHERE work_order_id='D01' AND status='pending'");
         s.run("UPDATE work_orders SET merge_json=? WHERE id='D01'", JSON.stringify({ state: "merging", commit, target: "main", briefVersion: 1, consent: true, workIndex: 0, reviewIndex: 1, oldHead: base }));
       }));
       writeFileSync(path.join(w.workspace, "b.txt"), "user-work\n");
       await crashAndReconnect(w);
-      const blocked = await until("recovered blocked and rolled back", async () => {
+      const blocked = await until("recovered blocked", async () => {
         const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
         return o?.mergeState === "blocked" ? o : undefined;
       }, 15_000);
-      assert.match(blocked.mergeMessage!, /restored|nothing was merged|Move or remove/i);
-      assert.equal(git(w.workspace, "rev-parse", "main"), base, "main rolled back to oldHead");
-      assert.equal(readFileSync(path.join(w.workspace, "a.txt"), "utf8"), "one\n", "a.txt is old content");
+      assert.match(blocked.mergeMessage!, /b\.txt|uncommitted changes/i);
+      assert.equal(git(w.workspace, "rev-parse", "main"), base);
+      assert.equal(readFileSync(path.join(w.workspace, "a.txt"), "utf8"), "one\n");
       assert.equal(readFileSync(path.join(w.workspace, "b.txt"), "utf8"), "user-work\n", "user file preserved");
-      assert.equal(git(w.workspace, "status", "--porcelain"), "?? b.txt", "no reversed merge state remains in the index");
+      assert.equal(git(w.workspace, "status", "--porcelain"), "?? b.txt", "no partial merge state");
+    } finally { await w.close(); }
+  });
+
+});
+
+describe("deliver M2 review round 4", { concurrency: 4 }, () => {
+  test("discarding a delivery worktree before merge cancels the merge question and blocks merging", async () => {
+    const w = await world(scripted(), { setup: (x) => { repo(x.workspace); } });
+    try {
+      const base = git(w.workspace, "rev-parse", "HEAD");
+      await start(w, { workflow: "build", title: "Discard before merge" });
+      await mergeQuestion(w, "D01");
+      const order = (await w.snapshot()).workOrders!.find((o) => o.id === "D01")!;
+      const impl = order.implementerThreadIds[0]!;
+      const msg = await w.ask(`discard ${impl}`);
+      await w.client.request("finish_worktree", { threadId: impl, action: "discard", userMessageId: msg });
+      await until("worktree discarded", async () => (await w.snapshot()).threads.find((t) => t.id === impl)?.worktree?.status === "discarded");
+      assert.equal(existsSync(order.worktreePath!), false);
+      assert.equal(git(w.workspace, "branch", "--format=%(refname:short)").split("\n").includes(order.branches[0]!), false);
+      const snap = await w.snapshot();
+      assert.equal(snap.decisions.filter((d) => d.workOrderId === "D01" && d.status === "pending").length, 0, "merge question cancelled");
+      assert.equal(snap.workOrders!.find((o) => o.id === "D01")!.mergeState, "discarded");
+      const words = await w.ask("merge D01");
+      await assert.rejects(w.client.request("update_delivery", { workOrderId: "D01", action: "merge", userMessageId: words }), /discarded|nothing left to merge/i);
+      await assert.rejects(w.client.request("deliver_merge", { workOrderId: "D01" }), /discarded|nothing left to merge/i);
+      assert.equal(git(w.workspace, "rev-parse", "HEAD"), base, "nothing merged");
+      assert.equal(w.store((s) => s.all("SELECT body FROM worker_updates")).some((u) => /Kept worktree/.test(String(u.body))), false, "no false kept report");
+    } finally { await w.close(); }
+  });
+
+  test("a brief change clears the cost-limit acknowledgment and asks again", async () => {
+    const w = await world(scripted(), { setup: (x) => {
+      workflow(x.projectDir, "cost", { description: "cost limited", maxCostUsd: 0.00005, phases: [
+        { name: "One", type: "work", description: "one", output: "files", check: "sleep 0.4" },
+        { name: "Two", type: "work", description: "two", output: "files" },
+      ] });
+      repo(x.workspace);
+    } });
+    try {
+      const cited = await w.ask("Cost brief v1");
+      await w.client.request("deliver", { workflow: "cost", title: "Cost restart", brief: "Do cost v1", citedMessageIds: [cited] });
+      const q1 = await until("v1 cost question", async () => {
+        const s = await w.snapshot();
+        return s.workOrders?.find((o) => o.id === "D01")?.status === "paused" ? s.decisions.find((d) => d.workOrderId === "D01" && d.options?.some((x: any) => x.id === "continue")) : undefined;
+      }, 15_000);
+      await answerDecision(w, q1.id, "Continue", "approved");
+      await until("v1 done", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.status === "done", 20_000);
+      assert.equal(w.store((s) => s.get("SELECT cost_ack FROM work_orders WHERE id='D01'")!.cost_ack), 1);
+      const brief = await w.ask("Cost brief v2");
+      await w.client.request("update_delivery", { workOrderId: "D01", action: "brief", brief: "Do cost v2", citedMessageIds: [brief] });
+      const q2 = await until("fresh v2 cost question", async () => {
+        const s = await w.snapshot();
+        return s.workOrders?.find((o) => o.id === "D01")?.status === "paused" ? s.decisions.find((d) => d.workOrderId === "D01" && d.options?.some((x: any) => x.id === "continue")) : undefined;
+      }, 15_000);
+      assert.notEqual(q2.id, q1.id);
+      assert.equal(w.store((s) => s.get("SELECT cost_ack FROM work_orders WHERE id='D01'")!.cost_ack), 0, "ack cleared on brief restart");
+      await answerDecision(w, q2.id, "Continue", "approved");
+      await until("v2 done", async () => { const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01"); return o?.status === "done" && o.briefVersion === 2; }, 20_000);
+    } finally { await w.close(); }
+  });
+
+  test("fast-forward preserves executable modes, symlinks and CRLF line endings", async () => {
+    const w = await world(async (ask) => {
+      const r = role(ask);
+      if (!r) return done;
+      if (r === "reviewer") {
+        if (ask.last.includes("<review-request")) return call("submit_review", { version: /version="([^"]+)"/.exec(ask.last)![1]!, verdict: "approved" });
+        return done;
+      }
+      if (ask.lastRole === "tool") return call("submit_work", { commit: sha(ask), summary: "modes" });
+      if (ask.last.includes("<phase-task")) return call("bash", { command: "printf '#!/bin/sh\\necho ok\\n' > run.sh && chmod +x run.sh && ln -s a.txt link.txt && printf '*.txt text eol=crlf\\n' > .gitattributes && printf 'line1\\r\\nline2\\r\\n' > crlf.txt && git add -A && git commit -qm modes && echo HEAD_SHA=$(git rev-parse HEAD)" });
+      return done;
+    }, { setup: (x) => { repo(x.workspace); } });
+    try {
+      await start(w, { workflow: "build", title: "Modes" });
+      const q = await mergeQuestion(w, "D01");
+      const commit = (await w.snapshot()).workOrders!.find((o) => o.id === "D01")!.version!;
+      await answerDecision(w, q.id, "merge", "approved");
+      await until("merged preserving modes", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.mergeState === "merged", 15_000);
+      assert.equal(git(w.workspace, "rev-parse", "HEAD"), commit);
+      assert.ok((statSync(path.join(w.workspace, "run.sh")).mode & 0o111) !== 0, "executable bit kept");
+      assert.equal(lstatSync(path.join(w.workspace, "link.txt")).isSymbolicLink(), true, "symlink kept");
+      assert.equal(readlinkSync(path.join(w.workspace, "link.txt")), "a.txt");
+      assert.match(readFileSync(path.join(w.workspace, "crlf.txt"), "utf8"), /line1\r\nline2\r\n/, "CRLF line endings kept");
     } finally { await w.close(); }
   });
 });
