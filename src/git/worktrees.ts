@@ -29,6 +29,16 @@ export function git(cwd: string, args: string[], options: { timeout?: number; in
     child.stdin?.end(options.input ?? "");
   });
 }
+/** Raw bytes from Git (for applying tree changes to the worktree without corrupting binary files). */
+export function gitBytes(cwd: string, args: string[], timeout = 120_000): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    execFile("git", args, { cwd, env: environment(), timeout, maxBuffer: 1024 * 1024 * 1024, encoding: "buffer" }, (error, stdout, stderr) => {
+      if (!error) return resolve(stdout as unknown as Buffer);
+      const detail = (stderr ? Buffer.from(stderr as any).toString("utf8").trim() : "") || error.message;
+      reject(new GitError(`git ${args.find((a) => !a.startsWith("-") && !a.includes("=")) ?? ""}: ${detail.slice(0, 1500)}`, detail.slice(0, 1500)));
+    });
+  });
+}
 const ok = (cwd: string, args: string[]) => git(cwd, args).then(() => true, () => false);
 const line = (cwd: string, args: string[]) => git(cwd, args).then((out) => out.trim() || null, () => null);
 const list = (out: string) => out.split("\0").filter(Boolean);

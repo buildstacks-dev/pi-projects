@@ -495,21 +495,27 @@ export class Router {
     if (confirmed === true || this.plainlySays(decision, message, wanted, mode)) return;
     throw this.needsConfirm(decision, message, what);
   }
+  /** The exact branch name the user wrote after "merge ... into", preserving case. */
+  private mergeTargetWord(message: Row): string | null {
+    const body = String(message.body ?? "").trim();
+    const stripped = body.replace(/^(?:dec\d+|t\d+|d\d+)[ :,]+/i, "").replace(/[, ]+(?:to |for |on )?(?:dec\d+|t\d+|d\d+)\s*$/i, "").trim();
+    const m = /(?:^|\s)merge(?:\s+(?:it|this|the branch))?(?:\s+now)?\s+into\s+["'`]?([^\s"'`,;]+)/i.exec(stripped);
+    return m ? m[1]!.replace(/[.,;]+$/, "") : null;
+  }
   /**
    * For update_delivery action merge: the user's own message must plainly ask to merge this delivery, and for an open merge
    * question it must bind to that question. Negative, vague, earlier or misaddressed words never grant merge consent.
    */
   requireMergeWords(messageId: unknown, decision: Row | null, order: Row, memberThreadIds: string[] = [], target: string | null = null, readyIds: string[] = []): Row {
+    let message: Row;
     if (decision) {
-      const message = this.userReplyAfter(decision, messageId);
-      const chosen = this.workOrderOption(decision, message, "Merge", false);
-      if (chosen.id !== "merge") throw new WireError("BAD_REQUEST", `${message.id} chose "${chosen.label}", not merging ${order.id}`);
-      return message;
+      message = this.userReplyAfter(decision, messageId);
+    } else {
+      message = this.message(messageId);
+      if (message.author !== "user") throw new WireError("BAD_REQUEST", `${message.id} was not written by the user, so it cannot approve a merge`);
+      const since = Math.max(Number(order.ended_at ?? 0), Number(order.updated_at ?? 0), Number(order.created_at ?? 0));
+      if (message.created_at < since) throw new WireError("BAD_REQUEST", `${message.id} was written before ${order.id} was ready to merge`);
     }
-    const message = this.message(messageId);
-    if (message.author !== "user") throw new WireError("BAD_REQUEST", `${message.id} was not written by the user, so it cannot approve a merge`);
-    const since = Math.max(Number(order.ended_at ?? 0), Number(order.updated_at ?? 0), Number(order.created_at ?? 0));
-    if (message.created_at < since) throw new WireError("BAD_REQUEST", `${message.id} was written before ${order.id} was ready to merge`);
     const ids = [...String(message.body).matchAll(/\bd0*(\d+)\b/gi)].map((m) => "D" + m[1]!.padStart(2, "0"));
     if (ids.some((id) => id !== order.id)) throw new WireError("BAD_REQUEST", `${message.id} names another delivery, not ${order.id}`);
     const parsed = this.addressed(message);
@@ -524,20 +530,19 @@ export class Router {
       || (parsed.named?.kind === "thread" && memberThreadIds.map(normalizeId).includes(parsed.named.name));
     if (readyIds.length > 1 && !explicitDelivery && !explicitThread)
       throw new WireError("NEEDS_CONFIRM", `Several deliveries are ready to merge (${readyIds.join(", ")}). Name one, for example merge ${order.id}.`, { title: `merge ${order.id}?`, question: `Which delivery should be merged: ${readyIds.join(", ")}?`, words: message.body });
+    if (decision) {
+      const chosen = this.workOrderOption(decision, message, "Merge", false);
+      if (chosen.id !== "merge") throw new WireError("BAD_REQUEST", `${message.id} chose "${chosen.label}", not merging ${order.id}`);
+      return message;
+    }
     const words = normalizeText(parsed.words).replace(/\bd0*\d+\b/gi, " ").replace(/\s+/g, " ").trim();
     if (/\b(no|not|don't|dont|never|stop|wait|later|cancel|hold|decline)\b/i.test(words))
       throw new WireError("NEEDS_CONFIRM", `${message.id} does not plainly say to merge ${order.id}`, { title: `merge ${order.id}?`, question: `Should ${order.id} be merged?`, words: message.body });
+    const namedTarget = this.mergeTargetWord(message);
+    if (namedTarget !== null && namedTarget !== target)
+      throw new WireError("NEEDS_CONFIRM", `${namedTarget} is not the merge target ${target ?? "(none)"}`, { title: `merge into ${target ?? "(none)"}?`, question: `Should the merge go into ${target ?? "(none)"}, not ${namedTarget}?`, words: message.body });
     const variants = wordingVariants(words).map((v) => normalizeText(v.replace(/\bd0*\d+\b/gi, " ")));
-    let matched = false;
-    for (const v of variants) {
-      const m = /^merge(?: (?:it|this|the branch))?(?: now)?(?: into (\S+))?$/.exec(v);
-      if (!m) continue;
-      const named = m[1]?.replace(/^["'`]+|["'`]+$/g, "");
-      if (named && target && named.toLowerCase() !== target.toLowerCase())
-        throw new WireError("NEEDS_CONFIRM", `${named} is not the merge target ${target}`, { title: `merge into ${target}?`, question: `Should the merge go into ${target}, not ${named}?`, words: message.body });
-      matched = true;
-      break;
-    }
+    const matched = variants.some((v) => /^merge(?: (?:it|this|the branch))?(?: now)?(?: into \S+)?$/.test(v));
     if (!matched)
       throw new WireError("NEEDS_CONFIRM", `${message.id} does not plainly say to merge ${order.id}`, { title: `merge ${order.id}?`, question: `Should ${order.id} be merged?`, words: message.body });
     return message;
@@ -668,19 +673,15 @@ export class Router {
       throw new WireError("NEEDS_CONFIRM", `${message.id} does not answer ${decision.id}`, { title: `answer ${decision.id}?`, question: decision.question, words: message.body });
     const variants = new Set(wordingVariants(parsed.words).map((v) => normalizeText(v)));
     const plainYes = isPlainApproval(parsed.words);
+    const mergeOpt = options.find((o) => o.id === "merge"), leaveOpt = options.find((o) => o.id === "leave");
+    const targetOf = mergeOpt ? /^Merge into (.+)$/.exec(mergeOpt.label ?? "")?.[1]?.trim() ?? null : null;
+    const namedTarget = mergeOpt ? this.mergeTargetWord(message) : null;
+    if (targetOf && namedTarget !== null && namedTarget !== targetOf)
+      throw new WireError("NEEDS_CONFIRM", `${namedTarget} is not the merge target ${targetOf}`, { title: `merge into ${targetOf}?`, question: `Should the merge go into ${targetOf}, not ${namedTarget}?`, words: message.body });
     const byLabel = options.find((o) => variants.has(normalizeText(o.label)) || variants.has(normalizeText(o.id)));
     if (byLabel) return byLabel;
-    const mergeOpt = options.find((o) => o.id === "merge"), leaveOpt = options.find((o) => o.id === "leave");
     if (mergeOpt && leaveOpt && ![...variants].some((v) => /\b(no|not|don't|dont|never|stop|wait|later|cancel|hold|decline)\b/.test(v))) {
-      const targetOf = /^Merge into (.+)$/i.exec(mergeOpt.label ?? "")?.[1]?.trim() ?? null;
-      for (const v of variants) {
-        const m = /^merge(?: (?:it|this|the branch))?(?: now)?(?: into (\S+))?$/.exec(v);
-        if (!m) continue;
-        const named = m[1]?.replace(/^["'`]+|["'`]+$/g, "");
-        if (named && targetOf && named.toLowerCase() !== targetOf.toLowerCase())
-          throw new WireError("NEEDS_CONFIRM", `${named} is not the merge target ${targetOf}`, { title: `merge into ${targetOf}?`, question: `Should the merge go into ${targetOf}, not ${named}?`, words: message.body });
-        return mergeOpt;
-      }
+      if ([...variants].some((v) => /^merge(?: (?:it|this|the branch))?(?: now)?(?: into \S+)?$/.test(v))) return mergeOpt;
       if ([...variants].some((v) => /^(?:leave|keep)(?: (?:it|this|the branch))?$/.test(v))) return leaveOpt;
     }
     const more = options.find((o) => o.id === "more");

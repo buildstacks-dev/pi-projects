@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
-  addDetachedWorktree, authorIfMissing, branchExists, copyIgnored, ensureBranchWorktree, freeBranch, git as rawGit, resolveCommit, removeDetachedWorktree, removeWorktree, worktreeStatus,
+  addDetachedWorktree, authorIfMissing, branchExists, copyIgnored, ensureBranchWorktree, freeBranch, git as rawGit, resolveCommit, removeDetachedWorktree, worktreeStatus,
 } from "../git/worktrees.js";
 import {
   type RelayFinding, type RelayInput, formatBriefUpdate, formatCheckFailure, formatDeliveryMessage, formatDeliveryReminder, formatPhaseTask, formatReviewRequest, formatReviewsHandover, titleFrom,
@@ -13,7 +13,7 @@ import { checkedPath, isSensitive, stageArtifact } from "./artifacts.js";
 import { allowedRoots, type Core } from "./core.js";
 import { CheckRunner, type CheckResult } from "./check-runner.js";
 import { chooseBackup, classifyModelFailure, providerOf } from "./deliver-backups.js";
-import { checkMergeFolder, checkMergeIncoming, fastForward, incomingConflicts, inspectMergeTarget, mergePlan, mergeStateOf, requireMergeable, type MergePlan, type MergeState } from "./deliver-merge.js";
+import { checkMergeFolder, checkMergeIncoming, fastForward, finishMergeFiles, incomingConflicts, inspectMergeTarget, mergePlan, mergeStateOf, requireMergeable, type MergePlan, type MergeState } from "./deliver-merge.js";
 import {
   type DeliveryOverrides, type LoadedWorkflow, type PhaseOverrideInput, type WorkflowPhase,
   catalog, loadWorkflows, resolveDeliveryWorkflow, snapshotWorkflow,
@@ -724,8 +724,6 @@ export class DeliveryManager {
     for (const order of this.orders()) {
       const merge = this.mergeInfo(order);
       if (merge && ["pending", "merging"].includes(merge.state) && order.status === "done") this.scheduleMerge(order.id);
-      else if (merge?.state === "merged" && merge.commit && order.status === "done")
-        void this.cleanupAfterMerge(order, merge.commit).then((note) => { if (note) this.say(this.find(order.id), note); }).catch(() => {});
     }
   }
   async advance(orderId: string): Promise<void> {
@@ -752,23 +750,19 @@ export class DeliveryManager {
         this.store.tx(() => this.store.run("UPDATE work_order_members SET branch=? WHERE work_order_id=? AND thread_id=?", branch, order.id, member.thread_id));
         member.branch = branch;
       }
-      let copiedEntries: string[] = [];
       const created = await this.worktrees.runGit(async () => {
         const fresh = await ensureBranchWorktree(order.repo, folder!, branch!, order.base_commit ?? undefined);
-        if (fresh) copiedEntries = (await copyIgnored(order.repo, folder!)).copied;
+        if (fresh) await copyIgnored(order.repo, folder!);
         return fresh;
       });
-      if (created) {
-        const files: Record<string, string> = {}, dirs: string[] = [];
-        for (const rawEntry of copiedEntries) {
-          const entry = rawEntry.replace(/ \(\d+ listed files?\)$/, "");
-          if (entry.endsWith("/")) { dirs.push(entry); continue; }
-          const abs = path.join(folder!, entry);
-          if (existsSync(abs)) try { files[entry] = createHash("sha256").update(readFileSync(abs)).digest("hex"); } catch {}
-        }
-        this.store.tx(() => this.store.setState(`delivery_copied:${order.id}:${member.thread_id}`, JSON.stringify({ files, dirs })));
-      }
-      this.store.tx(() => this.store.run("UPDATE threads SET cwd=?, rev=rev+1 WHERE id=?", path.join(folder!, inner), member.thread_id));
+      this.store.tx(() => {
+        const thread = this.store.threadRow(member.thread_id)!;
+        let existing: any = null;
+        try { existing = thread.worktree_json ? JSON.parse(thread.worktree_json) : null; } catch {}
+        const tree = { repo: order.repo, source: project.workspace_root, path: folder, branch, status: existing?.status ?? "ready",
+          base: order.base_commit ?? null, target: order.target_branch ?? null, copied: existing?.copied ?? [], left: existing?.left ?? [] };
+        this.store.run("UPDATE threads SET cwd=?, worktree_json=?, rev=rev+1 WHERE id=?", path.join(folder!, inner), JSON.stringify(tree), member.thread_id);
+      });
       return { outputWhere: created ? `${folder} on branch ${branch}` : `branch ${branch} in ${folder}`, branch };
     }
     const outputDir = member.output_dir || this.outputWorkDir(order, member.phase_index);
@@ -1906,37 +1900,35 @@ export class DeliveryManager {
         if (resolved) {
           const targetRef = await resolveCommit(repo, `refs/heads/${target}`).catch(() => null);
           if (targetRef === resolved) {
-            const status = await worktreeStatus(repo).catch(() => null);
-            if (status?.branch === target) {
-              const oldHead = info.oldHead;
-              const conflicts = oldHead && oldHead !== resolved ? await incomingConflicts(repo, oldHead, resolved) : [];
-              if (conflicts.length) {
-                const message = `${repo} has untracked or ignored files that the merge would overwrite: ${conflicts.slice(0, 8).join(", ")}. Move or remove them first.`;
-                this.store.tx(() => this.saveMerge(orderId, { ...info!, state: "blocked", commit: resolved, target, briefVersion, message }));
-                return { kind: "blocked", message };
-              }
-              if (status.head === resolved && status.dirty.length === 0) {
+            const oldHead = info.oldHead;
+            if (oldHead && oldHead !== resolved) {
+              const finished = await finishMergeFiles(repo, target, oldHead, resolved);
+              if (finished.ok) {
                 const message = `Merged into ${target} at ${resolved.slice(0, 12)}. Nothing was pushed.`;
                 this.store.tx(() => this.saveMerge(orderId, { ...info!, state: "merged", commit: resolved, target, briefVersion, consent: true, mergedAt: Date.now(), message }));
                 return { kind: "merged", target, commit: resolved, already: true, message };
               }
-              // A crash after moving the target ref but before read-tree leaves index/worktree exactly at oldHead; finish safely.
-              if (oldHead && oldHead !== resolved) {
-                const indexOld = await rawGit(repo, ["diff", "--cached", "--quiet", oldHead]).then(() => true, () => false);
-                const workOld = await rawGit(repo, ["diff", "--quiet", oldHead]).then(() => true, () => false);
-                if (indexOld && workOld) {
-                  try {
-                    await rawGit(repo, ["read-tree", "-u", "-m", oldHead, resolved], { timeout: 10 * 60_000 });
-                    const st2 = await worktreeStatus(repo).catch(() => null);
-                    if (st2?.branch === target && st2.head === resolved && st2.dirty.length === 0) {
-                      const message = `Merged into ${target} at ${resolved.slice(0, 12)}. Nothing was pushed.`;
-                      this.store.tx(() => this.saveMerge(orderId, { ...info!, state: "merged", commit: resolved, target, briefVersion, consent: true, mergedAt: Date.now(), message }));
-                      return { kind: "merged", target, commit: resolved, already: true, message };
-                    }
-                  } catch {}
-                }
-              }
+              // Only our own target ref update is rolled back; user files, index and other branches are left as they are.
+              await rawGit(repo, ["update-ref", `refs/heads/${target}`, oldHead, resolved]).catch(() => {});
+              const message = `${repo} was restored to ${oldHead.slice(0, 12)} and nothing was merged. ${finished.reason} Move or remove any conflicting files, then run /project deliver merge ${orderId}.`;
+              this.store.tx(() => this.saveMerge(orderId, { ...info!, state: "blocked", commit: resolved, target, briefVersion, message }));
+              return { kind: "blocked", message };
             }
+            const status = await worktreeStatus(repo).catch(() => null);
+            if (status?.branch === target && status.head === resolved && status.dirty.length === 0) {
+              const message = `Merged into ${target} at ${resolved.slice(0, 12)}. Nothing was pushed.`;
+              this.store.tx(() => this.saveMerge(orderId, { ...info!, state: "merged", commit: resolved, target, briefVersion, consent: true, mergedAt: Date.now(), message }));
+              return { kind: "merged", target, commit: resolved, already: true, message };
+            }
+            if (oldHead) {
+              await rawGit(repo, ["update-ref", `refs/heads/${target}`, oldHead, resolved]).catch(() => {});
+              const message = `${repo} was restored to ${oldHead.slice(0, 12)} and nothing was merged. The folder was not cleanly at the approved commit; run git status in ${repo}, resolve it, then run /project deliver merge ${orderId}.`;
+              this.store.tx(() => this.saveMerge(orderId, { ...info!, state: "blocked", commit: resolved, target, briefVersion, message }));
+              return { kind: "blocked", message };
+            }
+            const message = `${repo} is not cleanly at ${resolved.slice(0, 12)} and Projects has no old target to restore. Run git status in ${repo}, finish or reset it, then run /project deliver merge ${orderId}.`;
+            this.store.tx(() => this.saveMerge(orderId, { ...info!, state: "blocked", commit: resolved, target, briefVersion, message }));
+            return { kind: "blocked", message };
           }
         }
       }
@@ -2065,8 +2057,12 @@ export class DeliveryManager {
     if (outcome.kind === "merged") {
       sayText = outcome.message;
       const order = this.find(orderId);
-      const note = await this.cleanupAfterMerge(order, outcome.commit);
-      this.say(order, note ? `${sayText} ${note}` : sayText);
+      const plan = mergePlan(this.phases(order));
+      const member = plan.canMerge ? this.implementerForPhase(orderId, plan.workIndex) : undefined;
+      const kept = member?.branch && member.worktree_path
+        ? ` Kept worktree ${member.worktree_path} on branch ${member.branch}. Nothing was pushed; discard it later with /project worktree ${member.thread_id} discard.`
+        : "";
+      this.say(order, `${sayText}${kept}`);
     } else if (outcome.kind === "blocked") {
       this.say(this.find(orderId), `Not merged. ${outcome.message}`);
     } else if (outcome.kind === "reconfirm") {
@@ -2098,51 +2094,6 @@ export class DeliveryManager {
     });
     return done ? { kind: "reconfirm", message } : { kind: "none" };
   }
-  /** Ignored/untracked files in a delivery worktree that are new or changed from what copyIgnored put there. */
-  private async ignoredWorktreeDirty(orderId: string, member: Row, folder: string): Promise<string[]> {
-    let baseline: { files?: Record<string, string>; dirs?: string[] } | null = null;
-    try { baseline = JSON.parse(this.store.state(`delivery_copied:${orderId}:${member.thread_id}`) ?? "null"); } catch { baseline = null; }
-    const entries = (await rawGit(folder, ["ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z"])).split("\0").filter(Boolean);
-    const dirty: string[] = [];
-    for (const entry of entries) {
-      if (entry.endsWith("/")) {
-        if (baseline?.dirs?.some((dir) => entry === dir || entry.startsWith(dir))) continue;
-        dirty.push(entry);
-        continue;
-      }
-      const expected = baseline?.files?.[entry];
-      if (!expected) { dirty.push(entry); continue; }
-      try { if (createHash("sha256").update(readFileSync(path.join(folder, entry))).digest("hex") !== expected) dirty.push(entry); }
-      catch { dirty.push(entry); }
-    }
-    return dirty;
-  }
-  private async cleanupAfterMerge(order: Row, mergedCommit: string): Promise<string | null> {
-    const plan = mergePlan(this.phases(order));
-    const members = this.members(order.id);
-    let note: string | null = null;
-    if (plan.canMerge && order.repo) {
-      const member = this.implementerForPhase(order.id, plan.workIndex);
-      if (member?.branch && member.worktree_path) {
-        await this.worktrees.runGit(async () => {
-          const head = await resolveCommit(order.repo, `refs/heads/${member.branch}`).catch(() => null);
-          const folderExists = existsSync(member.worktree_path);
-          const status = folderExists ? await worktreeStatus(member.worktree_path).catch(() => null) : null;
-          const ignoredDirty = folderExists ? await this.ignoredWorktreeDirty(order.id, member, member.worktree_path).catch(() => ["(unreadable ignored files)"]) : [];
-          const allDirty = [...(status?.dirty ?? []), ...ignoredDirty];
-          // Only a branch exactly at the merged commit whose worktree is clean (including ignored files) is safe to remove.
-          if (head === mergedCommit && (!folderExists || (!!status && status.branch === member.branch && status.head === mergedCommit && allDirty.length === 0))) {
-            await removeWorktree(order.repo, member.worktree_path, member.branch).catch(() => {});
-          } else if (folderExists) {
-            note = `Left worktree ${member.worktree_path} in place because it still has uncommitted or unmerged work${allDirty.length ? `: ${allDirty.slice(0, 8).join(", ")}` : ""}.`;
-          }
-        });
-      }
-    }
-    await this.cleanupTransient(order, members).catch(() => {});
-    return note;
-  }
-
   // Final report ---------------------------------------------------------------------------------------------------------------
   private finalizeDone(order: Row, reason: string): void {
     const workflow = this.workflow(order);
@@ -2198,6 +2149,17 @@ export class DeliveryManager {
     if (primary) {
       const artifact = stageArtifact(this.store, this.paths.objects, { file, title: `${order.id} final report`, producer: "worker", threadId: primary.thread_id, pinned: false });
       artifactId = artifact.id;
+    }
+    const projectRow = this.store.projectRow();
+    for (const member of members) {
+      if (member.role !== "implementer" || !member.branch || !member.worktree_path || !order.repo) continue;
+      const thread = this.store.threadRow(member.thread_id);
+      if (!thread) continue;
+      let existing: any = null;
+      try { existing = thread.worktree_json ? JSON.parse(thread.worktree_json) : null; } catch {}
+      const tree = { repo: order.repo, source: projectRow.workspace_root, path: member.worktree_path, branch: member.branch, status: "kept",
+        base: order.base_commit ?? null, target: order.target_branch ?? null, copied: existing?.copied ?? [], left: existing?.left ?? [] };
+      this.store.run("UPDATE threads SET worktree_json=?, rev=rev+1 WHERE id=?", JSON.stringify(tree), member.thread_id);
     }
     this.setStatus(order.id, "done", reason, { waitingAction: null, ended: Date.now() });
     for (const member of members) {
