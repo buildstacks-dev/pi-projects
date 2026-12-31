@@ -380,7 +380,7 @@ export class Daemon {
     let piDefault: string | null | undefined;
     return threads.map((t) => {
       const model = t.model ?? project.default_model ?? (piDefault ??= this.piDefaultModel(t.cwd ?? project.workspace_root));
-      return { ...t, outsideAgent: outsideAgentFor(model, catalog, learned)?.provider ?? null };
+      return { ...t, outsideAgent: outsideAgentFor(model, catalog, learned)?.provider ?? null, currentTool: this.runner.currentTool(t.id) };
     });
   }
   private snapshot(): Snapshot {

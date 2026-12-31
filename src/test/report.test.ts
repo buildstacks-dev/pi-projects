@@ -277,3 +277,27 @@ test("buildReport breaks tool failures down by model and delivery role", () => {
     assert.ok(!markdown.includes("| fake/other | independent |"), "the delivery member is not counted as independent");
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("buildReport trends failure rates by model and task kind over weeks", () => {
+  const { store, dir, now } = seededStore();
+  try {
+    const weekMs = 7 * 86400_000;
+    let gen = 10;
+    const insert = (at: number, ok: boolean, model: string) => {
+      const runId = `R9${gen}`;
+      store.run(`INSERT INTO runs (id, thread_id, generation, status, started_at, model) VALUES (?, 'T01', ?, 'settled', ?, ?)`, runId, gen++, at, model);
+      store.run(`INSERT INTO events (project_id, thread_id, run_id, type, payload_json, created_at) VALUES ('P-test0001', 'T01', ?, 'tool_call', ?, ?)`,
+        runId, JSON.stringify({ tool: "bash", callId: "c", durationMs: 10, ok, bytes: 1, ...(ok ? {} : { errorKind: "command_error" }) }), at);
+    };
+    insert(now - 8 * weekMs, false, "fake/script");
+    insert(now - 8 * weekMs, true, "fake/script");
+    insert(now, false, "fake/other");
+    insert(now, false, "fake/other");
+    const { markdown } = buildReport(store);
+    assert.match(markdown, /### Failure rate by model × task kind over time/);
+    const rows = markdown.split("\n").filter((l) => /^\| \d{4}-\d{2}-\d{2} \| fake\//.test(l));
+    assert.equal(rows.length, 2, "one row per week × model × kind bucket");
+    assert.ok(rows.some((l) => l.includes("| fake/script | independent | 2 | 1 | 50.0% |")), rows.join("\n"));
+    assert.ok(rows.some((l) => l.includes("| fake/other | independent | 2 | 2 | 100.0% |")), rows.join("\n"));
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});

@@ -216,6 +216,7 @@ export class Store {
             lastReport: reports.get(r.id) ?? null,
             dependsOn: deps.filter((d) => d.thread_id === r.id).map((d) => d.depends_on_thread_id),
             runningJobs: Number(jobs.get(r.id) ?? 0), costUsd: Number(cost.get(r.id)?.n ?? 0), runStartedAt: cost.get(r.id)?.s ?? null,
+            toolCalls: Number(r.tool_calls ?? 0), toolFailures: Number(r.tool_failures ?? 0),
             worktree: this.worktree(r.worktree_json),
         }));
     }

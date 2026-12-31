@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 const V1 = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -318,6 +318,11 @@ export function migrate(db: DatabaseSync): void {
     if (!db.prepare("PRAGMA table_info(work_order_members)").all().some((column) => column.name === "model_pinned")) db.exec("ALTER TABLE work_order_members ADD COLUMN model_pinned INTEGER NOT NULL DEFAULT 0");
     // v6: the model that served each run, so reports can attribute tokens and cost exactly.
     if (!db.prepare("PRAGMA table_info(runs)").all().some((column) => column.name === "model")) db.exec("ALTER TABLE runs ADD COLUMN model TEXT");
+    // v7: per-thread tool-call counters, so panes and reports read activity without scanning the events table.
+    if (!db.prepare("PRAGMA table_info(threads)").all().some((column) => column.name === "tool_calls")) {
+      db.exec("ALTER TABLE threads ADD COLUMN tool_calls INTEGER NOT NULL DEFAULT 0");
+      db.exec("ALTER TABLE threads ADD COLUMN tool_failures INTEGER NOT NULL DEFAULT 0");
+    }
     db.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(SCHEMA_VERSION, Date.now());
     db.exec("COMMIT");
   } catch (error) {

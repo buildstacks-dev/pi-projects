@@ -54,6 +54,10 @@ export interface ThreadView {
   lastReport: string | null;
   summary: string | null; lastError: string | null; lastActivityAt: number; createdAt: number;
   resolvedAt: number | null; dependsOn: string[]; runningJobs: number; costUsd: number; runStartedAt: number | null;
+  /** Tool-call activity, recorded since the trace phases; missing on older supervisors. */
+  toolCalls?: number; toolFailures?: number;
+  /** The tool the worker is running right now, when any. */
+  currentTool?: string | null;
   worktree: WorktreeView | null;
   /** The provider's own name when this thread runs on an outside agent (an ACP provider), otherwise null. */
   outsideAgent?: string | null;

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import type { Say } from "./helpers.js";
-import { world } from "./helpers.js";
+import { until, world } from "./helpers.js";
 
 const done: Say = { text: "ok" };
 const call = (name: string, args: unknown = {}): Say => ({ tools: [{ name, args }] });
@@ -81,6 +81,42 @@ test("repeated failing commands share a fingerprint, and no command text is stor
     assert.notEqual(failed[0]!.cmdHash, payloads[2]!.cmdHash, "a different command fingerprints differently");
     assert.ok(!JSON.stringify(payloads).includes("exit 3"), "no command text reaches the ledger");
     assert.ok(!JSON.stringify(payloads).includes("echo different"), "no command text reaches the ledger");
+  } finally { await w.close(); }
+});
+
+test("thread counters, snapshot activity and timeline run facts feed the panes", async () => {
+  const w = await world((ask) => {
+    if (ask.turn === 0) return call("bash", { command: "echo hi" });
+    if (ask.turn === 1) return call("bash", { command: "exit 3" });
+    if (ask.turn === 2) return call("post_update", { text: "Done" });
+    return done;
+  });
+  try {
+    const id = await w.start("Counters");
+    await w.state(id, "idle");
+    const row = w.store((s) => s.get("SELECT tool_calls, tool_failures FROM threads WHERE id=?", id))!;
+    assert.deepEqual([row.tool_calls, row.tool_failures], [3, 1], "the v7 counters track calls and failures");
+    const t = (await w.snapshot()).threads.find((x) => x.id === id)!;
+    assert.equal(t.toolCalls, 3);
+    assert.equal(t.toolFailures, 1);
+    assert.equal(t.currentTool, null, "no tool is running once the thread is idle");
+    const tools = (await w.thread(id)).timeline.filter((i) => i.kind === "tool");
+    assert.ok(tools.length === 3 && tools.every((x) => x.runId && x.runModel === "fake/script" && x.runStatus === "settled"),
+      "run facts ride along for the waterfall drill-down");
+  } finally { await w.close(); }
+});
+
+test("the snapshot names the tool a worker is running right now", async () => {
+  const w = await world((ask) => {
+    if (ask.turn === 0) return call("bash", { command: "sleep 1.5" });
+    if (ask.turn === 1) return call("post_update", { text: "Done" });
+    return done;
+  });
+  try {
+    const id = await w.start("Current");
+    await until("the running tool to show in the snapshot", async () => (await w.snapshot()).threads.find((t) => t.id === id)?.currentTool === "bash");
+    await w.state(id, "idle");
+    assert.equal((await w.snapshot()).threads.find((t) => t.id === id)?.currentTool, null);
   } finally { await w.close(); }
 });
 

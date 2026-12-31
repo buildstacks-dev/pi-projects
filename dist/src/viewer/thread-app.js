@@ -15,6 +15,10 @@ export class ThreadApp extends BaseApp {
     stats;
     job;
     pendingJob;
+    /** Tool-span waterfall over the recorded tool calls, and the span opened from it. */
+    waterfall = false;
+    spanCursor = 0;
+    span;
     /** Markdown is parsed once per item and width, so live updates stay cheap in long threads. */
     cache = new Map();
     lastWidth = 0;
@@ -29,7 +33,7 @@ export class ThreadApp extends BaseApp {
         this.clockMs = 1000;
         const pane = (build) => this.selectablePane(build, { follow: "end", primary: true, scrollbar: "auto", ...scrollbar });
         // One blank column on each side keeps the text off the edges and the divider.
-        this.main = pane((width) => { const w = Math.max(8, width - 2); return (this.job ? this.renderJob(w) : [...this.renderTimeline(w), ...this.renderSteps(w)]).map((line) => ` ${line}`); });
+        this.main = pane((width) => { const w = Math.max(8, width - 2); return (this.job ? this.renderJob(w) : this.span ? this.renderSpan(w) : this.waterfall ? this.renderWaterfall(w) : [...this.renderTimeline(w), ...this.renderSteps(w)]).map((line) => ` ${line}`); });
         this.live = pane((width) => { const w = Math.max(8, width - 2); return this.shade([...this.renderStream(w), ...(this.split() ? [] : this.renderSteps(w))], width); });
         this.divider = new Lines(() => Array.from({ length: this.options.terminal.rows }, () => (this.dragging ? accent("┃") : rule("│"))));
         this.divider.handleMouse = (event) => {
@@ -241,8 +245,14 @@ export class ThreadApp extends BaseApp {
         const reply = this.waitingComments() ? [] : [["r", "reply"]];
         if (this.job)
             return [...comment, ["Esc", "back"], ...(this.job.status === "running" ? [["x", "stop job"]] : []), ["J", "jobs"], ["q", "close"]];
+        if (this.span)
+            return [["Esc", "back"], ["q", "close"]];
+        if (this.waterfall)
+            return [["j k", "move"], ["Enter", "open span"], ["w", "timeline"], ["Esc", "back"], ["q", "close"]];
         const keys = [...comment, ...(this.pendingDecisions().length ? [["a", "answer"], ...reply] : reply)];
         keys.push(...this.stateKeys(this.thread, "s"), ["v", this.detailed ? "summary" : "live detail"]);
+        if (this.thread?.toolCalls)
+            keys.push(["w", "waterfall"]);
         if (this.detail?.artifacts.length)
             keys.push(["o", "open file"]);
         if (this.detail?.jobs.length)
@@ -261,7 +271,7 @@ export class ThreadApp extends BaseApp {
         const t = this.thread;
         return [
             { title: "This thread", keys: [["r", "reply to it, or review the waiting comments"], ["c", "comment on selected text; Enter adds it to the reply draft"], ["a", "answer its question"], ["s", "stop it"], ["D", "resolve it"], ["R", "reopen or run again"], ["o", "open a file it made"], ["J", "its background jobs"], ["l", "open its log"], ["q", "close this pane"]] },
-            { title: "View", keys: [["v", "live detail or summary"], ["e", "expand or collapse"], ["< >", "width of live detail, also , . or drag"], ["PgUp", "scroll, also PgDn and the wheel"], ["x", "stop the open job"], ["Esc", "back from a job"]] },
+            { title: "View", keys: [["v", "live detail or summary"], ["w", "tool-span waterfall; j k move, Enter opens a span and its run"], ["e", "expand or collapse"], ["< >", "width of live detail, also , . or drag"], ["PgUp", "scroll, also PgDn and the wheel"], ["x", "stop the open job"], ["Esc", "back from a job, span or waterfall"]] },
             { title: "Project", keys: [["L", "open all logs"], ["E", "choose the log editor"], ["q", "close this pane, also Ctrl+C"]] },
             this.marks(),
             { title: "Model", text: [...(t ? [`${t.model ?? this.snapshot?.project.defaultModel ?? "Pi's default model"} · ${t.thinkingLevel}`] : []), ...(t?.modelReason ? [oneLine(t.modelReason)] : []), "Change it by typing /model in the reply box"] },
@@ -307,8 +317,7 @@ export class ThreadApp extends BaseApp {
             case "job": return [row(muted(`⚙ ${oneLine(String(i.text ?? "Background job finished"))}`), dim(age(item.at)), width)];
             case "tool": {
                 const ms = typeof i.durationMs === "number" ? i.durationMs : 0;
-                const span = ms < 1000 ? `${Math.round(ms)}ms` : duration(ms);
-                return [row(`${i.ok === false ? error("✗") : success("✓")} ${muted(oneLine(String(i.tool ?? "tool")))} · ${span}${i.bytes ? ` · ${size(i.bytes)}` : ""}`, dim(age(item.at)), width)];
+                return [row(`${i.ok === false ? error("✗") : success("✓")} ${muted(oneLine(String(i.tool ?? "tool")))} · ${this.fmtSpan(ms)}${i.bytes ? ` · ${size(i.bytes)}` : ""}`, dim(age(item.at)), width)];
             }
             case "decision": return [
                 row(warning(`? ${i.id}${i.status === "pending" ? "" : ` · ${i.outcome ?? i.status}`}`), dim(age(item.at)), width), ...wrap(clean(i.question), width, "  "),
@@ -344,9 +353,78 @@ export class ThreadApp extends BaseApp {
         const j = this.job;
         return [row(`${muted(j.id)}  ${bold(oneLine(j.description))}`, muted(`${j.status}${j.exitCode === null ? "" : ` · exit ${j.exitCode}`}`), width), ...wrap(styled(`$ ${clean(j.command)}`, muted), width), "", ...wrap(clean(j.output) || muted("(no output yet)"), width)];
     }
+    /** Sub-second calls read better in milliseconds than as "0s". */
+    fmtSpan(ms) { return ms < 1000 ? `${Math.round(ms)}ms` : duration(ms); }
+    /** The recorded tool calls, oldest first, for the waterfall and its cursor. */
+    toolSpans() {
+        return (this.detail?.timeline ?? []).filter((i) => i.kind === "tool");
+    }
+    renderWaterfall(width) {
+        const calls = this.toolSpans();
+        if (!calls.length)
+            return [muted("No tool calls recorded for this thread yet. Records appear for runs on this version or later.")];
+        const bars = Math.max(8, Math.min(48, width - 36));
+        const lines = [];
+        const groups = new Map();
+        for (const c of calls) {
+            const key = String(c.runId ?? "—");
+            const list = groups.get(key) ?? [];
+            list.push(c);
+            groups.set(key, list);
+        }
+        let index = 0;
+        this.spanCursor = Math.max(0, Math.min(this.spanCursor, calls.length - 1));
+        for (const [runId, group] of groups) {
+            const first = group[0];
+            const runStart = Math.min(...group.map((c) => c.at - (Number(c.durationMs) || 0)), Number(first.runStartedAt) || Infinity);
+            const runEnd = Math.max(...group.map((c) => c.at));
+            const span = Math.max(1, runEnd - runStart);
+            const failed = group.filter((c) => c.ok === false).length;
+            lines.push("");
+            lines.push(row(bold(runId) + muted(` · ${oneLine(String(first.runModel ?? "model not recorded"))} · ${group.length} call${group.length === 1 ? "" : "s"}${failed ? ` · ${error(`${failed} failed`)}` : ""} · ${this.fmtSpan(runEnd - runStart)}`), "", width));
+            for (const c of group) {
+                const i = c;
+                const ms = Number(i.durationMs) || 0;
+                const offset = Math.max(0, Math.min(bars - 1, Math.round(((c.at - ms - runStart) / span) * (bars - 1))));
+                const len = Math.max(1, Math.min(bars - offset, Math.round((ms / span) * bars)));
+                const cursor = index === this.spanCursor;
+                const bar = (i.ok === false ? error : success)("█".repeat(len));
+                const label = `${i.ok === false ? error("✗") : success("✓")} ${oneLine(String(i.tool ?? "tool"))} ${this.fmtSpan(ms)}`;
+                lines.push(`${cursor ? accent("›") : " "}${" ".repeat(offset)}${bar}${" ".repeat(bars - offset - len)} ${cursor ? bold(label) : muted(label)}`);
+                index++;
+            }
+        }
+        lines.push("", muted("j k move · Enter opens the span and its run · w back to the timeline"));
+        return lines;
+    }
+    /** Drill-down from a waterfall span to its call and its run. */
+    renderSpan(width) {
+        const i = this.span, t = this.thread;
+        const lines = [
+            row(bold(`${i.ok === false ? error("✗ failed") : success("✓ ok")} ${oneLine(String(i.tool ?? "tool"))}`), dim(age(i.at)), width),
+            ...wrap(`Duration ${this.fmtSpan(Number(i.durationMs) || 0)}${i.bytes ? ` · result ${size(Number(i.bytes))}` : ""}${i.errorKind ? ` · ${String(i.errorKind).replaceAll("_", " ")}` : ""}`, width, "  "),
+        ];
+        if (i.cmdHash)
+            lines.push(...wrap(`Command fingerprint \`${String(i.cmdHash).slice(0, 8)}\` (the command itself is never stored; see the thread log with l)`, width, "  "));
+        if (i.runId) {
+            lines.push("");
+            lines.push(...wrap(`${bold(String(i.runId))} · ${oneLine(String(i.runModel ?? "model not recorded"))} · ${String(i.runStatus ?? "")}`, width, "  "));
+            lines.push(...wrap(`Started ${new Date(Number(i.runStartedAt) || i.at).toISOString().slice(0, 16).replace("T", " ")}${i.runTokensIn != null ? ` · ${i.runTokensIn} in / ${i.runTokensOut} out tokens` : ""}${i.runCostUsd != null ? ` · $${Number(i.runCostUsd).toFixed(2)}` : ""}`, width, "  "));
+        }
+        if (t)
+            lines.push("", ...wrap(`Thread ${t.id} · ${oneLine(t.title)}`, width, "  "));
+        lines.push("", muted("Esc back to the waterfall"));
+        return lines;
+    }
     // Keys ------------------------------------------------------------------------------------------------------------------------------------------
     selectionView() {
-        return this.job ? `job:${this.job.id}` : this.detailed ? "live" : "timeline";
+        if (this.job)
+            return `job:${this.job.id}`;
+        if (this.span)
+            return `span:${this.span.id}`;
+        if (this.waterfall)
+            return "waterfall";
+        return this.detailed ? "live" : "timeline";
     }
     setJob(job) {
         this.pendingJob = undefined;
@@ -354,7 +432,17 @@ export class ThreadApp extends BaseApp {
             this.clearSelection();
         this.job = job;
     }
-    back() { this.setJob(); }
+    back() {
+        if (this.span) {
+            this.span = undefined;
+            return;
+        }
+        if (this.waterfall) {
+            this.waterfall = false;
+            return;
+        }
+        this.setJob();
+    }
     event(event) {
         // During a switch the old job is still on screen. Refresh the requested job instead.
         const id = this.pendingJob?.id ?? this.job?.id;
@@ -558,7 +646,32 @@ export class ThreadApp extends BaseApp {
                 this.say("This job already ended");
             return;
         }
+        if (this.waterfall && !this.span && !this.job) {
+            const calls = this.toolSpans();
+            if (key === "j" || key === "down") {
+                this.spanCursor = Math.min(this.spanCursor + 1, Math.max(0, calls.length - 1));
+                return;
+            }
+            if (key === "k" || key === "up") {
+                this.spanCursor = Math.max(0, this.spanCursor - 1);
+                return;
+            }
+            if (key === "enter" && calls.length) {
+                this.span = calls[this.spanCursor];
+                this.clearSelection();
+                return;
+            }
+        }
         switch (key) {
+            case "w": {
+                if (!this.waterfall && !this.toolSpans().length)
+                    return this.say("No tool calls recorded for this thread yet");
+                this.waterfall = !this.waterfall;
+                this.span = undefined;
+                this.spanCursor = Math.max(0, this.toolSpans().length - 1);
+                this.clearSelection();
+                return;
+            }
             case "c": return this.commentOnSelection();
             case "r":
                 this.setJob();

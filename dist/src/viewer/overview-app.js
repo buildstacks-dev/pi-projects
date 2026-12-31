@@ -72,10 +72,12 @@ export class OverviewApp extends BaseApp {
                 const full = width + LEFT + RIGHT, needs = question !== undefined || t.state === "waiting_user", broken = t.state === "failed" || t.state === "interrupted", over = t.state === "resolved";
                 const note = question ?? (broken ? t.lastError : t.state === "idle" || t.state === "stopped" || over ? null
                     : t.state === "queued" && t.dependsOn.some((d) => s.threads.find((x) => x.id === d)?.state !== "resolved") ? `Waits for ${t.dependsOn.join(", ")}`
-                        : t.outsideAgent && (t.state === "running" || t.state === "queued") ? "No live progress" : t.liveSubtitle);
+                        : t.state === "running" && t.currentTool ? `▶ ${oneLine(t.currentTool)}${t.liveSubtitle ? ` · ${oneLine(t.liveSubtitle)}` : ""}`
+                            : t.outsideAgent && (t.state === "running" || t.state === "queued") ? "No live progress" : t.liveSubtitle);
                 const state = needs ? STATE.waiting_user : STATE[t.state];
                 const title = selected || needs ? bold(oneLine(t.title)) : over ? muted(oneLine(t.title)) : oneLine(t.title);
-                const icons = [full >= WIDE && t.worktree && ["planned", "ready", "kept"].includes(t.worktree.status) ? "⎇" : "", t.runningJobs ? `⚙ ${t.runningJobs}` : ""].filter(Boolean).join("  ");
+                const icons = [full >= WIDE && t.worktree && ["planned", "ready", "kept"].includes(t.worktree.status) ? "⎇" : "", t.runningJobs ? `⚙ ${t.runningJobs}` : "",
+                    t.toolCalls ? `⚒ ${t.toolCalls}${t.toolFailures ? `·${t.toolFailures}✗` : ""}` : ""].filter(Boolean).join("  ");
                 const done = steps(t), when = ages.get(t.id) ?? "", quiet = selected ? muted : dim;
                 const right = full < SLIM ? muted(done || when)
                     : !icons && !done && !when ? "" : [icons ? quiet(icons) : "", stepsWidth ? muted(done.padStart(stepsWidth)) : "", ageWidth ? quiet(when.padStart(ageWidth)) : ""].filter(Boolean).join("  ");
