@@ -35,6 +35,8 @@ export class UpdateWatch {
   /** An update writes many files, so it counts as complete only after a quiet moment. */
   get complete(): boolean { return this.pending && !!this.disk && Date.now() - this.changedAt >= this.settleMs; }
 
+  /** A transient block (a GitHub poll in flight) must not delay the next try by the 30 s recheck interval. */
+  forgetTry(): void { this.tried = undefined; }
   /** Loads the new code in a process of its own, so that a broken update never costs the running supervisor. */
   async works(script: string, again = false): Promise<boolean> {
     const build = this.disk;
