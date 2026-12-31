@@ -174,7 +174,12 @@ let crashed = false;
 const maybeCrash = () => { const c = st.crashAfter && st.crashAfter[action]; if (c && Number(c.remaining || 0) > 0) { c.remaining -= 1; crashed = true; } };
 try {
   if (action === "auth") {
-    if (st.signedIn === false) die("You are not logged into any GitHub hosts. Run gh auth login to authenticate.", 1);
+    const hi = raw.indexOf("--hostname");
+    const host = hi >= 0 ? raw[hi + 1] : "";
+    const ok = host === "github.com"
+      ? (st.githubSignedIn !== undefined ? st.githubSignedIn === true : st.signedIn !== false)
+      : (st.enterpriseSignedIn !== undefined ? st.enterpriseSignedIn === true : st.signedIn !== false);
+    if (!ok) die(host ? "You are not logged in to " + host + ". Run gh auth login --hostname " + host + " to authenticate." : "You are not logged into any GitHub hosts. Run gh auth login to authenticate.", 1);
     out("Logged in to github.com\\n");
   } else if (action === "issue") {
     const n = Number(raw[2]);
@@ -815,7 +820,11 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
       const cited = await w.ask("build it");
       await assert.rejects(w.client.request("preview_delivery", { workflow: "ghbuild", title: "No auth", brief: "Do it", citedMessageIds: [cited] }), /not signed in|gh auth login/i);
       assert.equal((await w.snapshot()).workOrders?.length ?? 0, 0);
-      ghUpdate(gh, (s) => { s.signedIn = true; });
+      // Enterprise-only login: gh auth status without --hostname would pass, but github.com is signed out.
+      ghUpdate(gh, (s) => { s.signedIn = true; s.githubSignedIn = false; s.enterpriseSignedIn = true; });
+      await assert.rejects(w.client.request("preview_delivery", { workflow: "ghbuild", title: "Enterprise only", brief: "Do it", citedMessageIds: [cited] }), /not signed in to github\.com/i);
+      assert.equal((await w.snapshot()).workOrders?.length ?? 0, 0);
+      ghUpdate(gh, (s) => { s.githubSignedIn = true; });
       const preview = await w.client.request("preview_delivery", { workflow: "ghbuild", title: "Remote fixed", brief: "Do it", citedMessageIds: [cited] });
       assert.equal(preview.github.repo, "owner/repo");
       assert.equal(preview.github.remote, "origin");
@@ -1422,7 +1431,7 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
     const tmp = mkdtempSync(path.join(tmpdir(), "pi-gh-cli-"));
     const env = { ...process.env, HOME: tmp, GH_CONFIG_DIR: path.join(tmp, "gh-config"), GH_TOKEN: "", GITHUB_TOKEN: "", GH_PROMPT_DISABLED: "1", GH_HOST: "127.0.0.1:9" };
     const cases: { args: string[]; input?: string }[] = [
-      { args: ["auth", "status"] },
+      { args: ["auth", "status", "--hostname", "github.com"] },
       { args: ["issue", "view", "1", "--repo", "owner/repo", "--json", "number,url,title,body,state"] },
       { args: ["pr", "view", "1", "--repo", "owner/repo", "--json", "number,url,state,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner,isCrossRepository,title,body,mergeable,mergeStateStatus,mergedAt,mergeCommit,closedAt"] },
       { args: ["pr", "list", "--repo", "owner/repo", "--head", "deliver/d01-p0-x", "--state", "all", "--json", "number,url,state,headRefOid,baseRefName,mergedAt,closedAt,title,isCrossRepository,headRefName"] },
@@ -1524,9 +1533,12 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
   test("hardcoded credentials and private keys in review findings are refused before posting", async () => {
     const pat = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     const key = "-----BEGIN RSA PRIVATE KEY-----";
+    const live = "sk_live_51ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     const base = { orderId: "D01", briefVersion: 1, phaseIndex: 1, round: 1, threadId: "T02", verdict: "approved", version: "a".repeat(40) };
     assert.throws(() => publicReviewComment({ ...base, findings: [{ id: "P2R1-A1", blocking: false, what: `token ${pat}` }] }), /credential|private key/i);
     assert.throws(() => publicReviewComment({ ...base, findings: [{ id: "P2R1-A1", blocking: false, what: `key\n${key}\nMIIE...` }] }), /credential|private key/i);
+    assert.throws(() => publicReviewComment({ ...base, findings: [{ id: "P2R1-A1", blocking: false, what: `live ${live}` }] }), /credential|private key/i);
+    assert.throws(() => publicReviewComment({ ...base, findings: [{ id: "P2R1-A1", blocking: false, what: "-----BEGIN PGP PRIVATE KEY BLOCK-----" }] }), /credential|private key/i);
     // Integration: a reviewer finding with a secret stops action and never calls gh pr comment.
     let gh!: ReturnType<typeof fakeGh>;
     const env: Record<string, string> = {};
@@ -1676,6 +1688,51 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
       assert.equal(rework.status, "working");
       assert.equal(ghState(gh).mergeCalls || 0, 0, "nothing merged when fresh checks failed");
       await until("work thread got the CI failure", () => w.asks.some((a) => role(a) === "implementer" && a.last.includes("kind=\"github-ci\"")), 10_000);
+    } finally { await w.close(); }
+  });
+
+  test("a pre-existing or fork PR for the same branch is never adopted, commented on or merged by a github delivery", async () => {
+    let gh!: ReturnType<typeof fakeGh>;
+    const env: Record<string, string> = {};
+    const w = await world(scripted(), { supervisorEnv: env, setup: (x) => {
+      initWithRemote(x);
+      workflow(x.projectDir, "ghauto", { description: "auto GitHub build", github: true, autoMerge: true, phases: [
+        { name: "Build", type: "work", description: "build", output: "commit" },
+        { name: "Review", type: "review", description: "review" },
+      ] });
+      gh = fakeGh(path.dirname(x.agentDir), {
+        workRepo: x.workspace, nextPrNumber: 102,
+        checks: { "*": [{ name: "ci", state: "SUCCESS", bucket: "pass" }] },
+        prs: {
+          "40": { number: 40, state: "OPEN", headRefName: "deliver/d01-p0-blocked-pr", headRefOid: "", baseRefName: "main", headRepo: "forker/repo", isCrossRepository: true, title: "Fork PR", body: "not ours" },
+          "41": { number: 41, state: "OPEN", headRefName: "deliver/d02-p0-blocked-same", headRefOid: "", baseRefName: "main", headRepo: "owner/repo", isCrossRepository: false, title: "Unrelated", body: "not ours" },
+        },
+      });
+      env.PATH = gh.env.PATH;
+    } });
+    try {
+      const start = async (title: string, id: string) => {
+        const cited = await w.ask(title);
+        const preview = await w.client.request("preview_delivery", { workflow: "ghauto", title, brief: "Do it", citedMessageIds: [cited] });
+        await w.client.request("confirm_start_card", { fingerprint: preview.fingerprint });
+        await w.client.request("deliver", { workflow: "ghauto", title, brief: "Do it", citedMessageIds: [cited], previewFingerprint: preview.fingerprint });
+        const stopped = await until(`${id} stopped without adopting existing PR`, async () => {
+          const o = (await w.snapshot()).workOrders?.find((x) => x.id === id);
+          return o?.status === "stopped" ? o : undefined;
+        }, 30_000);
+        return stopped;
+      };
+      const forkStop = await start("Blocked PR", "D01");
+      assert.equal(forkStop.githubState, "hand-changed");
+      assert.match(forkStop.statusReason ?? "", /fork forker\/repo|did not adopt/i);
+      const sameStop = await start("Blocked Same", "D02");
+      assert.equal(sameStop.githubState, "hand-changed");
+      assert.match(sameStop.statusReason ?? "", /not created by this delivery|did not adopt/i);
+      const st = ghState(gh);
+      assert.equal(st.createCalls || 0, 0, "no PR was created or adopted");
+      assert.equal(st.commentCalls || 0, 0, "no comments posted on unowned PRs");
+      assert.equal(st.mergeCalls || 0, 0, "no auto-merge of unowned PRs");
+      assert.equal((await w.snapshot()).decisions.some((d) => d.workOrderId === "D01" && d.options?.some((o: any) => o.id === "merge")), false);
     } finally { await w.close(); }
   });
 });

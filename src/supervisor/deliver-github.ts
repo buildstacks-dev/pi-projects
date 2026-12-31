@@ -516,6 +516,7 @@ export class GithubManager {
       phases,
       "",
       "Created by Pi Projects. The brief stays in the project; public text carries no local paths, logs, thread chat or environment values.",
+      `<!-- pi-deliver:${order.id}:pr -->`,
     ].join("\n");
     if (hasLikelySecret(title) || hasLikelySecret(body)) throw new GithubError("The PR title or body looks like it contains a credential or private key, so Projects refused to create the PR publicly. Remove the secret and start again.", "secret");
     return { title, body };
@@ -589,8 +590,18 @@ export class GithubManager {
         const open = list.filter((p) => p.state === "OPEN");
         const closed = list.find((p) => p.state === "MERGED" || p.state === "CLOSED");
         if (open.length > 1) return this.stopActing(orderId, `Several open pull requests already exist for ${branch}; Projects did not choose between them.`, { state: "hand-changed" }, briefVersion);
-        if (open.length === 1) pr = await readPr(repoPath, state.repo, open[0]!.number);
-        else if (closed) return this.stopActing(orderId, `PR #${closed.number} for ${branch} was already ${closed.state.toLowerCase()} by hand. Projects stopped acting.`, { state: closed.state === "MERGED" ? "merged" : "closed", pr: this.toPr(closed) }, briefVersion);
+        if (open.length === 1) {
+          const candidate = await readPr(repoPath, state.repo, open[0]!.number);
+          const payload = this.publicPrPayload(order, state);
+          const sameRepo = !candidate.isCrossRepository && candidate.headRepo.toLowerCase() === state.repo.toLowerCase();
+          const owned = candidate.state === "OPEN" && sameRepo && candidate.headRefName === branch && candidate.base === state.base && candidate.head === commit
+            && candidate.body.replace(/\r\n/g, "\n").trim() === payload.body.trim();
+          if (!owned) {
+            const where = !sameRepo ? `is from fork ${candidate.headRepo || "another repository"}` : "was not created by this delivery";
+            return this.stopActing(orderId, `An existing open PR #${candidate.number} for branch ${branch} ${where}. Projects did not adopt, comment on or merge a PR it did not create. Close it before starting a new delivery.`, { state: "hand-changed", pr: this.toPr(candidate) }, briefVersion);
+          }
+          pr = candidate;
+        } else if (closed) return this.stopActing(orderId, `PR #${closed.number} for ${branch} was already ${closed.state.toLowerCase()} by hand. Projects stopped acting.`, { state: closed.state === "MERGED" ? "merged" : "closed", pr: this.toPr(closed) }, briefVersion);
         else {
           const began = this.beginAction(orderId, briefVersion, "publishing");
           if (!began) return;

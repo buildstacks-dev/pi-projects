@@ -136,7 +136,7 @@ export async function verifyGithubRemoteDestination(repo, facts) {
 }
 /** Says before anything starts whether gh is installed and signed in. */
 export async function checkGhAuth(cwd) {
-    const result = await gh(cwd, ["auth", "status"]).catch((error) => {
+    const result = await gh(cwd, ["auth", "status", "--hostname", "github.com"]).catch((error) => {
         if (error instanceof GithubError && error.kind === "missing")
             throw error;
         if (error instanceof GithubError && error.kind === "auth")
@@ -144,7 +144,7 @@ export async function checkGhAuth(cwd) {
         return error;
     });
     if (result === null)
-        throw new GithubError("GitHub CLI (gh) is not signed in. Run gh auth login before using GitHub deliveries.", "auth");
+        throw new GithubError("GitHub CLI (gh) is not signed in to github.com. Run gh auth login --hostname github.com before using GitHub deliveries.", "auth");
     if (result instanceof GithubError)
         throw result;
 }
@@ -449,11 +449,16 @@ export function sanitizePublicText(text, localPaths = []) {
 const SECRET_PATTERNS = [
     /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
     /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
-    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
+    /\bglpat-[A-Za-z0-9_-]{20,}\b/,
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/,
     /\bAKIA[0-9A-Z]{16}\b/,
-    /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
+    /\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b/,
     /\bsk-[A-Za-z0-9_-]{20,}\b/,
+    /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
+    /\bAIza[0-9A-Za-z_-]{35}\b/,
+    /\bwhsec_[A-Za-z0-9]{16,}\b/,
     /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
+    /\bAuthorization:\s*Bearer\s+[A-Za-z0-9._~+\/-]{20,}/i,
 ];
 export function hasLikelySecret(text) {
     return SECRET_PATTERNS.some((pattern) => pattern.test(text));
