@@ -38,6 +38,8 @@ export function parseAction(answer: string): WorktreeAction {
 export class WorktreeManager {
   private chain: Promise<unknown> = Promise.resolve();
   private working = 0;
+  /** Set by the daemon so a discarded delivery worktree also ends its delivery merge flow. */
+  onDiscard?: (threadId: string) => void;
   constructor(private readonly core: Core, private readonly router: Router, private readonly runner: WorkerRunner) {}
   private get store() { return this.core.store; }
   get busy(): boolean { return this.working > 0; }
@@ -212,6 +214,7 @@ export class WorktreeManager {
       const last = existsSync(w.path) ? await lastCommit(w.path) : null;
       this.rescueFiles(threadId, w, false);
       await removeWorktree(w.repo, w.path, w.branch);
+      this.onDiscard?.(threadId);
       return this.close(threadId, { ...w, status: "discarded" }, `Discarded branch ${w.branch}.${last ? ` Until Git cleans up, git branch ${w.branch} ${last.slice(0, 10)} brings it back.` : ""}`);
     }
     if (!existsSync(w.path)) await addWorktree(w.repo, w.path, w.branch);

@@ -79,7 +79,7 @@ export function buildReport(store) {
         if (typeof p.model === "string" && p.model)
             createdModel.set(e.thread_id, p.model);
     }
-    // The model that served each run: recorded on the run since schema v5; older runs take the model of the
+    // The model that served each run: recorded on the run since schema v6; older runs take the model of the
     // latest change before they started, or the thread's model when it never changed. Runs before a thread's
     // first recorded change keep an honest label rather than a guessed model.
     const EARLIER = "earlier model (not recorded)";

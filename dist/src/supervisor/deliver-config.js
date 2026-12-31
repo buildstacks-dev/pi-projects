@@ -68,13 +68,39 @@ Verdict
 - Say what you checked, what you could not check, and what risk is left.`;
 const isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 const isString = (v) => typeof v === "string";
-const PHASE_FIELDS = new Set(["name", "description", "type", "instructions", "output", "check", "reviewers", "rounds", "model", "thinkingLevel", "askBeforeNext"]);
-const REVIEWER_FIELDS = new Set(["model", "thinkingLevel", "focus"]);
-const WORKFLOW_FIELDS = new Set(["description", "phases"]);
+const PHASE_FIELDS = new Set(["name", "description", "type", "instructions", "output", "check", "reviewers", "rounds", "model", "thinkingLevel", "backups", "askBeforeNext"]);
+const REVIEWER_FIELDS = new Set(["model", "thinkingLevel", "focus", "backups"]);
+const WORKFLOW_FIELDS = new Set(["description", "phases", "autoMerge", "backups", "maxCostUsd"]);
 function defaultPrompt(type, output) {
     if (type === "review")
         return BUILTIN_REVIEW_PROMPT;
     return output === "commit" ? BUILTIN_WORK_PROMPT : DEFAULT_WORK_PROMPT;
+}
+/** Parses an ordered backups list of provider/model strings. Returns errors too. */
+export function parseBackups(raw, at, errors) {
+    if (!Array.isArray(raw)) {
+        errors.push(`${at}: must be a list of provider/model strings`);
+        return null;
+    }
+    if (raw.length > 20) {
+        errors.push(`${at}: must have at most 20 models`);
+        return null;
+    }
+    let ok = true;
+    const list = [];
+    raw.forEach((entry, index) => {
+        if (!isString(entry) || !MODEL.test(entry.trim())) {
+            errors.push(`${at}[${index}]: must look like provider/model`);
+            ok = false;
+        }
+        else if (list.includes(entry.trim())) {
+            errors.push(`${at}[${index}]: duplicate model ${entry.trim()}`);
+            ok = false;
+        }
+        else
+            list.push(entry.trim());
+    });
+    return ok ? list : null;
 }
 function phaseBase(input) {
     return {
@@ -82,15 +108,16 @@ function phaseBase(input) {
         instructions: input.instructions ?? defaultPrompt(input.type, input.output ?? null), instructionsFile: input.instructionsFile ?? null,
         output: input.type === "work" ? input.output ?? null : null, check: input.type === "work" ? input.check ?? null : null,
         reviewers: input.type === "review" ? input.reviewers ?? 1 : 0,
-        reviewerConfigs: input.type === "review" ? input.reviewerConfigs ?? Array.from({ length: input.reviewers ?? 1 }, () => ({ model: null, thinkingLevel: null, focus: null })) : [],
+        reviewerConfigs: input.type === "review" ? input.reviewerConfigs ?? Array.from({ length: input.reviewers ?? 1 }, () => ({ model: null, thinkingLevel: null, focus: null, backups: null })) : [],
         rounds: input.type === "review" ? input.rounds ?? 3 : 0,
-        askBeforeNext: input.askBeforeNext ?? false, model: input.model ?? null, thinkingLevel: input.thinkingLevel ?? null,
+        askBeforeNext: input.askBeforeNext ?? false, model: input.model ?? null, thinkingLevel: input.thinkingLevel ?? null, ...(input.backups ? { backups: input.backups } : {}),
     };
 }
 function builtin(name) {
     if (name === "build") {
         return {
             name, description: "Build a change on its own branch and review it", source: "built-in", dir: null, errors: [],
+            autoMerge: false, backups: [], maxCostUsd: null,
             files: [{ name: "work.md", text: BUILTIN_WORK_PROMPT }, { name: "review.md", text: BUILTIN_REVIEW_PROMPT }],
             phases: [
                 phaseBase({ name: "Build", description: "Build the change", type: "work", instructions: BUILTIN_WORK_PROMPT, instructionsFile: "work.md", output: "commit" }),
@@ -100,6 +127,7 @@ function builtin(name) {
     }
     return {
         name, description: "Plan first, wait for the user, then build and review", source: "built-in", dir: null, errors: [],
+        autoMerge: false, backups: [], maxCostUsd: null,
         files: [{ name: "plan.md", text: BUILTIN_PLAN_PROMPT }, { name: "work.md", text: BUILTIN_WORK_PROMPT }, { name: "review.md", text: BUILTIN_REVIEW_PROMPT }],
         phases: [
             phaseBase({ name: "Plan", description: "Plan the work without changing the project", type: "work", instructions: BUILTIN_PLAN_PROMPT, instructionsFile: "plan.md", output: "files", askBeforeNext: true }),
@@ -111,13 +139,13 @@ function builtin(name) {
 /** Parses a reviewers field (a count, or a list of per-reviewer {model, thinkingLevel, focus}). Returns errors too. */
 export function parseReviewers(raw, at, errors) {
     if (raw === undefined)
-        return { reviewers: 1, configs: [{ model: null, thinkingLevel: null, focus: null }] };
+        return { reviewers: 1, configs: [{ model: null, thinkingLevel: null, focus: null, backups: null }] };
     if (typeof raw === "number") {
         if (!Number.isInteger(raw) || raw < 1 || raw > 5) {
             errors.push(`${at}: must be a number from 1 to 5 or a list of 1 to 5 reviewers`);
             return null;
         }
-        return { reviewers: raw, configs: Array.from({ length: raw }, () => ({ model: null, thinkingLevel: null, focus: null })) };
+        return { reviewers: raw, configs: Array.from({ length: raw }, () => ({ model: null, thinkingLevel: null, focus: null, backups: null })) };
     }
     if (Array.isArray(raw)) {
         if (raw.length < 1 || raw.length > 5) {
@@ -135,7 +163,7 @@ export function parseReviewers(raw, at, errors) {
             for (const key of Object.keys(entry))
                 if (!REVIEWER_FIELDS.has(key))
                     errors.push(`${at}[${index}].${key}: unknown field`);
-            let model = null, thinkingLevel = null, focus = null;
+            let model = null, thinkingLevel = null, focus = null, backups = null;
             if (entry.model !== undefined) {
                 if (!isString(entry.model) || !MODEL.test(entry.model.trim())) {
                     errors.push(`${at}[${index}].model: must look like provider/model`);
@@ -160,11 +188,18 @@ export function parseReviewers(raw, at, errors) {
                 else
                     focus = entry.focus.trim() || null;
             }
+            if (entry.backups !== undefined) {
+                const parsed = parseBackups(entry.backups, `${at}[${index}].backups`, errors);
+                if (!parsed)
+                    ok = false;
+                else
+                    backups = parsed;
+            }
             if (Object.keys(entry).length === 0) {
-                errors.push(`${at}[${index}]: give model, thinkingLevel or focus`);
+                errors.push(`${at}[${index}]: give model, thinkingLevel, focus or backups`);
                 ok = false;
             }
-            configs.push({ model, thinkingLevel, focus });
+            configs.push({ model, thinkingLevel, focus, backups });
         });
         return ok ? { reviewers: configs.length, configs } : null;
     }
@@ -175,7 +210,7 @@ export function parseReviewers(raw, at, errors) {
 export function loadWorkflowDir(name, dir, source) {
     const jsonFile = path.join(dir, "workflow.json");
     const errors = [];
-    const base = { name, description: "", source, dir, phases: [], errors, files: [] };
+    const base = { name, description: "", source, dir, phases: [], errors, files: [], autoMerge: false, backups: [], maxCostUsd: null };
     if (!existsSync(jsonFile)) {
         errors.push(`${jsonFile}: workflow.json is missing`);
         return base;
@@ -201,6 +236,23 @@ export function loadWorkflowDir(name, dir, source) {
         errors.push(`${jsonFile}: description must be a string`);
     if (isString(raw.description))
         base.description = raw.description.trim();
+    if (raw.autoMerge !== undefined) {
+        if (typeof raw.autoMerge !== "boolean")
+            errors.push(`${jsonFile}: autoMerge must be true or false`);
+        else
+            base.autoMerge = raw.autoMerge;
+    }
+    if (raw.backups !== undefined) {
+        const parsed = parseBackups(raw.backups, `${jsonFile}: backups`, errors);
+        if (parsed)
+            base.backups = parsed;
+    }
+    if (raw.maxCostUsd !== undefined) {
+        if (typeof raw.maxCostUsd !== "number" || !Number.isFinite(raw.maxCostUsd) || raw.maxCostUsd <= 0 || raw.maxCostUsd > 1_000_000)
+            errors.push(`${jsonFile}: maxCostUsd must be a positive number`);
+        else
+            base.maxCostUsd = raw.maxCostUsd;
+    }
     if (!Array.isArray(raw.phases) || !raw.phases.length) {
         errors.push(`${jsonFile}: phases must be a non-empty list`);
         return base;
@@ -319,10 +371,18 @@ export function loadWorkflowDir(name, dir, source) {
             else
                 rounds = n;
         }
-        let parsedReviewers = { reviewers: 1, configs: [{ model: null, thinkingLevel: null, focus: null }] };
+        let parsedReviewers = { reviewers: 1, configs: [{ model: null, thinkingLevel: null, focus: null, backups: null }] };
         if (type === "review") {
             parsedReviewers = parseReviewers(entry.reviewers, `${at}.reviewers`, errors);
             if (!parsedReviewers)
+                ok = false;
+        }
+        let backups;
+        if (entry.backups !== undefined) {
+            const parsed = parseBackups(entry.backups, `${at}.backups`, errors);
+            if (parsed)
+                backups = parsed;
+            else
                 ok = false;
         }
         let model = null;
@@ -360,7 +420,7 @@ export function loadWorkflowDir(name, dir, source) {
             name: entry.name.trim(), description: entry.description.trim(), type: type, instructions, instructionsFile,
             output: type === "work" ? output : null, check, reviewers: type === "review" ? parsedReviewers.reviewers : 0,
             reviewerConfigs: type === "review" ? parsedReviewers.configs : [], rounds: type === "review" ? rounds : 0,
-            askBeforeNext, model, thinkingLevel,
+            askBeforeNext, model, thinkingLevel, ...(backups ? { backups } : {}),
         });
     });
     for (let i = 0; i < phases.length; i++) {
@@ -411,14 +471,23 @@ export function requireWorkflow(paths, name) {
 /** Resolves a workflow plus one delivery's overrides into concrete phases and their sources. */
 export function resolveDeliveryWorkflow(loaded, overrides, defaultModel, defaultThinking) {
     const errors = [];
-    const basePhases = loaded.phases.map((p) => ({ ...p, reviewerConfigs: p.reviewerConfigs.map((c) => ({ ...c })), origins: {
-            model: (p.model ? "workflow" : "default"),
-            thinkingLevel: (p.thinkingLevel ? "workflow" : "default"),
-            reviewers: "workflow", rounds: "workflow",
-            reviewerModels: p.reviewerConfigs.map((c) => (c.model ? "workflow" : (p.model ? "workflow" : "default"))),
-            reviewerThinking: p.reviewerConfigs.map((c) => (c.thinkingLevel ? "workflow" : (p.thinkingLevel ? "workflow" : "default"))),
-            focus: p.reviewerConfigs.map(() => (p.reviewerConfigs.some((x) => x.focus) ? "workflow" : "default")),
-        } }));
+    const basePhases = loaded.phases.map((p) => {
+        const inherited = p.backups ?? loaded.backups;
+        return { ...p, backups: inherited, reviewerConfigs: p.reviewerConfigs.map((c) => ({ ...c, backups: c.backups ?? inherited })), origins: {
+                model: (p.model ? "workflow" : "default"),
+                thinkingLevel: (p.thinkingLevel ? "workflow" : "default"),
+                reviewers: "workflow", rounds: "workflow",
+                reviewerModels: p.reviewerConfigs.map((c) => (c.model ? "workflow" : (p.model ? "workflow" : "default"))),
+                reviewerThinking: p.reviewerConfigs.map((c) => (c.thinkingLevel ? "workflow" : (p.thinkingLevel ? "workflow" : "default"))),
+                focus: p.reviewerConfigs.map(() => (p.reviewerConfigs.some((x) => x.focus) ? "workflow" : "default")),
+            } };
+    });
+    const autoMerge = overrides.autoMerge !== undefined ? overrides.autoMerge : loaded.autoMerge;
+    if (typeof autoMerge !== "boolean")
+        throw new Error("autoMerge must be true or false");
+    const maxCostUsd = overrides.maxCostUsd !== undefined ? overrides.maxCostUsd : loaded.maxCostUsd;
+    if (maxCostUsd !== null && (typeof maxCostUsd !== "number" || !Number.isFinite(maxCostUsd) || maxCostUsd <= 0 || maxCostUsd > 1_000_000))
+        throw new Error("maxCostUsd must be a positive number");
     const topSource = overrides.overrideSource === "user" ? "user" : "coordinator";
     const applyTop = (phase) => {
         if (overrides.model !== undefined) {
@@ -468,6 +537,7 @@ export function resolveDeliveryWorkflow(loaded, overrides, defaultModel, default
             model: c.model ?? inheritedModel ?? null,
             thinkingLevel: c.thinkingLevel ?? inheritedThinking ?? null,
             focus: c.focus ?? null,
+            backups: c.backups ?? phase.backups ?? [],
             modelFrom: c.model ? source : (inheritedModel ? modelOrigin : "default"),
             thinkingFrom: c.thinkingLevel ? source : (inheritedThinking ? thinkingOrigin : "default"),
         }));
@@ -563,7 +633,7 @@ export function resolveDeliveryWorkflow(loaded, overrides, defaultModel, default
     // Resolve effective values and origins.
     const phases = [];
     const display = [];
-    let needsApproval = false;
+    let needsApproval = autoMerge === true || overrides.maxCostUsd !== undefined;
     for (const phase of basePhases) {
         const modelValue = phase.type === "work" ? phase.model : null;
         const modelFrom = phase.origins.model;
@@ -576,20 +646,21 @@ export function resolveDeliveryWorkflow(loaded, overrides, defaultModel, default
                 phase.origins.model = "default";
             if (!phase.thinkingLevel)
                 phase.origins.thinkingLevel = "default";
-            const built = { ...phase, model: phase.model, thinkingLevel: phase.thinkingLevel, reviewerConfigs: [], origins: {
+            const built = { ...phase, model: phase.model, thinkingLevel: phase.thinkingLevel, reviewerConfigs: [], backups: phase.backups ?? [], origins: {
                     model: phase.origins.model, thinkingLevel: phase.origins.thinkingLevel, reviewers: "default", rounds: "default",
                 } };
             // Store effective thinking using project default when absent? keep null means project default/Pi default; display shows value.
             phases.push(built);
             display.push({ phaseIndex: phases.length - 1, name: phase.name, description: phase.description, type: "work", model: { value: built.model ?? defaultModel, from: built.model ? built.origins.model : "default" },
                 thinkingLevel: { value: built.thinkingLevel ?? defaultThinking, from: built.thinkingLevel ? built.origins.thinkingLevel : "default" },
-                reviewers: 0, reviewerConfigs: [], reviewersFrom: "default", rounds: 0, roundsFrom: "default", output: phase.output, check: phase.check, askBeforeNext: phase.askBeforeNext });
+                reviewers: 0, reviewerConfigs: [], reviewersFrom: "default", rounds: 0, roundsFrom: "default", output: phase.output, check: phase.check, askBeforeNext: phase.askBeforeNext, backups: built.backups ?? [] });
         }
         else {
-            const configs = phase.reviewerConfigs.map((c, i) => ({
+            const configs = phase.reviewerConfigs.map((c) => ({
                 model: c.model ?? phase.model ?? null,
                 thinkingLevel: c.thinkingLevel ?? phase.thinkingLevel ?? null,
                 focus: c.focus ?? null,
+                backups: c.backups ?? phase.backups ?? [],
                 modelFrom: (c.model ? (c.modelFrom ?? "workflow") : (phase.model ? phase.origins.model : "default")),
                 thinkingFrom: (c.thinkingLevel ? (c.thinkingFrom ?? "workflow") : (phase.thinkingLevel ? phase.origins.thinkingLevel : "default")),
             }));
@@ -597,16 +668,16 @@ export function resolveDeliveryWorkflow(loaded, overrides, defaultModel, default
             const roundsFrom = phase.origins.rounds;
             if (reviewersFrom === "coordinator" || roundsFrom === "coordinator" || configs.some((c) => c.modelFrom === "coordinator" || c.thinkingFrom === "coordinator"))
                 needsApproval = true;
-            const built = { ...phase, reviewerConfigs: configs.map(({ modelFrom: _m, thinkingFrom: _t, ...rest }) => rest), model: null, thinkingLevel: null, origins: phase.origins };
+            const built = { ...phase, reviewerConfigs: configs.map(({ modelFrom: _m, thinkingFrom: _t, ...rest }) => rest), model: null, thinkingLevel: null, backups: phase.backups ?? [], origins: phase.origins };
             phases.push(built);
             display.push({ phaseIndex: phases.length - 1, name: phase.name, description: phase.description, type: "review",
                 model: { value: configs.map((c) => c.model ?? defaultModel).join(", "), from: configs.some((c) => c.modelFrom === "coordinator") ? "coordinator" : configs.every((c) => c.modelFrom === "workflow") ? "workflow" : configs.some((c) => c.modelFrom === "user") ? "user" : "default" },
                 thinkingLevel: { value: configs.map((c) => c.thinkingLevel ?? defaultThinking).join(", "), from: configs.some((c) => c.thinkingFrom === "coordinator") ? "coordinator" : configs.every((c) => c.thinkingFrom === "workflow") ? "workflow" : configs.some((c) => c.thinkingFrom === "user") ? "user" : "default" },
                 reviewers: phase.reviewers, reviewerConfigs: configs, reviewersFrom, rounds: phase.rounds, roundsFrom,
-                output: null, check: null, askBeforeNext: phase.askBeforeNext });
+                output: null, check: null, askBeforeNext: phase.askBeforeNext, backups: phase.backups ?? [] });
         }
     }
-    return { name: loaded.name, description: loaded.description, source: loaded.source, phases, display, needsApproval };
+    return { name: loaded.name, description: loaded.description, source: loaded.source, phases, display, needsApproval, autoMerge, maxCostUsd };
 }
 function indexOfPhase(phases, oneBased, fallback) {
     if (!Number.isInteger(oneBased) || oneBased < 1 || oneBased > phases.length)
@@ -614,5 +685,6 @@ function indexOfPhase(phases, oneBased, fallback) {
     return oneBased - 1;
 }
 export function snapshotWorkflow(resolved) {
-    return { name: resolved.name, description: resolved.description, source: resolved.source, phases: resolved.phases.map((p) => ({ ...p, reviewerConfigs: p.reviewerConfigs.map((c) => ({ ...c })), origins: undefined })) };
+    return { name: resolved.name, description: resolved.description, source: resolved.source, autoMerge: resolved.autoMerge, maxCostUsd: resolved.maxCostUsd,
+        phases: resolved.phases.map((p) => ({ ...p, backups: p.backups ?? [], reviewerConfigs: p.reviewerConfigs.map((c) => ({ ...c, backups: c.backups ?? [] })), origins: undefined })) };
 }

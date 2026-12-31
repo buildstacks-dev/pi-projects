@@ -437,6 +437,8 @@ export class WorkerRunner {
             else if (this.store.threadRow(w.threadId)?.state === "idle")
                 this.delivery.onMemberSettled(w.threadId);
         }
+        if (!resolved && !this.shuttingDown && this.delivery?.isMember(w.threadId))
+            this.delivery.onRunSettled?.(w.threadId);
         this.core.wake();
     }
     keepResolved(w, state) {
