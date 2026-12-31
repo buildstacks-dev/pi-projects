@@ -21,7 +21,7 @@ export type ThreadState =
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export type DeliveryMode = "steer" | "followUp";
 export type DeliveryStatus = "queued" | "accepted" | "applied" | "failed" | "cancelled";
-export type WorkOrderStatus = "working" | "checking" | "reviewing" | "fixing" | "waiting_user" | "paused" | "done" | "stopped" | "failed";
+export type WorkOrderStatus = "working" | "checking" | "publishing" | "reviewing" | "fixing" | "ci" | "waiting_user" | "paused" | "done" | "stopped" | "failed";
 export type DeliveryRole = "implementer" | "reviewer";
 export type WorkflowPhaseType = "work" | "review";
 export type WorkflowOutput = "files" | "commit";
@@ -30,7 +30,7 @@ export interface WorkflowPhaseView {
   instructions?: string | null; output?: WorkflowOutput | null; check?: string | null;
   reviewers?: number; rounds?: number; model?: string | null; models?: string[]; thinkingLevel?: string | null; askBeforeNext?: boolean; backups?: string[];
 }
-export interface WorkflowCatalogEntry { name: string; description: string; source: "project" | "user" | "built-in"; phases: WorkflowPhaseView[]; errors?: string[] }
+export interface WorkflowCatalogEntry { name: string; description: string; source: "project" | "user" | "built-in"; phases: WorkflowPhaseView[]; errors?: string[]; github?: boolean; ciChecks?: string[]; mergeMethod?: string }
 export type Role = "coordinator" | "viewer" | "worker";
 
 export type ProgressStatus = "done" | "in_progress" | "pending";
@@ -97,6 +97,8 @@ export interface WorkOrderView {
   reviewsIn: number; reviewsTotal: number; blockingFindings: number;
   costUsd: number; maxCostUsd: number | null; autoMerge: boolean;
   mergeState: string | null; mergeMessage: string | null;
+  githubRepo?: string | null; githubRemote?: string | null; githubMode?: string | null; githubState?: string | null;
+  githubPr?: number | null; githubPrUrl?: string | null; githubCi?: string | null; githubMessage?: string | null;
   createdAt: number; updatedAt: number; endedAt: number | null;
 }
 export interface Snapshot {

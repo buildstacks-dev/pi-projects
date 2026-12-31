@@ -129,11 +129,11 @@ Review of [deliver.md](deliver.md) against `main` at `64597c9` (assuming the sep
 - **Dropped for now:** the separate dependency setup command (checks still reuse `copyIgnored()` clones).
 - **Out:** GitHub issues/PRs/CI, stacked PRs, shared repo workflows.
 
-### Milestone 3: GitHub as an optional addition
+### Milestone 3: GitHub as an optional addition — implemented
 
-- **What the user can do afterwards:** run deliveries from GitHub issues or issue URLs, push branches (never force), open PRs, post round/commit-tagged review comments with crash dedupe, wait for required CI checks, handle fork PRs (`pull/<n>/head`), merge through `gh pr merge --match-head-commit` with explicit/auto consent, survive target movement and hand merges, run stacked PR groups, and discover workflows inside trusted repositories with acceptance.
-- **In:** `src/git/github.ts` using `execFile("gh", ...)` only; issue/PR input, idempotent PR creation and review comments with markers and size caps; CI gate polling; local/GitHub mode rules; merge gate integration; stacked PR groups (upper branch targets lower, bottom-up merge and retarget, recheck/re-confirm); shared repo workflow folders with trust acceptance; tests including fake `gh`, forks, protected branches, flaky network, crash between external write and DB save, stacked edges.
-- **Out:** hosts other than GitHub; releases/tags/publishing/deployment.
+- **What the user can do afterwards:** use a GitHub issue as the brief (read once, marked untrusted), enable GitHub in workflow.json or ask for it in chat to push the delivery branch (never force), open one PR, post each review as a PR comment with crash markers and size caps, wait for required/configured/all CI checks, and merge through `gh pr merge --match-head-commit` (squash default or `mergeMethod`) with M2 gates, explicit/auto consent, target/conflict rework and truthful handling of hand changes. `review` first on PR 40 works for forks too: comments only, never pushes or merges. Every public action waits on the start card with no timeout and names the repository, remote, actions and fork warning.
+- **In:** `src/git/github.ts` and `src/supervisor/deliver-github.ts`; gh and git with fixed argv, no shell, text through stdin; issue/PR input, idempotent PR creation and review comments with markers and length cap; public text sanitization; CI gate polling with growing pauses and required/`ciChecks`/all; new statuses `publishing` and `ci`; additive `work_orders.github_json`; merge gate integration; M2 rework for conflicts/up-to-date; network retries then ask; tests including fake `gh`, local bare repositories, forks, protected branches, flaky network and a crash between every external action and its save.
+- **Out, later:** stacked PRs, several issues in one delivery, shared repository workflow folders with trust acceptance, hosts other than GitHub, releases/tags/publishing.
 
 ### Milestone 4 (later if usage asks): custom phase types and richer handover
 

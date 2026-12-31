@@ -239,6 +239,7 @@ CREATE TABLE IF NOT EXISTS work_orders (
   repo TEXT, target_branch TEXT, base_commit TEXT,
   merge_json TEXT,                              -- merge state and consent for a finished delivery
   cost_ack INTEGER NOT NULL DEFAULT 0,          -- the user allowed going over maxCostUsd
+  github_json TEXT,                             -- optional GitHub repo/remote, PR, comments, CI and merge truth
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   ended_at INTEGER
@@ -315,6 +316,7 @@ export function migrate(db: DatabaseSync): void {
     }
     if (!db.prepare("PRAGMA table_info(work_orders)").all().some((column) => column.name === "merge_json")) db.exec("ALTER TABLE work_orders ADD COLUMN merge_json TEXT");
     if (!db.prepare("PRAGMA table_info(work_orders)").all().some((column) => column.name === "cost_ack")) db.exec("ALTER TABLE work_orders ADD COLUMN cost_ack INTEGER NOT NULL DEFAULT 0");
+    if (!db.prepare("PRAGMA table_info(work_orders)").all().some((column) => column.name === "github_json")) db.exec("ALTER TABLE work_orders ADD COLUMN github_json TEXT");
     if (!db.prepare("PRAGMA table_info(work_order_members)").all().some((column) => column.name === "model_pinned")) db.exec("ALTER TABLE work_order_members ADD COLUMN model_pinned INTEGER NOT NULL DEFAULT 0");
     // v6: the model that served each run, so reports can attribute tokens and cost exactly.
     if (!db.prepare("PRAGMA table_info(runs)").all().some((column) => column.name === "model")) db.exec("ALTER TABLE runs ADD COLUMN model TEXT");

@@ -444,11 +444,14 @@ test("the silence watchdog sends one reminder", async () => {
 });
 
 test("the silence watchdog ignores a worker whose tool calls keep succeeding", async () => {
+  // Wide margins for slow CI runners: every gap between successes (call duration plus model turn) stays
+  // well under watchdogMs, while the run as a whole spans several windows, so without the reset a
+  // reminder would fire mid-run.
   const w = await world((ask) => {
-    if (ask.turn <= 2) return call("bash", { command: "sleep 0.2" });
-    if (ask.turn === 3) return call("post_update", { text: "Done" });
+    if (ask.turn <= 7) return call("bash", { command: "sleep 0.5" });
+    if (ask.turn === 8) return call("post_update", { text: "Done" });
     return done;
-  }, { timings: { watchdogMs: 600 } });
+  }, { timings: { watchdogMs: 3000 } });
   try {
     const id = await w.start("Busy");
     await w.state(id, "idle");
@@ -458,13 +461,15 @@ test("the silence watchdog ignores a worker whose tool calls keep succeeding", a
 });
 
 test("the silence watchdog still nudges a worker whose tool calls keep failing", async () => {
-  let posted = false;
+  // The worker fails until the reminder arrives, then complies and finishes within one turn, so exactly
+  // one reminder is sent on runners of any speed.
+  let stage = 0;
   const w = await world((ask) => {
-    if (ask.last.includes("progress-reminder")) return call("update_checklist", { heading: "Now", items: [{ status: "in_progress", text: "Retrying" }] });
-    if (ask.turn <= 5) return call("bash", { command: "sleep 0.15; exit 3" });
-    if (!posted) { posted = true; return call("post_update", { text: "Gave up" }); }
-    return done;
-  }, { timings: { watchdogMs: 600 } });
+    if (ask.last.includes("progress-reminder")) { stage = 1; return call("update_checklist", { heading: "Now", items: [{ status: "in_progress", text: "Retrying" }] }); }
+    if (stage === 1) { stage = 2; return call("post_update", { text: "Gave up" }); }
+    if (stage === 2) return done;
+    return call("bash", { command: "sleep 0.5; exit 3" });
+  }, { timings: { watchdogMs: 3000 } });
   try {
     const id = await w.start("Flailing");
     await w.state(id, "idle");
