@@ -1086,7 +1086,12 @@ export default function piProjectsExtension(pi) {
         brief: Type.Optional(Type.String({ description: "Outcome, done-when criteria, out of scope and assumptions" })),
         citedMessageIds: Type.Optional(Type.Array(Type.String(), { description: "User message IDs that ask for this delivery" })),
         threadId: Type.Optional(Type.String({ description: "Thread whose agreed plan is the brief, such as T12" })),
-        input: Type.Optional(Type.String({ description: "For a workflow starting with a review phase: a folder path or commit to review" })),
+        input: Type.Optional(Type.String({ description: "For a workflow starting with a review phase: a folder path, a commit, or a PR number to review" })),
+        issue: Type.Optional(Type.String({ description: "GitHub issue as the brief, such as #26 or an issue link; its text is copied once as untrusted data" })),
+        pr: Type.Optional(Type.String({ description: "GitHub PR to review first (number or link); reviews are posted as comments and it never pushes or merges" })),
+        github: Type.Optional(Type.Boolean({ description: "Optional GitHub publishing: push the branch, open one PR, post review comments, follow CI and merge through GitHub after the user's own approval on the start card" })),
+        ciChecks: Type.Optional(Type.Array(Type.String(), { description: "Optional check names to wait for; default is GitHub's required checks, or all checks" })),
+        mergeMethod: Type.Optional(StringEnum(["squash", "merge", "rebase"])),
         model: Type.Optional(Type.String({ description: "Override model for all work phases (provider/modelId)" })),
         thinkingLevel: Type.Optional(StringEnum(thinkingLevels)),
         reviewers: Type.Optional(reviewersInput),
@@ -1120,7 +1125,7 @@ export default function piProjectsExtension(pi) {
         const body = { ...params };
         const preview = await send("preview_delivery", body);
         body.previewFingerprint = preview.fingerprint;
-        const title = params.title ?? (params.threadId ? bound?.snapshot?.threads.find((t) => t.id.replace(/^T0*/, "") === params.threadId.toUpperCase().replace(/^T0*/, ""))?.title : undefined) ?? (params.brief ? titleFrom(params.brief) : preview.workflow?.name ?? "Delivery");
+        const title = params.title ?? (params.threadId ? bound?.snapshot?.threads.find((t) => t.id.replace(/^T0*/, "") === params.threadId.toUpperCase().replace(/^T0*/, ""))?.title : undefined) ?? preview.github?.issue?.title ?? (preview.github?.pr ? `Review PR #${preview.github.pr.number}: ${preview.github.pr.title}` : undefined) ?? (params.brief ? titleFrom(params.brief) : preview.workflow?.name ?? "Delivery");
         const card = deliveryCardText(title, params, preview);
         const chosen = await chooseStartCard(ctx, card, preview.needsApproval ? null : cardSeconds(preview), signal, !!preview.needsApproval);
         if (chosen !== "start")
@@ -1352,8 +1357,27 @@ export default function piProjectsExtension(pi) {
             }
         }
         const hasCommit = (p.phases ?? []).some((ph) => ph.type === "work" && ph.output === "commit");
+        const ghPublish = p.github?.mode === "publish";
+        if (p.github) {
+            lines.push(`GitHub       ${p.github.repo} (remote ${p.github.remote}: ${p.github.remoteUrl})`);
+            if (p.github.mode === "read")
+                lines.push(`Issue        ${p.github.issue ? `#${p.github.issue.number} ${String(p.github.issue.title).slice(0, 100)}` : ""} — read only; nothing will be written to GitHub`);
+            else if (ghPublish)
+                lines.push(`GitHub here  ${p.github.actions.join(", ")}. Every public action waits for your own approval here (no timeout).`);
+            else {
+                lines.push(`PR review    PR #${p.github.pr?.number} at ${String(p.github.commit ?? "").slice(0, 12)} — ${p.github.actions.join(", ")} only. Never pushes or merges. Waits for your own approval here (no timeout).`);
+                if (p.github.fork)
+                    lines.push(`Fork warning Code from fork ${p.github.headRepo} will run on this computer.`);
+            }
+        }
         if (p.autoMerge === true)
-            lines.push("Auto-merge   Yes: after completion, merges the approved commit into the branch checked out at start (strict fast-forward; nothing pushed). Waits for your own approval here, with no timeout.");
+            lines.push(ghPublish
+                ? `Auto-merge   Yes: after completion and passing GitHub checks, merges PR #${p.github.pr?.number ?? "(PR)"} through GitHub into ${p.github.base ?? "the base branch"} (${p.mergeMethod ?? "squash"} unless configured). Waits for your own approval here, with no timeout.`
+                : "Auto-merge   Yes: after completion, merges the approved commit into the branch checked out at start (strict fast-forward; nothing pushed). Waits for your own approval here, with no timeout.");
+        else if (ghPublish)
+            lines.push("At the end   Asks whether to merge the PR through GitHub after checks pass or leave it open");
+        else if (p.github?.mode === "review")
+            lines.push("At the end   Posts review comments on the PR; nothing is pushed or merged");
         else if (hasCommit && p.mergeNote)
             lines.push(`At the end   ${p.mergeNote}`);
         else if (hasCommit)
@@ -1370,7 +1394,7 @@ export default function piProjectsExtension(pi) {
             lines.push(`Assumes      ${String(params.assumptions).slice(0, 300)}`);
         if (params.brief)
             lines.push(`Brief        ${String(params.brief).slice(0, 400)}`);
-        const start = p.needsApproval ? (p.autoMerge === true ? "Waits for your own approval (no timeout) before starting with auto-merge" : "Waits for your own approval (no timeout): the coordinator chose some settings")
+        const start = p.needsApproval ? (p.github?.public ? "Waits for your own approval (no timeout) before any public GitHub action" : p.autoMerge === true ? "Waits for your own approval (no timeout) before starting with auto-merge" : "Waits for your own approval (no timeout): the coordinator chose some settings")
             : cardSeconds(p) === 0 ? "Starts now" : `Starts in ${Math.round(cardSeconds(p))} s without a reply`;
         lines.push(`${start} · Start now · Change in chat · Cancel`);
         return lines.join("\n");
@@ -1420,7 +1444,9 @@ export default function piProjectsExtension(pi) {
             `${o.id} · ${o.title} · ${o.status}`, `Workflow: ${o.workflowName} — ${o.workflowDescription}`,
             `Phase ${o.phaseIndex + 1}/${o.phases.length}: ${o.phaseName}${o.statusReason ? ` · ${o.statusReason}` : ""}`,
             `Brief v${o.briefVersion}: ${String(o.brief).split("\n")[0]}`,
-            ...(o.branch ? [`Branch: ${o.branch} (local; nothing pushed)`] : []),
+            ...(o.githubRepo ? [`GitHub: ${o.githubRepo} (${o.githubMode}${o.githubPr ? ` · PR #${o.githubPr}${o.githubPrUrl ? ` ${o.githubPrUrl}` : ""}` : ""}${o.githubState ? ` · ${o.githubState}` : ""}${o.githubCi ? ` · checks ${o.githubCi}` : ""})`] : []),
+            ...(o.githubMessage ? [`GitHub note: ${o.githubMessage}`] : []),
+            ...(o.branch ? [`Branch: ${o.branch} (${o.githubMode === "publish" ? "pushed to GitHub" : "local; nothing pushed"})`] : []),
             ...(o.implementerThreadIds.length ? [`Work threads: ${o.implementerThreadIds.join(", ")}`] : []),
             ...(o.reviewerThreadIds.length ? [`Reviewer threads: ${o.reviewerThreadIds.join(", ")}`] : []),
             ...(o.roundsLimit ? [`Rounds: ${o.round} of ${o.roundsLimit}${o.checkStatus ? ` · checks ${o.checkStatus}` : ""}`] : []),
@@ -1477,8 +1503,9 @@ export default function piProjectsExtension(pi) {
                     info = result.merge_json ? JSON.parse(result.merge_json) : null;
                 }
                 catch { }
-                notify(ctx, info?.state === "merged" ? `${result.id} is already merged into ${info.target}.`
-                    : `${result.id}: merging into ${info?.target ?? "the starting branch"}. The result follows as a report; nothing is pushed.`);
+                notify(ctx, info?.state === "merged" ? `${result.id} is already merged into ${info?.target ?? "the target"}.`
+                    : result.githubMode === "publish" ? `${result.id}: merging PR #${result.githubPr ?? "(PR)"} through GitHub into ${info?.target ?? "the base branch"}. The result follows as a report; your local branch is not touched.`
+                        : `${result.id}: merging into ${info?.target ?? "the starting branch"}. The result follows as a report; nothing is pushed.`);
                 return;
             }
             const result = await send(`deliver_${first}`, { workOrderId: rest || undefined });
@@ -1526,11 +1553,17 @@ export default function piProjectsExtension(pi) {
             notify(ctx, `Started ${result.workOrderId} from ${threadId}. /project deliver status ${result.workOrderId} follows it.`);
             return;
         }
+        const isIssue = /^(?:#?\d+|https?:\/\/(?:www\.)?github\.com\/[^/]+\/[^/]+\/issues\/\d+)$/i.test(request);
+        const isPr = /^(?:review\s+)?(?:pr\s*#?\d+|pull\s*#?\d+|https?:\/\/(?:www\.)?github\.com\/[^/]+\/[^/]+\/pull\/\d+)$/i.test(request);
         const { messageId } = await send("record_chat_message", { author: "user", text: request });
-        const body = { brief: request, citedMessageIds: [messageId], title: titleFrom(request), ...(workflow ? { workflow } : {}) };
+        const body = isIssue
+            ? { issue: request, citedMessageIds: [messageId], ...(workflow ? { workflow } : {}) }
+            : isPr ? { pr: request, citedMessageIds: [messageId], ...(workflow ? { workflow } : {}) }
+                : { brief: request, citedMessageIds: [messageId], title: titleFrom(request), ...(workflow ? { workflow } : {}) };
         const preview = await send("preview_delivery", body);
         body.previewFingerprint = preview.fingerprint;
-        const card = deliveryCardText(body.title, body, preview);
+        const title = typeof body.title === "string" ? body.title : preview.github?.issue?.title ?? (preview.github?.pr ? `Review PR #${preview.github.pr.number}: ${preview.github.pr.title}` : preview.workflow?.name ?? "Delivery");
+        const card = deliveryCardText(title, body, preview);
         const chosen = await chooseStartCard(ctx, card, preview.needsApproval ? null : cardSeconds(preview), undefined, !!preview.needsApproval);
         if (chosen === "change") {
             notify(ctx, "Nothing was started. Tell the coordinator what to change, then say deliver again.");
