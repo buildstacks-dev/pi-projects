@@ -188,6 +188,7 @@ Project
   /project open [name or id]    Open this folder's project, or another one, in its last conversation
   /project list                 Show every project with its ID and folder
   /project status               Summary of threads, questions and jobs
+  /project report               Write a Markdown report of the project so far (cost, tokens, caching, timeline) and save it as an artifact
   /project goal <text>          Describe what the project is for
   /project add <path> [--pin]   Add a file, or link a folder
   /project overview             Open or focus the Overview pane
@@ -254,7 +255,7 @@ Known limits
 - Before a thread or the project default uses an outside agent (an ACP model that runs its own tools), Pi Projects shows its limits and waits for you to continue or cancel. Cancel changes nothing. The coordinator does not choose one unless you ask for it by name. A thread's tab says that live progress is not available.
 - Workers run as you, without a sandbox. The approval rules guide honest agents; they do not contain a malicious one.`;
 export const PROJECT_COMMANDS = [
-    "init", "open", "list", "status", "goal", "add", "overview", "model", "workers", "help",
+    "init", "open", "list", "status", "report", "goal", "add", "overview", "model", "workers", "help",
     "start-task", "message-task", "stop-task", "retry-task", "resolve-task", "reopen-task", "worktree",
     "deliver", "close", "stop", "restart", "archive",
 ];

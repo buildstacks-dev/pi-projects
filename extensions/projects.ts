@@ -1040,6 +1040,11 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
       case "list": return list(ctx);
       case "": case "help": showText(ctx, HELP); return;
       case "status": await refresh(need()); showText(ctx, statusText(need())); return;
+      case "report": {
+        const result = await send("project_report");
+        showText(ctx, [`Project report · ${result.id} v${result.version}`, ...result.summary, "", `Full report: ${result.path}`].join("\n"));
+        return;
+      }
       case "overview": {
         const b = need();
         if (!b.rex.available) throw new Error(b.rex.problem);

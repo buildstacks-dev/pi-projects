@@ -121,6 +121,10 @@ A workflow lists its phases in order. A work phase has an `output` of `files` (w
 
 Before anything starts, a card shows the workflow, its phases and each phase's model, effort, reviewers, rounds and checks. If the coordinator chose any of those itself, the card waits for your approval with no timeout; otherwise it starts after 15 seconds. Reviewer-to-implementer messages are refused only while reviews of a round are still coming in; during fixing the threads talk freely. A crash or supervisor restart resumes from the saved phase, round and submitted version. Finished deliveries stop at `done` with local branches and file snapshots kept; nothing is pushed or merged in this version. Full design in [docs/deliver.md](docs/deliver.md).
 
+## Report on the project
+
+`/project report` writes a Markdown report of the project so far and shows a headline summary in chat. The report has eight sections computed from the project's ledger: tokens, cost and prompt-cache hit ratio overall and per model, cache-miss runs, a per-thread leaderboard (wall vs active time, cost, reopens), model changes with the coordinator's reasons, reliability (failed runs, job exits, supervisor handovers), collaboration (delivery origins, peer links, your answer times on questions and permissions), where the wall-clock time went (queued, running, waiting for you) with peak parallelism, output produced, and a milestone timeline. The full report is saved as a versioned artifact (`Project report`) and as `reports/project-report.md` in the project data folder; running the command again versions the same artifact instead of creating new ones.
+
 ## Close, stop, resume
 
 | Action | What happens |
