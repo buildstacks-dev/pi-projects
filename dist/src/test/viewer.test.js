@@ -1474,6 +1474,9 @@ describe("viewer", { concurrency: 4 }, () => {
         const v = open(w, id);
         try {
             await w.state(id, "idle");
+            // The waterfall cursor starts on the last span the viewer has received when w is pressed;
+            // wait for the final tool record to arrive, or a lagging snapshot leaves the cursor on an older row.
+            await v.shows(/✓ post_update ·/);
             v.terminal.type("w");
             await v.shows(/R0001 · fake\/script · 3 calls · 1 failed/);
             await v.shows(/› .*post_update/);
