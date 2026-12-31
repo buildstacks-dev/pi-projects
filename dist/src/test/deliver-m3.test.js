@@ -1962,4 +1962,63 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
             await w.close();
         }
     });
+    test("a hand-copied predictable marker or a replayed nonce cannot pass PR ownership", async () => {
+        let gh;
+        const env = {};
+        const bodyFor = (id, marker) => `Delivery ${id}\n\nWorkflow: ghauto\nBase branch: main\n\nPhases:\n1. Build\n2. Review\n\nCreated by Pi Projects. The brief stays in the project; public text carries no local paths, logs, thread chat or environment values.\n${marker}`;
+        const copiedBody = bodyFor("D01", "<!-- pi-deliver:D01:pr -->");
+        const replayBody = bodyFor("D02", "<!-- pi-deliver:D02:pr:00000000000000000000000000000000 -->");
+        const w = await world(scripted(), { supervisorEnv: env, setup: (x) => {
+                initWithRemote(x);
+                workflow(x.projectDir, "ghauto", { description: "auto GitHub build", github: true, autoMerge: true, phases: [
+                        { name: "Build", type: "work", description: "build", output: "commit" },
+                        { name: "Review", type: "review", description: "review" },
+                    ] });
+                gh = fakeGh(path.dirname(x.agentDir), {
+                    workRepo: x.workspace, nextPrNumber: 101,
+                    checks: { "*": [{ name: "ci", state: "SUCCESS", bucket: "pass" }] },
+                    prs: {
+                        "40": { number: 40, state: "OPEN", headRefName: "deliver/d01-p0-copied-marker", headRefOid: "", derived: true, baseRefName: "main", headRepo: "owner/repo", isCrossRepository: false, title: "D01: Copied Marker", body: copiedBody },
+                    },
+                });
+                env.PATH = gh.env.PATH;
+            } });
+        try {
+            const cited = await w.ask("copied marker");
+            const preview = await w.client.request("preview_delivery", { workflow: "ghauto", title: "Copied Marker", brief: "Do it", citedMessageIds: [cited] });
+            await w.client.request("confirm_start_card", { fingerprint: preview.fingerprint });
+            await w.client.request("deliver", { workflow: "ghauto", title: "Copied Marker", brief: "Do it", citedMessageIds: [cited], previewFingerprint: preview.fingerprint });
+            const stopped1 = await until("copied predictable marker stops", async () => {
+                const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
+                return o?.status === "stopped" ? o : undefined;
+            }, 30_000);
+            assert.equal(stopped1.githubState, "hand-changed");
+            assert.match(stopped1.statusReason ?? "", /ownership nonce|did not adopt/i);
+            const saved = w.store((s) => s.get("SELECT github_json FROM work_orders WHERE id='D01'"));
+            const nonce = JSON.parse(saved.github_json).nonce;
+            assert.match(nonce, /^[0-9a-f]{32}$/, "a random nonce was saved before the push");
+            assert.notEqual(nonce, "0".repeat(32));
+            ghUpdate(gh, (s) => {
+                s.prs["41"] = { number: 41, state: "OPEN", headRefName: "deliver/d02-p0-replay-nonce", headRefOid: "", derived: true, baseRefName: "main", headRepo: "owner/repo", isCrossRepository: false, title: "D02: Replay Nonce", body: replayBody };
+            });
+            const cited2 = await w.ask("replay nonce");
+            const preview2 = await w.client.request("preview_delivery", { workflow: "ghauto", title: "Replay Nonce", brief: "Do it", citedMessageIds: [cited2] });
+            await w.client.request("confirm_start_card", { fingerprint: preview2.fingerprint });
+            await w.client.request("deliver", { workflow: "ghauto", title: "Replay Nonce", brief: "Do it", citedMessageIds: [cited2], previewFingerprint: preview2.fingerprint });
+            const stopped2 = await until("replayed nonce stops", async () => {
+                const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D02");
+                return o?.status === "stopped" ? o : undefined;
+            }, 30_000);
+            assert.equal(stopped2.githubState, "hand-changed");
+            assert.match(stopped2.statusReason ?? "", /ownership nonce|did not adopt/i);
+            const st = ghState(gh);
+            assert.equal(st.createCalls || 0, 0, "no PR created");
+            assert.equal(st.mergeCalls || 0, 0, "no PR auto-merged");
+            assert.equal(st.prs["40"].state, "OPEN");
+            assert.equal(st.prs["41"].state, "OPEN");
+        }
+        finally {
+            await w.close();
+        }
+    });
 });

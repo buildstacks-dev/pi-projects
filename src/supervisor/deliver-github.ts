@@ -1,6 +1,6 @@
 // Optional GitHub integration for /project deliver: issue briefs, PR review comments, pushing a delivery branch,
 // one PR, CI polling and merging through gh. Every action looks at the truth first, then acts, then saves.
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import { untrustedBlock, formatDeliveryMessage, type RelayFinding } from "../protocol/relay.js";
 import { type WorkOrderStatus, WireError } from "../protocol/wire.js";
@@ -30,7 +30,7 @@ export interface GithubState {
   fork?: boolean; headRepo?: string; issue?: GithubIssueData; prInput?: GithubPrInput;
   branch?: string; state: string; pushedSha?: string; pr?: GithubPr;
   comments?: string[]; ci?: GithubCi; retry?: GithubRetry; publish?: GithubPublish;
-  attempt?: number; message?: string;
+  attempt?: number; nonce?: string; message?: string;
 }
 export interface GithubPrecheck {
   mode: GithubMode; repo: string; remote: string; remoteUrl: string; base?: string;
@@ -378,6 +378,7 @@ export class GithubManager {
       fork: pre.fork, headRepo: pre.headRepo, issue: pre.issue, prInput: pre.prInput,
       state: pre.mode === "read" ? "read" : "prepared", comments: [],
     };
+    if (pre.mode === "publish") state.nonce = randomBytes(16).toString("hex");
     if (pre.mode === "publish" && branch) state.branch = branch;
     return state;
   }
@@ -390,7 +391,7 @@ export class GithubManager {
       if (Number(order.brief_version) !== briefVersion) return;
       const state = this.state(order);
       if (!state || state.mode !== "publish") return;
-      const next: GithubState = { ...state, publish: { commit, workIndex, round }, ci: undefined, retry: undefined, message: undefined };
+      const next: GithubState = { ...state, nonce: state.nonce ?? randomBytes(16).toString("hex"), publish: { commit, workIndex, round }, ci: undefined, retry: undefined, message: undefined };
       this.store.run("UPDATE work_orders SET github_json=?, updated_at=? WHERE id=?", JSON.stringify(next), Date.now(), orderId);
       this.host.setStatus(orderId, "publishing", `Pushing ${commit.slice(0, 12)} and opening the PR`, { phaseIndex: workIndex, round, waitingAction: null });
       ok = true;
@@ -500,7 +501,11 @@ export class GithubManager {
   }
 
   // Public PR title/body -------------------------------------------------------------------------------------------------------
+  private prMarker(orderId: string, nonce: string | undefined): string {
+    return nonce ? `<!-- pi-deliver:${orderId}:pr:${nonce} -->` : "";
+  }
   private publicPrPayload(order: Row, state: GithubState): { title: string; body: string } {
+    if (!state.nonce) throw new GithubError("The delivery has no ownership nonce; refusing to publish a PR without one.", "other");
     const paths = this.localPaths(order);
     const workflow = this.host.workflow(order);
     const rawTitle = `${order.id}: ${order.title}`;
@@ -516,7 +521,7 @@ export class GithubManager {
       phases,
       "",
       "Created by Pi Projects. The brief stays in the project; public text carries no local paths, logs, thread chat or environment values.",
-      `<!-- pi-deliver:${order.id}:pr -->`,
+      this.prMarker(order.id, state.nonce),
     ].join("\n");
     if (hasLikelySecret(title) || hasLikelySecret(body)) throw new GithubError("The PR title or body looks like it contains a credential or private key, so Projects refused to create the PR publicly. Remove the secret and start again.", "secret");
     return { title, body };
@@ -524,7 +529,13 @@ export class GithubManager {
 
   // Publish --------------------------------------------------------------------------------------------------------------------
   /** The exact PR this delivery creates, never a fork or an unrelated PR that happens to share the branch. */
+  private hasPrNonceMarker(orderId: string, nonce: string | undefined, body: string): boolean {
+    const marker = this.prMarker(orderId, nonce);
+    if (!marker) return false;
+    return body.replace(/\r\n/g, "\n").split("\n").some((line) => line.trim() === marker);
+  }
   private ownsPrIdentity(order: Row, state: GithubState, branch: string, pr: GithubPrData): boolean {
+    if (!state.nonce || !this.hasPrNonceMarker(order.id, state.nonce, pr.body)) return false;
     const payload = this.publicPrPayload(order, state);
     return pr.state === "OPEN" && !pr.isCrossRepository && pr.headRepo.toLowerCase() === state.repo.toLowerCase()
       && pr.headRefName === branch && pr.base === state.base
@@ -536,6 +547,13 @@ export class GithubManager {
     let state = this.state(order)!;
     const pub = state.publish;
     if (!pub) { this.log(`${orderId}: publishing without a pending commit`); return; }
+    if (!state.nonce) {
+      const cur = this.state(this.host.readOrder(orderId));
+      if (!cur) return;
+      const saved = this.txSave(orderId, { briefVersion, status: "publishing", attempt: Number(cur.attempt ?? 0) }, (s) => ({ ...s, nonce: randomBytes(16).toString("hex") }));
+      if (!saved.saved) return;
+      state = saved.state!;
+    }
     const repoPath = this.repoCwd(order);
     const commit = pub.commit;
     let attempt = Number(state.attempt ?? 0);
@@ -601,7 +619,9 @@ export class GithubManager {
           const candidate = await readPr(repoPath, state.repo, open[0]!.number);
           const sameRepo = !candidate.isCrossRepository && candidate.headRepo.toLowerCase() === state.repo.toLowerCase();
           if (!this.ownsPrIdentity(order, state, branch, candidate) || candidate.head !== commit) {
-            const where = !sameRepo ? `is from fork ${candidate.headRepo || "another repository"}` : "was not created by this delivery";
+            const hasNonce = this.hasPrNonceMarker(order.id, state.nonce, candidate.body);
+            const where = !sameRepo ? `is from fork ${candidate.headRepo || "another repository"}`
+              : !hasNonce ? "does not carry this delivery's ownership nonce" : "was not created by this delivery";
             return this.stopActing(orderId, `An existing open PR #${candidate.number} for branch ${branch} ${where}. Projects did not adopt, comment on or merge a PR it did not create. Close it before starting a new delivery.`, { state: "hand-changed", pr: this.toPr(candidate) }, briefVersion);
           }
           pr = candidate;
