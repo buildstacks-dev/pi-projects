@@ -120,7 +120,7 @@ export class Daemon {
       }, (message) => this.log.write(message), {
         load: () => JSON.parse(this.store.state("rex_views") ?? "{}"),
         save: (views) => this.store.tx(() => this.store.setState("rex_views", JSON.stringify(views))),
-      }, (process) => this.trackRexEvents(process));
+      }, (proc) => this.trackRexEvents(proc));
       this.store.onEvents = (events) => this.broadcast(events);
       await this.recover();
       this.grandfatherOutside();
@@ -186,11 +186,11 @@ export class Daemon {
     if (code !== "ECONNREFUSED") throw new Error(`Another process answers on ${file} (${code})`);
     rmSync(file, { force: true });
   }
-  private trackRexEvents(process: EventProcess | null): void {
+  private trackRexEvents(proc: EventProcess | null): void {
     if (!this.store || this.finished) return;
     try {
-      this.store.tx(() => process
-        ? this.store.setState("rex_events_process", JSON.stringify({ pid: process.pid, pid_started_at: process.startedAt }))
+      this.store.tx(() => proc
+        ? this.store.setState("rex_events_process", JSON.stringify({ pid: proc.pid, pid_started_at: proc.startedAt }))
         : this.store.run("DELETE FROM project_state WHERE key = 'rex_events_process'"));
     } catch {}
   }
@@ -867,7 +867,7 @@ export class Daemon {
       this.jobs.dispose();
       await this.runner.shutdown();
       await this.worktrees.settled();
-      // Otherwise they would start by themselves when the project is opened again. Their messages stay, for /retry.
+      // Otherwise they would start by themselves when the project is opened again. Their messages stay, for /project retry-task.
       if (this.ending) this.store.tx(() => { for (const t of this.store.all("SELECT id FROM threads WHERE state='queued'")) this.store.setThreadState(t.id, "stopped"); });
       const watched = this.watched();
       this.rex.dispose();

@@ -13,7 +13,7 @@ import { readMemoryIndex } from "../src/supervisor/memory.js";
 import { isOutsideApi } from "../src/supervisor/outside.js";
 import { whyNotResume } from "./conversation.js";
 import { askForComment, chatStatus, COMMENT_SHORTCUT, commentOnSelection, isRemoteClipboard } from "./chat-comment.js";
-import { COORDINATOR_POLICY, HELP, receiptLines, stateSection } from "./policy.js";
+import { COORDINATOR_POLICY, HELP, projectArgumentCompletions, receiptLines, stateSection } from "./policy.js";
 import { MEMORY, memorySection, NOTICE, projectUpdates, recordedSection, REPORT, STATE, TRIGGER, WAKE } from "./project-context.js";
 import { artifactIds, memorySchema, RETIRE_MEMORY, retireMemorySchema, StringEnum, thinkingLevels, Type } from "./schemas.js";
 const RECEIPT = "pi-projects-receipt", STATUS = "pi-projects-status", WIDGET = "pi-projects";
@@ -660,7 +660,7 @@ export default function piProjectsExtension(pi) {
                     if (p.state === "failed")
                         report("failed", event, p.title, p.error ?? "Unknown error", true);
                     if (p.state === "interrupted")
-                        report("interrupted", event, p.title, `${p.error ?? "The run stopped."} The user can resume it with /retry ${event.threadId}.`, false);
+                        report("interrupted", event, p.title, `${p.error ?? "The run stopped."} The user can resume it with /project retry-task ${event.threadId}.`, false);
                     break;
                 case "thread_reopened":
                     clearWake(b, event.threadId);
@@ -1138,18 +1138,12 @@ export default function piProjectsExtension(pi) {
             notify(ctx, error.message, "error");
         } },
     });
-    // A fully typed word offers nothing, or Enter would accept the suggestion instead of running the command.
-    const threadCompletions = (prefix) => {
-        const items = (bound?.snapshot?.threads ?? []).filter((t) => t.id.toLowerCase().startsWith(prefix.toLowerCase()) && t.id.toLowerCase() !== prefix.toLowerCase()).map((t) => ({ value: `${t.id} `, label: `${t.id} · ${t.title}` }));
-        return items.length ? items : null;
-    };
     const splitThread = (args) => {
         const match = /^(t\d+)\b\s*([\s\S]*)$/i.exec(args);
         if (!match)
             throw new Error("Name a thread first, for example T12.");
         return [match[1], match[2].trim()];
     };
-    const SUB = ["init", "open", "list", "overview", "add", "goal", "model", "workers", "status", "close", "stop", "restart", "archive", "help"];
     command("project", "Manage the Pi project in this conversation", async (args, ctx) => {
         const [, sub = "", rest = ""] = /^(\S*)\s*([\s\S]*)$/.exec(args);
         switch (sub) {
@@ -1218,13 +1212,27 @@ export default function piProjectsExtension(pi) {
                 await send("set_project", { maxConcurrentWorkers: Number(rest) });
                 notify(ctx, `Up to ${Number(rest)} threads will run at once.`);
                 return;
+            case "start-task": return startTask(rest, ctx);
+            case "message-task": return messageTask(rest, ctx);
+            case "stop-task": return stopTask(rest, ctx);
+            case "retry-task": return retryTask(rest, ctx);
+            case "resolve-task": return resolveTask(rest, ctx);
+            case "reopen-task": return reopenTask(rest, ctx);
+            case "worktree": return worktreeTask(rest, ctx);
             case "close": return close(ctx);
-            case "stop": return stop(ctx);
+            case "stop": {
+                if (rest) {
+                    const thread = /^t\d+\b/i.exec(rest)?.[0];
+                    throw new Error(thread ? `To stop one thread use /project stop-task ${thread}${/\s--jobs\b/.test(rest) ? " --jobs" : ""}. /project stop with no arguments stops the whole project.`
+                        : "To stop one thread use /project stop-task T12 [--jobs]. /project stop with no arguments stops the whole project.");
+                }
+                return stop(ctx);
+            }
             case "restart": return restart(ctx);
             case "archive": return stop(ctx, true);
             default: throw new Error(`Unknown command: /project ${sub}. Try /project help.`);
         }
-    }, (prefix) => { const items = SUB.filter((s) => s.startsWith(prefix) && s !== prefix).map((s) => ({ value: `${s} `, label: s })); return items.length ? items : null; });
+    }, (prefix) => projectArgumentCompletions(prefix, bound?.snapshot?.threads ?? []));
     /** Asks which project to open. Needed when a folder has none, or has several from before "one project per folder". */
     async function pick(ctx, title, rows) {
         if (!ctx.hasUI)
@@ -1533,7 +1541,7 @@ export default function piProjectsExtension(pi) {
                 if (!ctx.hasUI)
                     throw new Error(`This would interrupt ${busy.join(", ")}, and there is no screen to ask on.`);
                 const lines = busy.map((id) => `Interrupts ${id} · ${s.threads.find((t) => t.id === id)?.title ?? ""}`);
-                if (!await ctx.ui.confirm("Restart now?", [...lines, "Background jobs and queued work continue. Run an interrupted thread again with /retry. Choose No to let the turns finish first."].join("\n")))
+                if (!await ctx.ui.confirm("Restart now?", [...lines, "Background jobs and queued work continue. Run an interrupted thread again with /project retry-task. Choose No to let the turns finish first."].join("\n")))
                     return false;
             }
             // The answer was about this supervisor, not about one that has replaced it meanwhile.
@@ -1552,7 +1560,7 @@ export default function piProjectsExtension(pi) {
             return true;
         });
         if (done)
-            notify(ctx, `The project supervisor restarts now.${busy.length ? ` Run again with /retry: ${busy.join(", ")}.` : ""}`);
+            notify(ctx, `The project supervisor restarts now.${busy.length ? ` Run again with /project retry-task: ${busy.join(", ")}.` : ""}`);
     }
     /** Ends the project's work and supervisor, and leaves it. Archiving also frees its folder for a new project. */
     async function stop(ctx, archive = false) {
@@ -1571,7 +1579,7 @@ export default function piProjectsExtension(pi) {
                 ...work.turns.map((turn) => `Interrupts ${titled(turn.split("@")[0])}`), ...work.queued.map((id) => `Takes ${titled(id)} out of the queue`),
                 ...s.jobs.map((j) => `Stops job ${j.id} · ${j.description} (${j.threadId})`),
                 archive ? "Its threads, memory and files are kept, and this folder can start a new project. /project open brings it back."
-                    : `${some ? "" : "Nothing is running. "}Threads, messages and files are kept. After /project open, /retry runs a thread again. To leave the work running, use /project close instead.`,
+                    : `${some ? "" : "Nothing is running. "}Threads, messages and files are kept. After /project open, /project retry-task runs a thread again. To leave the work running, use /project close instead.`,
             ];
             if (!ctx.hasUI && some)
                 throw new Error("This would end running work, and there is no screen to ask on.");
@@ -1639,7 +1647,7 @@ export default function piProjectsExtension(pi) {
             lines.push("", "Background jobs", ...s.jobs.map((j) => `  ${j.id} · ${j.threadId} · ${j.description}`));
         return lines.join("\n");
     }
-    command("newtask", "Start a new worker thread", async (args, ctx) => {
+    async function startTask(args, ctx) {
         await ready();
         let worktree = false, model, left = args;
         for (let flag; (flag = /^--(worktree|model[= ]+(\S+))(?:\s+|$)/.exec(left)); left = left.slice(flag[0].length)) {
@@ -1656,7 +1664,7 @@ export default function piProjectsExtension(pi) {
             await checkWorktree(ctx);
         const { messageId } = await send("record_chat_message", { author: "user", text: brief });
         receipt(await send("start_task", { title: titleFrom(brief), brief, citedMessageIds: [messageId], worktree, model }));
-    });
+    }
     /** The user's own command, so typing or picking the action is the approval. */
     async function finishWorktree(ctx, threadId, wanted = "") {
         const b = need();
@@ -1670,50 +1678,50 @@ export default function piProjectsExtension(pi) {
         let action = wanted.toLowerCase();
         if (!action) {
             if (!ctx.hasUI)
-                throw new Error(`Usage: /worktree ${t.id} merge|keep|discard`);
+                throw new Error(`Usage: /project worktree ${t.id} merge|keep|discard`);
             action = (await ctx.ui.select(`${t.id} · ${t.title} · ${w.branch}`, [...(w.target ? [`Merge into ${w.target}`] : []), "Keep for later", "Discard"]))?.split(" ")[0].toLowerCase() ?? "";
             if (!action)
                 return;
         }
         if (!["merge", "keep", "discard"].includes(action))
-            throw new Error(`Usage: /worktree ${t.id} merge|keep|discard`);
+            throw new Error(`Usage: /project worktree ${t.id} merge|keep|discard`);
         if (action === "discard" && ctx.hasUI && !await ctx.ui.confirm(`Discard ${t.id}'s work?`, `This deletes branch ${w.branch} and its folder ${w.path}.`))
             return;
-        const { messageId } = await send("record_chat_message", { author: "user", text: `/worktree ${t.id} ${action}` });
+        const { messageId } = await send("record_chat_message", { author: "user", text: `/project worktree ${t.id} ${action}` });
         await send("finish_worktree", { threadId: t.id, action, userMessageId: messageId, confirmed: true });
     }
-    command("worktree", "Merge, keep or discard a thread's worktree", async (args, ctx) => {
+    async function worktreeTask(args, ctx) {
         const [id, rest] = splitThread(args);
         await finishWorktree(ctx, id, rest);
-    }, threadCompletions);
-    command("to", "Send a message straight to a thread", async (args, ctx) => {
+    }
+    async function messageTask(args, ctx) {
         const [id, rest] = splitThread(args);
         const text = rest || (ctx.hasUI ? (await ctx.ui.input(`Message to ${id.toUpperCase()}`))?.trim() : "");
         if (text)
             await sendTo(ctx, id, text);
-    }, threadCompletions);
-    command("stop-task", "Stop a thread's current run", async (args, ctx) => {
+    }
+    async function stopTask(args, ctx) {
         const [id, rest] = splitThread(args);
         const result = await send("stop_task", { threadId: id, jobs: /--jobs\b/.test(rest) });
         notify(ctx, `Stopping ${result.threadId} · ${result.title}.${result.runningJobs.length ? ` Its jobs keep running: ${result.runningJobs.join(", ")}. Use --jobs to stop them too.` : ""}`);
-    }, threadCompletions);
-    command("retry", "Run a thread again", async (args, ctx) => {
+    }
+    async function retryTask(args, ctx) {
         const [id, rest] = splitThread(args);
         const model = /--model[= ]+(\S+)/.exec(rest)?.[1];
         checkModel(model, ctx);
         const result = await send("retry_task", { threadId: id, model });
         notify(ctx, `Retrying ${result.threadId} · ${result.title}${model ? ` with ${model}` : ""}.`);
-    }, threadCompletions);
-    command("resolve", "Mark a thread resolved", async (args, ctx) => {
+    }
+    async function resolveTask(args, ctx) {
         const [id] = splitThread(args);
         const result = await send("resolve_task", { threadId: id, resolved: true, userInitiated: true });
         if (result.decisionId)
             return finishWorktree(ctx, result.threadId);
         notify(ctx, `${result.threadId} · ${result.title} is resolved.`);
-    }, threadCompletions);
-    command("reopen", "Reopen a resolved thread without starting a run", async (args, ctx) => {
+    }
+    async function reopenTask(args, ctx) {
         const [id] = splitThread(args);
         const result = await send("resolve_task", { threadId: id, resolved: false, userInitiated: true });
         notify(ctx, `${result.threadId} · ${result.title} is ${result.state}.`);
-    }, threadCompletions);
+    }
 }

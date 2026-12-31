@@ -154,12 +154,12 @@ describe("updates", { concurrency: 4 }, () => {
         const host = await coordinator(w, { answer: (r) => (/Restart now/.test(r.title) ? agree : undefined) });
         try {
             await host.send("/project open Test");
-            await host.send("/newtask Long");
+            await host.send("/project start-task Long");
             await until("the permission question", () => state(w, "T01") === "waiting_user");
             const old = w.supervisorPid();
             updatePlugin(w);
             await until("the notice", () => host.notices.some((n) => /restarts when these turns have ended: T01 \(needs the user\)[\s\S]*\/project restart/.test(n)));
-            await host.send("/newtask Short");
+            await host.send("/project start-task Short");
             await host.send("/project status");
             assert.match(host.notices.at(-1), /Update: .*T01/);
             await sleep(800);
@@ -258,12 +258,12 @@ describe("updates", { concurrency: 4 }, () => {
         const host = await coordinator(w);
         try {
             await host.send("/project open Test");
-            await host.send("/newtask One");
+            await host.send("/project start-task One");
             await rests(w, "T01", "idle");
             const old = w.supervisorPid();
             updatePlugin(w);
             await until("the supervisor to end", () => log(w).includes("supervisor stopping"));
-            await host.send("/newtask Two");
+            await host.send("/project start-task Two");
             await next(w, old);
             await rests(w, "T02", "idle");
             assert.equal(w.store((s) => s.threads().length), 2);
@@ -274,7 +274,7 @@ describe("updates", { concurrency: 4 }, () => {
             await host.send("/project stop");
             assert.match(host.notices.at(-1), /not stopped|Nothing was stopped|nothing was stopped/);
             await next(w, second);
-            await host.send("/newtask Three");
+            await host.send("/project start-task Three");
             await rests(w, "T03", "idle");
         }
         finally {
@@ -289,7 +289,7 @@ describe("updates", { concurrency: 4 }, () => {
             renameSync(file, `${file}.away`);
             await until("the notice", () => host.notices.some((n) => /Some of the plugin's files are missing/.test(n)));
             renameSync(`${file}.away`, file);
-            await host.send("/newtask Short");
+            await host.send("/project start-task Short");
             await rests(w, "T01", "idle");
         }
         finally {
@@ -320,7 +320,7 @@ describe("updates", { concurrency: 4 }, () => {
             for (const how of ["restart", "crash"]) {
                 await host.send("/project open Test");
                 if (how === "restart") {
-                    await host.send("/newtask One");
+                    await host.send("/project start-task One");
                     await rests(w, "T01", "idle");
                 }
                 opened++;
@@ -380,7 +380,7 @@ describe("updates", { concurrency: 4 }, () => {
             assert.deepEqual([w.supervisorPid(), state(w, "T01"), host.dialogs.length], [old, "running", 0]);
             go(w);
             await next(w, old);
-            await host.send("/newtask Short");
+            await host.send("/project start-task Short");
             await rests(w, "T02", "idle");
             assert.equal(interrupted(w), 0);
             await until("both reports", async () => (await host.entries("pi-projects-report")).length === 2);
@@ -416,14 +416,14 @@ describe("close and stop", { concurrency: 4 }, () => {
         await host.send("/project open Test");
         await host.say("Remember the blue door");
         await w.client.request("set_project", { maxConcurrentWorkers: 1 });
-        await host.send("/newtask Short");
+        await host.send("/project start-task Short");
         await until("the first report", async () => (await host.entries("pi-projects-report")).length === 1);
-        await host.send("/newtask Serve");
+        await host.send("/project start-task Serve");
         await rests(w, "T02", "idle");
-        await host.send("/newtask Long");
+        await host.send("/project start-task Long");
         await working(w);
-        await host.send("/newtask Another");
-        await host.send("/newtask Question");
+        await host.send("/project start-task Another");
+        await host.send("/project start-task Question");
         const pid = w.supervisorPid(), dialogs = host.dialogs.length;
         await host.send("/project close");
         assert.equal(host.dialogs.length, dialogs, "closing interrupts nothing, so it does not ask");
@@ -454,11 +454,11 @@ describe("close and stop", { concurrency: 4 }, () => {
         const host = await start();
         await host.send("/project open Test");
         await w.client.request("set_project", { maxConcurrentWorkers: 1 });
-        await host.send("/newtask Serve");
+        await host.send("/project start-task Serve");
         await rests(w, "T01", "idle");
-        await host.send("/newtask Long");
+        await host.send("/project start-task Long");
         await working(w);
-        await host.send("/newtask Another");
+        await host.send("/project start-task Another");
         await host.send("/project close");
         await host.send("/project open Test");
         const pid = w.supervisorPid(), job = w.store((s) => s.get("SELECT pid FROM jobs").pid);
@@ -471,7 +471,7 @@ describe("close and stop", { concurrency: 4 }, () => {
         await sleep(600);
         assert.equal(state(w, "T03"), "stopped");
         assert.equal((await host.entries("pi-projects-report")).filter((e) => e.data.kind === "interrupted").length, 1);
-        await host.send("/retry T03");
+        await host.send("/project retry-task T03");
         await rests(w, "T03", "idle");
         assert.ok(w.asks.some((a) => a.thread === "T03" && a.last.includes("Another")), "the thread still has its task");
     }));

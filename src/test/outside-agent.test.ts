@@ -230,19 +230,19 @@ test("coordinator, commands and project defaults show the notice and cancel clea
     assert.ok(host.dialogs.filter(isOutside).length >= dialogs + 2);
     await until("the default notice", () => host.notices.slice(defaultNotices).some((n) => /now use outside\/agent/.test(n)), 5000).catch(() => {});
 
-    // /newtask with an inherited outside default asks per thread; Cancel starts none, Continue starts one.
+    // /project start-task with an inherited outside default asks per thread; Cancel starts none, Continue starts one.
     outsideAnswer = "Cancel";
     const threads = (await w.snapshot()).threads.length;
-    await host.send("/newtask Inherited outside");
+    await host.send("/project start-task Inherited outside");
     await until("the inherited notice", () => host.dialogs.filter(isOutside).length >= dialogs + 3);
     await sleep(250);
-    assert.equal((await w.snapshot()).threads.length, threads, "cancelling /newtask started no thread");
+    assert.equal((await w.snapshot()).threads.length, threads, "cancelling /project start-task started no thread");
     outsideAnswer = "Continue";
-    await host.send("/newtask --model outside/agent Direct outside");
+    await host.send("/project start-task --model outside/agent Direct outside");
     await until("the direct outside thread", async () => (await w.snapshot()).threads.some((t) => t.title === "Direct outside"));
     const direct = (await w.snapshot()).threads.find((t) => t.title === "Direct outside")!;
     assert.equal(direct.model, "outside/agent");
     await w.state(direct.id, "idle");
-    assert.ok(host.dialogs.filter(isOutside).length >= dialogs + 4, "/newtask --model showed the notice");
+    assert.ok(host.dialogs.filter(isOutside).length >= dialogs + 4, "/project start-task --model showed the notice");
   } finally { await host.close(); await w.close(); }
 });
