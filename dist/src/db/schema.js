@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 const V1 = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version INTEGER PRIMARY KEY,
@@ -328,6 +328,8 @@ export function migrate(db) {
             db.exec("ALTER TABLE threads ADD COLUMN tool_calls INTEGER NOT NULL DEFAULT 0");
             db.exec("ALTER TABLE threads ADD COLUMN tool_failures INTEGER NOT NULL DEFAULT 0");
         }
+        // v8: type-filtered event reads (reports, timelines, missed-event replay) should not scan every event.
+        db.exec("CREATE INDEX IF NOT EXISTS idx_events_project_type ON events(project_id, type, seq)");
         db.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(SCHEMA_VERSION, Date.now());
         db.exec("COMMIT");
     }

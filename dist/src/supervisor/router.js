@@ -14,6 +14,16 @@ export function text(value, name, max, min = 1) {
         throw new WireError("BAD_REQUEST", `${name} is longer than ${max} characters`);
     return value;
 }
+/** Like text(), but shortens over-long display text at a word boundary instead of refusing it: finished work
+ * should not fail because a summary or title ran long. The schema accepts more than this, so the wire is lenient. */
+export function shortened(value, name, max) {
+    const s = text(value, name, 4000);
+    if (s.length <= max)
+        return s;
+    const cut = s.slice(0, max - 1);
+    const space = cut.lastIndexOf(" ");
+    return `${(space > max / 2 ? cut.slice(0, space) : cut).trimEnd()}…`;
+}
 function strings(value, name) {
     if (value === undefined || value === null)
         return [];
@@ -912,7 +922,7 @@ export class Router {
         const chosen = decision.source === "worktree" && message !== null;
         if (chosen)
             this.worktreeChoice(threadId, String(b.answer));
-        this.settleDecision(decision, b.outcome, text(b.answer, "answer", 1000), "worker", message?.id ?? null);
+        this.settleDecision(decision, b.outcome, shortened(b.answer, "answer", 1000), "worker", message?.id ?? null);
         return { decisionId: decision.id, outcome: b.outcome, worktree: chosen };
     }
     // Peers ----------------------------------------------------------------------------------------------------------------

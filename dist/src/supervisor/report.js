@@ -160,6 +160,25 @@ export function buildReport(store) {
     for (const r of perModel)
         add(`| ${plain(r.model)} | ${r.n} | ${fmtTok(r.tin)} | ${fmtTok(r.tout)} | ${fmtTok(r.cr)} | ${fmtTok(r.cw)} | ${pct(r.cr, r.tin + r.cr)} | ${fmtUsd(r.cost)} |`);
     add();
+    if (runs.length) {
+        // Cost per task kind: delivery work phases, review phases and independent threads. A thread that served
+        // several deliveries counts once, under one role (the same arbitrary pick the tool-activity tables use).
+        const byKind = store.all(`SELECT CASE COALESCE(wom.role, '') WHEN 'reviewer' THEN 'review' WHEN 'implementer' THEN 'work' ELSE 'independent' END AS kind,
+      COUNT(*) AS n, COALESCE(SUM(r.cost_usd),0) AS cost, COALESCE(SUM(r.tokens_in),0) AS tin, COALESCE(SUM(r.tokens_out),0) AS tout
+      FROM runs r LEFT JOIN (SELECT thread_id, MAX(role) AS role FROM work_order_members GROUP BY thread_id) wom ON r.thread_id = wom.thread_id
+      GROUP BY kind ORDER BY cost DESC`);
+        if (byKind.length > 1 || byKind[0]?.kind !== "independent") {
+            add("### Cost by task kind");
+            add();
+            add("Delivery work phases, review phases and independent threads — what each kind of work costs, for right-sizing models per task.");
+            add();
+            add("| Task kind | Runs | In | Out | Cost |");
+            add("| --- | --- | --- | --- | --- |");
+            for (const k of byKind)
+                add(`| ${k.kind} | ${k.n} | ${fmtTok(k.tin)} | ${fmtTok(k.tout)} | ${fmtUsd(k.cost)} |`);
+            add();
+        }
+    }
     if (pricedRuns > 0) {
         add("### Cost breakdown by token kind");
         add();
@@ -427,6 +446,7 @@ export function buildReport(store) {
     FROM events e LEFT JOIN runs r ON e.run_id = r.id WHERE e.type = 'tool_call'`);
     const toolFailed = toolCalls.filter((c) => !c.ok).length;
     let repeatedHoles = 0;
+    let topFailureClass = "";
     if (!toolCalls.length) {
         add("No tool calls recorded yet. Records appear for threads that ran with this version or later; earlier runs have none.");
         add();
@@ -478,8 +498,11 @@ export function buildReport(store) {
                     const kind = typeof c.errorKind === "string" ? c.errorKind : "tool_error";
                     byKind.set(kind, (byKind.get(kind) ?? 0) + 1);
                 }
-            for (const [kind, n] of [...byKind].sort((a, b) => b[1] - a[1]))
+            for (const [kind, n] of [...byKind].sort((a, b) => b[1] - a[1])) {
                 add(`| ${labels[kind] ?? plain(kind)} | ${n} | ${pct(n, toolFailed)} |`);
+                if (!topFailureClass)
+                    topFailureClass = labels[kind] ?? String(kind);
+            }
             add();
         }
         add("### Failures by tool × model");
@@ -610,7 +633,7 @@ export function buildReport(store) {
     if (failed.length)
         exec.push(`- **Failures:** ${failed.length} runs not settled (${fmtUsd(failed.reduce((a, r) => a + (r.cost_usd ?? 0), 0))}), mostly external — see section 4.`);
     if (toolCalls.length)
-        exec.push(`- **Tool activity:** ${toolCalls.length} tool calls, ${toolFailed} failed (${pct(toolFailed, toolCalls.length)}) — see section 9.`);
+        exec.push(`- **Tool activity:** ${toolCalls.length} tool calls, ${toolFailed} failed (${pct(toolFailed, toolCalls.length)})${topFailureClass ? `, mostly ${topFailureClass}` : ""} — see section 9.`);
     if (repeatedHoles)
         exec.push(`- **Rabbit holes:** ${repeatedHoles} shell command${repeatedHoles === 1 ? "" : "s"} failed 3+ times in one thread — see section 9.`);
     exec.push("");

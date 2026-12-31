@@ -240,6 +240,58 @@ test("direct replies leave a question open until the worker closes it", async ()
   } finally { await w.close(); }
 });
 
+test("resolve_self shortens a long summary instead of failing the resolve", async () => {
+  const w = await world((ask) => (ask.turn === 0 ? call("resolve_self", { summary: "word ".repeat(600) }) : done));
+  try {
+    const id = await w.start("Long summary");
+    await w.state(id, "resolved");
+    const summary = w.store((s) => s.get("SELECT summary FROM threads WHERE id=?", id))!.summary as string;
+    assert.ok(summary.length <= 400, `stored summary is ${summary.length} chars`);
+    assert.ok(summary.endsWith("…"), "the shortened summary says so");
+  } finally { await w.close(); }
+});
+
+test("publish_artifact shortens a long title instead of failing the publish", async () => {
+  const w = await world((ask) => {
+    if (ask.turn === 0) return call("publish_artifact", { path: "note.md", title: "T".repeat(250) });
+    if (ask.turn === 1) return call("post_update", { text: "Done" });
+    return done;
+  }, { setup: ({ workspace }) => writeFileSync(path.join(workspace, "note.md"), "# Note\n") });
+  try {
+    const id = await w.start("Publish");
+    await w.state(id, "idle");
+    const artifact = w.store((s) => s.get("SELECT title FROM artifacts"))!;
+    assert.ok(artifact.title.length <= 80, `stored title is ${artifact.title.length} chars`);
+    assert.ok(artifact.title.endsWith("…"), "the shortened title says so");
+  } finally { await w.close(); }
+});
+
+test("close_decision shortens a long answer but never records a non-yes as approval", async () => {
+  let replyId = "";
+  const w = await world((ask) => {
+    if (ask.last.includes("<direct-message")) {
+      replyId = /id="(M\d+)"/.exec(ask.last)![1]!;
+      return call("close_decision", { decisionId: "DEC001", userMessageId: replyId, outcome: "approved", answer: "ok" });
+    }
+    if (ask.last.includes("not a plain yes"))
+      return call("close_decision", { decisionId: "DEC001", userMessageId: replyId, outcome: "answered", answer: "A".repeat(2000) });
+    if (ask.lastRole === "tool") return done;
+    return call("request_decision", { question: "Automate it?" });
+  });
+  try {
+    const id = await w.start("Automate");
+    await w.state(id, "waiting_user");
+    await until("settle", () => w.events.some((e) => e.type === "run_settled"));
+    await w.client.request("reply_thread", { threadId: id, text: "what will it cost?" });
+    await w.state(id, "idle");
+    const decision = w.store((s) => s.get("SELECT outcome, answer_json FROM decisions WHERE id='DEC001'"))!;
+    const answer = JSON.parse(decision.answer_json) as string;
+    assert.equal(decision.outcome, "answered", "a reply that is not a plain yes is never recorded as approval");
+    assert.ok(answer.length <= 1000, `stored answer is ${answer.length} chars`);
+    assert.ok(answer.endsWith("…"), "the shortened answer says so");
+  } finally { await w.close(); }
+});
+
 test("a paused Pi dialog is answered through the supervisor", async () => {
   const extension = `export default (pi) => pi.on("tool_call", async (e, ctx) => {
     if (e.toolName === "bash" && !(await ctx.ui.confirm("Run it?", e.input.command))) return { block: true, reason: "declined by user" };
@@ -444,17 +496,17 @@ test("the silence watchdog sends one reminder", async () => {
 });
 
 test("the silence watchdog ignores a worker whose tool calls keep succeeding", async () => {
-  // Wide margins for slow CI runners: every gap between successes (call duration plus model turn) stays
-  // well under watchdogMs, while the run as a whole spans several windows, so without the reset a
-  // reminder would fire mid-run.
+  // Each turn's gap is a bounded sleep plus model-turn latency; watchdogMs sits far above any plausible
+  // latency spike, while the run's span exceeds watchdogMs plus the watchdog's check interval
+  // (watchdogMs/4), so without the reset a reminder reliably fires mid-run and with it no gap reaches
+  // the window. (Calls in one turn run in parallel, so the span must come from sequential turns.)
   const w = await world((ask) => {
-    if (ask.turn <= 7) return call("bash", { command: "sleep 0.5" });
-    if (ask.turn === 8) return call("post_update", { text: "Done" });
+    if (ask.turn <= 6) return call("bash", { command: "sleep 3" });
     return done;
-  }, { timings: { watchdogMs: 3000 } });
+  }, { timings: { watchdogMs: 10000 } });
   try {
     const id = await w.start("Busy");
-    await w.state(id, "idle");
+    await w.state(id, "idle", 60_000);
     assert.equal(w.store((s) => s.get("SELECT COUNT(*) AS n FROM deliveries WHERE origin='system'")!.n), 0,
       "successful tool calls reset the watchdog, so no reminder was sent");
   } finally { await w.close(); }
