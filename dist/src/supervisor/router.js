@@ -397,7 +397,7 @@ export class Router {
         for (const dependency of dependsOn)
             this.addDependency(id, dependency);
         plan?.(id, title, cwd);
-        this.store.emit("thread_created", id, { title, dependsOn });
+        this.store.emit("thread_created", id, { title, dependsOn, model: b.model ?? null, modelReason: modelReason ?? null });
         const deliveryId = this.createDelivery({ threadId: id, origin: "task", cited, artifactIds, mode: "followUp", reason: "new task" });
         return { threadId: id, title, deliveryId, citedMessageIds: cited, state: "queued", modelReason, waitingFor: dependsOn.filter((d) => this.store.threadRow(d).state !== "resolved") };
     }

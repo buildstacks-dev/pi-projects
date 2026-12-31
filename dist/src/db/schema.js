@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 const V1 = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version INTEGER PRIMARY KEY,
@@ -317,6 +317,9 @@ export function migrate(db) {
             db.exec("ALTER TABLE work_orders ADD COLUMN cost_ack INTEGER NOT NULL DEFAULT 0");
         if (!db.prepare("PRAGMA table_info(work_order_members)").all().some((column) => column.name === "model_pinned"))
             db.exec("ALTER TABLE work_order_members ADD COLUMN model_pinned INTEGER NOT NULL DEFAULT 0");
+        // v6: the model that served each run, so reports can attribute tokens and cost exactly.
+        if (!db.prepare("PRAGMA table_info(runs)").all().some((column) => column.name === "model"))
+            db.exec("ALTER TABLE runs ADD COLUMN model TEXT");
         db.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(SCHEMA_VERSION, Date.now());
         db.exec("COMMIT");
     }
