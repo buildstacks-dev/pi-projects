@@ -8,11 +8,13 @@ import type { Logger } from "./util.js";
 
 export interface Timings {
   watchdogMs: number; idleExitMs: number; stopGraceMs: number; jobPollMs: number; jobBatchMs: number; stopKillMs: number;
+  githubPollMs: number; githubPollMaxMs: number; githubCiNoChecksMs: number; githubRetryMs: number; githubRetryMaxMs: number; githubRetryAttempts: number;
   /** How long the plugin's files must stay unchanged before an update counts as complete. */
   updateSettleMs: number;
 }
 export const DEFAULT_TIMINGS: Timings = {
   watchdogMs: 5 * 60_000, idleExitMs: 10 * 60_000, stopGraceMs: 5000, jobPollMs: 1000, jobBatchMs: 2000, stopKillMs: 3000, updateSettleMs: 3000,
+  githubPollMs: 2000, githubPollMaxMs: 30_000, githubCiNoChecksMs: 120_000, githubRetryMs: 1000, githubRetryMaxMs: 60_000, githubRetryAttempts: 5,
 };
 
 /** What every supervisor part needs. Created once in daemon.ts. */

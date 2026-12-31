@@ -637,7 +637,7 @@ export class Router {
         if (namedTarget !== null && namedTarget !== target)
             throw new WireError("NEEDS_CONFIRM", `${namedTarget} is not the merge target ${target ?? "(none)"}`, { title: `merge into ${target ?? "(none)"}?`, question: `Should the merge go into ${target ?? "(none)"}, not ${namedTarget}?`, words: message.body });
         const variants = wordingVariants(words).map((v) => normalizeText(v.replace(/\bd0*\d+\b/gi, " ")));
-        const matched = variants.some((v) => /^merge(?: (?:it|this|the branch))?(?: now)?(?: into \S+)?$/.test(v));
+        const matched = variants.some((v) => /^merge(?: (?:it|this|the (?:branch|pr)|pr))?(?: now)?(?: into \S+)?$/.test(v));
         if (!matched)
             throw new WireError("NEEDS_CONFIRM", `${message.id} does not plainly say to merge ${order.id}`, { title: `merge ${order.id}?`, question: `Should ${order.id} be merged?`, words: message.body });
         return message;
@@ -796,9 +796,9 @@ export class Router {
         if (byLabel)
             return byLabel;
         if (mergeOpt && leaveOpt && ![...variants].some((v) => /\b(no|not|don't|dont|never|stop|wait|later|cancel|hold|decline)\b/.test(v))) {
-            if ([...variants].some((v) => /^merge(?: (?:it|this|the branch))?(?: now)?(?: into \S+)?$/.test(v)))
+            if ([...variants].some((v) => /^merge(?: (?:it|this|the (?:branch|pr)|pr))?(?: now)?(?: into \S+)?$/.test(v)))
                 return mergeOpt;
-            if ([...variants].some((v) => /^(?:leave|keep)(?: (?:it|this|the branch))?$/.test(v)))
+            if ([...variants].some((v) => /^(?:leave|keep)(?: (?:it|this|the (?:branch|pr)|pr))?$/.test(v)))
                 return leaveOpt;
         }
         const more = options.find((o) => o.id === "more");
