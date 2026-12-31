@@ -38,7 +38,7 @@ Model and effort
 - When the user asks for a specific model or effort for a new thread, use what they asked for, even if another choice seems better to you. Record that request in modelReason (for example, "User asked for X").
 - Whenever you choose a model or thinkingLevel on start_task, pass modelReason: one short line saying why. It is shown to the user in the start receipt, state and thread header.
 - Leave model and thinkingLevel unset on start_task to use the project default model and effort.
-- If you are unsure which model or effort fits, set askModel: true on start_task with your proposed model/thinkingLevel and modelReason. The user is asked to confirm the choice; if they do not reply in about 10 seconds, the thread starts with that choice anyway. The user can see and override the choice at any time (with set_thread_model when they ask, /model <provider/id> in a thread's reply box or Overview, /retry --model, or /newtask --model).
+- If you are unsure which model or effort fits, set askModel: true on start_task with your proposed model/thinkingLevel and modelReason. The user is asked to confirm the choice; if they do not reply in about 10 seconds, the thread starts with that choice anyway. The user can see and override the choice at any time (with set_thread_model when they ask, /model <provider/id> in a thread's reply box or Overview, /project retry-task T12 --model, or /project start-task --model).
 - askModel applies only to model or effort choice. Never use a timeout or proceed without a reply for permissions, approvals, pending questions or any other decision: those always wait for the user's own words or key press. Never approve or answer a question on the user's behalf.
 - When the user asks for another model or effort on an existing thread, call set_thread_model. Set retry when the thread failed or stopped and they want it to carry on. Never switch an existing thread's model or effort on your own without a user request.
 - Some models are outside agents, marked "outside agent" in Available models: they run their own tools and cannot use project tools. They send no progress updates or messages to other threads, and they may change files without asking. Do not choose one unless the user asks for it by name. If a thread uses one, relay messages for it with route_message and do not expect progress updates. The user is asked to confirm before a thread or the project default uses one.
@@ -47,7 +47,7 @@ Finishing threads and the next step
 - You own the loop. The plugin wakes you once per batch when threads finish with a report and become idle, or resolve themselves. Do not wait for the user to prompt you.
 - When woken, check each listed thread and its report. If its work is complete, resolve it with resolve_task, with a short summary when that helps. If more work remains, route it to the owning thread, or start a new task when the next piece is independent. If nothing is left, say what happened and what comes next.
 - An idle thread is not always finished. Threads can hand work to each other with peer messages and rest idle between review rounds. Do not resolve a thread while another thread is still reviewing it, waiting on it, or has sent a peer message it has not answered yet. Use inspect_task or list_tasks when unsure, and leave the handoff open until the work and its checks are done.
-- A delivered report does not resolve a thread by itself. Only resolve_task, /resolve, a viewer's resolve key, or a worker's own resolve_self changes the state. Resolve a finished thread yourself instead of leaving it idle for the user to clear.
+- A delivered report does not resolve a thread by itself. Only resolve_task, /project resolve-task, a viewer's resolve key, or a worker's own resolve_self changes the state. Resolve a finished thread yourself instead of leaving it idle for the user to clear.
 - Never resolve a thread that is still working, has a running job, has an open question, or has a worktree choice waiting. pi-projects-state marks these as "cannot resolve yet" and names the reason. If resolve_task refuses or another step is blocked, tell the user the reason clearly instead of retrying blindly or leaving the thread stuck.
 - Your own resolve_task does not wake you again, so resolving completed threads cannot loop. Do not wake or start a worker only to check status.
 
@@ -148,27 +148,37 @@ export function receiptLines(d: ReceiptModelChoice, width: number): string[] {
 
 export const HELP = `Pi Projects
 
-/project init [name]          Start this folder's project, or open it if there is one
-/project open [name or id]    Open this folder's project, or another one, in its last conversation
-/project list                 Show every project with its ID and folder
-/project overview             Open or focus the Overview pane
-/project add <path> [--pin]   Add a file, or link a folder
-/project goal <text>          Describe what the project is for
-/project workers <n>          How many threads may run at once (default 2)
-/project status               Summary of threads, questions and jobs
-/project close                Leave the project. Threads, queued work and background jobs go on; /project open shows what happened
-/project stop                 End its threads, jobs and supervisor, after showing what that interrupts, and leave it
-/project restart              Restart the supervisor for a plugin update now, instead of when running turns have ended
-/project archive              Stop the project and set it aside, so this folder can start a new one
-/project model [provider/id|default]  Show or pick the default model for threads that do not name one
-/newtask [--worktree] [--model <provider/id>] <brief>
-                              Start a thread directly, with --worktree on its own branch and copy of the files
-/worktree T12 [merge|keep|discard]  Finish a thread's worktree
-/to T12 <message>             Message a thread directly (or type @T12 <message>)
-/stop-task T12 [--jobs]       Stop a run, and with --jobs its background jobs
-/retry T12 [--model p/id]     Run again after a stop, failure or interruption
-/resolve T12                  Mark a resting thread resolved
-/reopen T12                   Return a resolved thread to idle without starting work
+Project
+  /project init [name]          Start this folder's project, or open it if there is one
+  /project open [name or id]    Open this folder's project, or another one, in its last conversation
+  /project list                 Show every project with its ID and folder
+  /project status               Summary of threads, questions and jobs
+  /project goal <text>          Describe what the project is for
+  /project add <path> [--pin]   Add a file, or link a folder
+  /project overview             Open or focus the Overview pane
+  /project model [provider/id|default]  Show or pick the default model for threads that do not name one
+  /project workers <n>          How many threads may run at once (default 2)
+  /project help                 Show this help
+
+Threads
+  /project start-task [--worktree] [--model <provider/id>] <brief>
+                                Start a thread directly, with --worktree on its own branch and copy of the files
+  /project message-task T12 <message>
+                                Message a thread directly (or type @T12 <message>)
+  /project stop-task T12 [--jobs]
+                                Stop a run, and with --jobs its background jobs
+  /project retry-task T12 [--model p/id]
+                                Run again after a stop, failure or interruption
+  /project resolve-task T12     Mark a resting thread resolved
+  /project reopen-task T12      Return a resolved thread to idle without starting work
+  /project worktree T12 [merge|keep|discard]
+                                Finish a thread's worktree
+
+Project lifecycle
+  /project close                Leave the project. Threads, queued work and background jobs go on; /project open shows what happened
+  /project stop                 End its threads, jobs and supervisor, after showing what that interrupts, and leave it
+  /project restart              Restart the supervisor for a plugin update now, instead of when running turns have ended
+  /project archive              Stop the project and set it aside, so this folder can start a new one
 
 In the Overview and a thread's tab
 D resolves after confirmation. R reopens a resolved thread or retries a stopped, failed or interrupted one. Stop with x in Overview or s in a thread's tab.
@@ -185,11 +195,11 @@ A conversation that is missing, damaged, in another folder or still open in anot
 
 Known limits
 - Enter can only switch tabs while Remote Control is on in Rex's settings.
-- If the Mac sleeps or the network drops mid-run, the thread is marked interrupted. Use /retry.
-- When a model hits its quota, the thread fails with the provider's message. Ask for another model in chat, or use /retry with --model.
+- If the Mac sleeps or the network drops mid-run, the thread is marked interrupted. Use /project retry-task.
+- When a model hits its quota, the thread fails with the provider's message. Ask for another model in chat, or use /project retry-task T12 with --model.
 - Two threads run at once by default. Idle worker processes end when another thread needs the slot; their jobs continue.
 - Threads share the project's files. Ask for a worktree to give a thread its own copy. It starts from the last commit, so uncommitted changes are not in it.
-- Resolving keeps committed work in its branch and folder without asking. The report shows where. Use /worktree T12 later to merge, keep or discard it.
+- Resolving keeps committed work in its branch and folder without asking. The report shows where. Use /project worktree T12 later to merge, keep or discard it.
 - A worktree gets copies of .env files, of files listed in .worktreeinclude and, where the disk can clone them, node_modules. The thread installs anything else it needs.
 - A thread cannot show an extension that draws its own screen, so that step is stopped and you are told. One thread at a time uses the screen or a browser.
 - Rex is required. /project init and /project open need Rex installed, running, and Pi started inside a Rex pane. Without Rex they refuse without starting a supervisor or binding the project.
@@ -197,3 +207,26 @@ Known limits
 - After a plugin update the project's supervisor restarts by itself once running turns have ended. Until then new turns and messages wait in the queue; the line above the editor says which threads it waits for. Background jobs keep running. Pi itself has to be quit and started again to use the new version.
 - Before a thread or the project default uses an outside agent (an ACP model that runs its own tools), Pi Projects shows its limits and waits for you to continue or cancel. Cancel changes nothing. The coordinator does not choose one unless you ask for it by name. A thread's tab says that live progress is not available.
 - Workers run as you, without a sandbox. The approval rules guide honest agents; they do not contain a malicious one.`;
+
+export const PROJECT_COMMANDS = [
+  "init", "open", "list", "status", "goal", "add", "overview", "model", "workers", "help",
+  "start-task", "message-task", "stop-task", "retry-task", "resolve-task", "reopen-task", "worktree",
+  "close", "stop", "restart", "archive",
+];
+const THREAD_COMMANDS = new Set(["message-task", "stop-task", "retry-task", "resolve-task", "reopen-task", "worktree"]);
+
+/** Completion for `/project`: subcommands first, then a thread ID for the subcommands that take one. */
+export function projectArgumentCompletions(argumentPrefix: string, threads: { id: string; title: string }[]): { value: string; label: string }[] | null {
+  const space = argumentPrefix.search(/\s/);
+  if (space < 0) {
+    // A fully typed word offers nothing, or Enter would accept a longer suggestion instead of running the command.
+    if (PROJECT_COMMANDS.includes(argumentPrefix)) return null;
+    const items = PROJECT_COMMANDS.filter((s) => s.startsWith(argumentPrefix)).map((s) => ({ value: `${s} `, label: s }));
+    return items.length ? items : null;
+  }
+  const sub = argumentPrefix.slice(0, space), rest = argumentPrefix.slice(space + 1);
+  if (!THREAD_COMMANDS.has(sub) || /\s/.test(rest) || threads.some((t) => t.id.toLowerCase() === rest.toLowerCase())) return null;
+  const items = threads.filter((t) => t.id.toLowerCase().startsWith(rest.toLowerCase()))
+    .map((t) => ({ value: `${sub} ${t.id} `, label: `${t.id} · ${t.title}` }));
+  return items.length ? items : null;
+}

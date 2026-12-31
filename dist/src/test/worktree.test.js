@@ -77,7 +77,7 @@ describe("worktrees", { concurrency: 5 }, () => {
             git(folder, "switch", "pi-t01-review");
             const result = await resolve();
             assert.equal(result.state, "resolved");
-            assert.match(result.retained, /\/worktree T01/);
+            assert.match(result.retained, /\/project worktree T01/);
             await w.state(child, "idle");
             assert.equal((await resolve()).state, "resolved");
             await w.client.request("resolve_task", { threadId: id, resolved: false });
@@ -384,7 +384,7 @@ describe("worktrees", { concurrency: 5 }, () => {
             await host.say("worktree please, again: worktree please");
             assert.equal(git(w.workspace, "ls-files"), "a.txt");
             await w.state("T01", "resolved");
-            await until("retention report", async () => (await host.entries("pi-projects-report")).some((e) => e.data.kind === "resolved" && /Kept pi-t01-change-a.*\/worktree T01/.test(e.data.body)));
+            await until("retention report", async () => (await host.entries("pi-projects-report")).some((e) => e.data.kind === "resolved" && /Kept pi-t01-change-a.*\/project worktree T01/.test(e.data.body)));
             assert.equal(read((await view(w, "T01")).path, ".env"), "KEY=1\n");
             put(path.join(w.workspace, "new.txt"), "x");
             yes = false;
@@ -392,7 +392,7 @@ describe("worktrees", { concurrency: 5 }, () => {
             assert.match(host.dialogs.at(-1).message, /will not contain these uncommitted changes:\n\nnew\.txt/);
             assert.equal((await w.snapshot()).threads.length, 1);
             yes = true;
-            await host.send("/worktree T01 merge");
+            await host.send("/project worktree T01 merge");
             await until("explicit merge", async () => (await view(w, "T01")).status === "merged");
             assert.equal(read(w.workspace, "a.txt"), "two\n");
             await until("the report", async () => (await host.entries("pi-projects-report")).some((e) => e.data.kind === "resolved" && /Merged into main/.test(e.data.body)));

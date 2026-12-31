@@ -39,6 +39,18 @@ export async function killGroup(pid: number, graceMs = 3000): Promise<void> {
   try { process.kill(-pid, "SIGKILL"); } catch {}
 }
 
+/** Stops one process if it is still the same one, starting with SIGTERM and escalating to SIGKILL. */
+export async function killProcess(pid: number, startedAt: string | null, graceMs = 1000): Promise<void> {
+  if (!sameProcess(pid, startedAt)) return;
+  try { process.kill(pid, "SIGTERM"); } catch { return; }
+  const deadline = Date.now() + graceMs;
+  while (Date.now() < deadline) {
+    if (!sameProcess(pid, startedAt)) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  if (sameProcess(pid, startedAt)) try { process.kill(pid, "SIGKILL"); } catch {}
+}
+
 export class Logger {
   constructor(private readonly file: string) {}
   write(message: string): void {

@@ -10,19 +10,22 @@ export class RexReconciler {
     command;
     log;
     saved;
+    onEvents;
     views = new Map();
     opening = new Map();
     stopEvents;
+    eventPid;
     rex;
     block;
     /** Bumped when panes are closed, so an open that was already in flight closes what it made. */
     epoch = 0;
     /** Pane ids that belonged to an older epoch; a late viewer hello for one must not become the scope's pane again. */
     staleBlocks = new Set();
-    constructor(command, log, saved) {
+    constructor(command, log, saved, onEvents) {
         this.command = command;
         this.log = log;
         this.saved = saved;
+        this.onEvents = onEvents;
         for (const [scope, view] of Object.entries(saved?.load() ?? {}))
             this.views.set(scope, { ...view, attached: false, seenAt: Date.now() });
     }
@@ -31,16 +34,27 @@ export class RexReconciler {
         this.save(); }
     save() { this.saved?.save(Object.fromEntries([...this.views].map(([scope, { blockId, windowId }]) => [scope, { blockId, windowId }]))); }
     get available() { return !!this.rex && !!this.block; }
+    stopListening() {
+        const stop = this.stopEvents;
+        this.stopEvents = undefined;
+        if (!stop)
+            return;
+        const pid = this.eventPid;
+        this.eventPid = undefined;
+        if (pid !== undefined)
+            this.onEvents?.(null);
+        stop();
+    }
     /** The coordinator can move to another pane or reopen, so its latest hello always wins. */
     setCoordinator(bin, block) {
         if (!bin || !block) {
-            this.stopEvents?.();
-            this.stopEvents = this.rex = this.block = undefined;
+            this.stopListening();
+            this.rex = this.block = undefined;
             return;
         }
         if (this.block === block && this.rex?.bin === bin)
             return;
-        this.stopEvents?.();
+        this.stopListening();
         this.rex = new RexAdapter(bin);
         this.block = block;
         // The user may have started Pi in a pane that Rex restored as a shell.
@@ -54,6 +68,14 @@ export class RexReconciler {
             for (const [scope, view] of this.views)
                 if (!view.attached && ids.includes(view.blockId))
                     this.forget(scope);
+        }, {
+            started: (proc) => { this.eventPid = proc.pid; this.onEvents?.(proc); },
+            ended: (proc) => {
+                if (this.eventPid !== proc.pid)
+                    return;
+                this.eventPid = undefined;
+                this.onEvents?.(null);
+            },
         });
     }
     attached(scope, blockId) {
@@ -276,7 +298,7 @@ export class RexReconciler {
             if (closing.has(view.blockId) && this.views.get(scope) === view)
                 this.forget(scope);
     }
-    dispose() { this.stopEvents?.(); }
+    dispose() { this.stopListening(); }
 }
 const commandOf = (pid) => { try {
     return execFileSync("ps", ["-ww", "-o", "command=", "-p", String(pid)], { encoding: "utf8" });

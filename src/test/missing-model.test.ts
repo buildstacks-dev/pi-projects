@@ -20,9 +20,9 @@ test("a project whose models are gone still opens, says so, and goes back to a P
     const inherits = await w.start("Default model");
     await w.state(inherits, "failed");
     const error = (await w.thread(inherits)).thread.lastError!;
-    assert.match(error, /Model gone\/large is not available.*\/retry T02 --model <provider\/id>, or \/project model <provider\/id>/s);
+    assert.match(error, /Model gone\/large is not available.*\/project retry-task T02 --model <provider\/id>, or \/project model <provider\/id>/s);
     const ownError = (await w.thread(own)).thread.lastError!;
-    assert.match(ownError, /Model gone\/large is not available.*\/retry T01 --model <provider\/id>/s);
+    assert.match(ownError, /Model gone\/large is not available.*\/project retry-task T01 --model <provider\/id>/s);
     assert.doesNotMatch(ownError, /\/project model/, "the default does not matter to a thread with its own model");
     assert.ok(w.asks.every((a) => a.thread === "coordinator"), "no worker prompt goes to a fallback model");
 
@@ -32,9 +32,9 @@ test("a project whose models are gone still opens, says so, and goes back to a P
     assert.match(host.notices.at(-1)!, /use gone\/large/);
     await host.send("/project model fake/other");
     assert.match(host.notices.at(-1)!, /now use fake\/other/);
-    await host.send(`/retry ${inherits}`);
+    await host.send(`/project retry-task ${inherits}`);
     await w.state(inherits, "idle");
-    await host.send(`/retry ${own} --model fake/script`);
+    await host.send(`/project retry-task ${own} --model fake/script`);
     await w.state(own, "idle");
     for (const [id, title, model] of [[own, "Own model", "script"], [inherits, "Default model", "other"]] as const) {
       const first = w.asks.find((a) => a.thread === id)!;

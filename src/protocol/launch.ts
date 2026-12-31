@@ -11,7 +11,7 @@ export interface LaunchOptions {
   /** Extra environment for the supervisor. */
   env?: Record<string, string>;
 }
-export interface LockRecord { pid: number; version: string; protocol: number; socketPath: string }
+export interface LockRecord { pid: number; pidStartedAt?: string; version: string; protocol: number; socketPath: string }
 
 export function readLock(projectsRoot: string, projectId: string): LockRecord | undefined {
   try { return JSON.parse(readFileSync(projectPaths(projectsRoot, projectId).lock, "utf8")); } catch { return undefined; }

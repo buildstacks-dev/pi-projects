@@ -507,7 +507,7 @@ describe("project updates in Pi", { concurrency: 4 }, () => {
                 await w.start("OLD THREAD");
                 await until("the wake", () => mine(w).some((a) => a.last.includes("[T01 · OLD THREAD] finished with a report")));
                 await sleep(300);
-                await host.send("/resolve T01");
+                await host.send("/project resolve-task T01");
                 await until("the card", async () => (await host.entries("pi-projects-report")).length === 2);
                 await host.send("/project archive");
                 if (model === "native") {
@@ -543,12 +543,12 @@ describe("project updates in Pi", { concurrency: 4 }, () => {
             await keepsWarming("a wake turn (control)");
             const turns = mine(w).length;
             await w.start("Endless");
-            await host.send("/to T02 hello");
+            await host.send("/project message-task T02 hello");
             await until("a card", async () => (await host.entries("pi-projects-receipt")).length === 1);
             await keepsWarming("a display-only card");
             await w.client.request("update_memory", { slug: "one", title: "Note one", content: "x" });
             await keepsWarming("a project update");
-            await host.send("/resolve T01");
+            await host.send("/project resolve-task T01");
             await w.state("T01", "resolved");
             await keepsWarming("a resolve notice");
             assert.equal(mine(w).length, turns, "no turn was needed");
@@ -707,14 +707,14 @@ describe("retiring notes", () => {
         try {
             await host.send("/project open Test");
             await host.say("baseline");
-            await host.send("/newtask FirstTask");
+            await host.send("/project start-task FirstTask");
             await until("the first failure", () => failures("FirstTask") === 1);
             await sleep(300);
             await host.send("/project archive");
             await host.send("/project init Second");
             await host.say("baseline");
             writeFileSync(flag, "");
-            await host.send("/newtask SecondTask");
+            await host.send("/project start-task SecondTask");
             await until("the second card", async () => (await cards()).length === 2);
             const [one, two] = await cards();
             assert.equal(one.trigger, two.trigger, "the case under test: equal numbers");

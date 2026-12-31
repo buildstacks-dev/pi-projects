@@ -207,13 +207,13 @@ export class WorkerRunner {
       const projectDefault: string | null = this.store.projectRow().default_model;
       const model: string | null = thread.model ?? projectDefault ?? this.piDefaultModel(thread.cwd, w.settingsTrusted);
       if (!model && !thread.model && !projectDefault) {
-        throw new Error(`Pi's default model could not be determined for ${w.threadId}: Pi settings name no default model and this thread has no saved default. Set defaultProvider and defaultModel in Pi settings, or use /retry ${w.threadId} --model <provider/id>, or /project model <provider/id> and /retry ${w.threadId}.`);
+        throw new Error(`Pi's default model could not be determined for ${w.threadId}: Pi settings name no default model and this thread has no saved default. Set defaultProvider and defaultModel in Pi settings, or use /project retry-task ${w.threadId} --model <provider/id>, or /project model <provider/id> and /project retry-task ${w.threadId}.`);
       }
       if (model && model !== w.model) {
         const slash = model.indexOf("/");
         const selected = await w.proc.send({ type: "set_model", provider: model.slice(0, slash), modelId: model.slice(slash + 1) }).catch((error: Error) => {
           if (w.proc.exited) throw error;
-          throw new Error(`Model ${model} is not available (${error.message}). Use /retry ${w.threadId} --model <provider/id>${thread.model ? "" : ", or /project model <provider/id> to change the project's default"}.`);
+          throw new Error(`Model ${model} is not available (${error.message}). Use /project retry-task ${w.threadId} --model <provider/id>${thread.model ? "" : ", or /project model <provider/id> to change the project's default"}.`);
         });
         this.learnModel(selected);
         w.model = model;

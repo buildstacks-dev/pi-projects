@@ -12,9 +12,39 @@ import { WireClient } from "../protocol/client.js";
 import { connectSupervisor, type LaunchOptions, readLock } from "../protocol/launch.js";
 import type { DurableEvent, Snapshot, ThreadDetail } from "../protocol/wire.js";
 import { RpcWorkerProcess } from "../supervisor/rpc-process.js";
+import { pidStartedAt, sameProcess } from "../supervisor/util.js";
 
 export const PI_BIN = resolvePiBin(path.join(homedir(), ".pi", "agent"));
 export const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Processes this test run started, with their start times so a recycled PID is never touched. */
+const started = new Map<number, string>();
+export function trackProcess(pid: number | undefined, startedAt = pid ? pidStartedAt(pid) : null): void {
+  if (pid && startedAt) started.set(pid, startedAt);
+}
+export function untrackProcess(pid: number | undefined): void { if (pid) started.delete(pid); }
+function killGroups(signal: NodeJS.Signals): void {
+  for (const [pid, startedAt] of [...started]) {
+    if (!sameProcess(pid, startedAt)) { started.delete(pid); continue; }
+    try { process.kill(-pid, signal); } catch { try { if (sameProcess(pid, startedAt)) process.kill(pid, signal); } catch {} }
+  }
+}
+function killGroupNow(pid: number, startedAt: string | null, signal: NodeJS.Signals = "SIGKILL"): void {
+  if (!sameProcess(pid, startedAt)) return;
+  try { process.kill(-pid, signal); } catch { try { if (sameProcess(pid, startedAt)) process.kill(pid, signal); } catch {} }
+}
+function installSignalCleanup(): void {
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    const handler = () => {
+      killGroups("SIGKILL");
+      process.removeListener(signal, handler);
+      process.kill(process.pid, signal);
+    };
+    process.on(signal, handler);
+  }
+  process.on("exit", () => killGroups("SIGKILL"));
+}
+installSignalCleanup();
 
 export async function until<T>(what: string, check: () => T | Promise<T>, timeoutMs = 20_000): Promise<NonNullable<T>> {
   const deadline = Date.now() + timeoutMs;
@@ -110,7 +140,7 @@ export interface World {
   close(): Promise<void>;
 }
 
-export interface WorldOptions { /** Run a copy of the plugin, which the test may change; or the dist folder of another version. */ plugin?: boolean | string; timings?: Record<string, number>; supervisorEnv?: Record<string, string>; deep?: boolean; trusted?: boolean; /** Default model: script, other, or native, which takes system messages mid-conversation. */ model?: string; settings?: Record<string, unknown>; modelFields?: Record<string, unknown>; setup?: (w: { workspace: string; agentDir: string; projectDir: string }) => void }
+export interface WorldOptions { /** Run a copy of the plugin, which the test may change; or the dist folder of another version. */ plugin?: boolean | string; timings?: Record<string, number>; supervisorEnv?: Record<string, string>; deep?: boolean; trusted?: boolean; /** Default model: script, other, or native, which takes system messages mid-conversation. */ model?: string; settings?: Record<string, unknown>; modelFields?: Record<string, unknown>; setup?: (w: { workspace: string; agentDir: string; projectDir: string }) => void; /** How long close() waits for a supervisor to stop before SIGKILL. */ closeWaitMs?: number }
 
 /** A real supervisor, real Pi workers and a scripted model, all inside one temporary folder. */
 export async function world(respond: (ask: Ask) => Say | Promise<Say>, options: WorldOptions = {}): Promise<World> {
@@ -152,6 +182,8 @@ export async function world(respond: (ask: Ask) => Say | Promise<Say>, options: 
     async reconnect(extra = {}) {
       self.client?.close();
       const client = await connect(launch);
+      const lock = readLock(projectsRoot, projectId);
+      if (lock) trackProcess(lock.pid, lock.pidStartedAt ?? pidStartedAt(lock.pid));
       client.onEvent = (event) => events.push(event);
       await client.hello({ role: "coordinator", projectId, projectTrusted: options.trusted ?? false, ...extra });
       return self.client = client;
@@ -172,24 +204,44 @@ export async function world(respond: (ask: Ask) => Say | Promise<Say>, options: 
     supervisorPid: () => readLock(projectsRoot, projectId)?.pid ?? 0,
     store(fn) { const store = new Store(paths.db, projectId); try { return fn(store); } finally { store.close(); } },
     async close() {
-      try { if (self.client.closed && self.supervisorPid()) await self.reconnect(); await self.client.request("shutdown", { stopJobs: true }); } catch {}
-      self.client.close();
-      const pid = self.supervisorPid();
-      await until("supervisor exit", () => !readLock(projectsRoot, projectId), 8000).catch(() => { if (pid) try { process.kill(pid, "SIGKILL"); } catch {} });
+      const waitMs = options.closeWaitMs ?? 8000;
+      try {
+        if (self.client.closed && self.supervisorPid()) await self.reconnect();
+        const lock = readLock(projectsRoot, projectId);
+        if (lock) trackProcess(lock.pid, lock.pidStartedAt ?? pidStartedAt(lock.pid));
+        const pid = lock?.pid, startedAt = pid ? lock?.pidStartedAt ?? pidStartedAt(pid) : null;
+        try { await self.client.request("shutdown", { stopJobs: true }); } catch {}
+        self.client.close();
+        await until("supervisor exit", () => !readLock(projectsRoot, projectId), waitMs).catch(() => killGroupNow(pid ?? 0, startedAt));
+        if (pid) untrackProcess(pid);
+      } catch {
+        self.client?.close();
+        const lock = readLock(projectsRoot, projectId);
+        const pid = lock?.pid, startedAt = pid ? lock?.pidStartedAt ?? pidStartedAt(pid) : null;
+        await until("supervisor exit", () => !readLock(projectsRoot, projectId), waitMs).catch(() => killGroupNow(pid ?? 0, startedAt));
+        if (pid) untrackProcess(pid);
+      }
       model.close();
       // Projects the test made itself. Closing a project leaves its supervisor running.
       // Never walk the whole world: Rex can remove its lock directory during traversal.
-      const others: number[] = [];
+      const others: { pid: number; startedAt: string | null }[] = [];
       for (const root of self.projectRoots) {
         if (!existsSync(root)) continue;
         for (const entry of readdirSync(root, { withFileTypes: true })) {
           if (!entry.isDirectory() || !entry.name.startsWith("P-")) continue;
           const lock = readLock(root, entry.name);
-          if (lock) others.push(lock.pid);
+          if (lock) others.push({ pid: lock.pid, startedAt: lock.pidStartedAt ?? pidStartedAt(lock.pid) });
         }
       }
-      for (const other of others) try { process.kill(other, "SIGTERM"); } catch {}
-      await until("the other supervisors to exit", () => !others.some(alive), 8000).catch(() => {});
+      for (const other of others) if (sameProcess(other.pid, other.startedAt)) try { process.kill(other.pid, "SIGTERM"); } catch {}
+      await until("the other supervisors to exit", () => !others.some((other) => sameProcess(other.pid, other.startedAt)), waitMs).catch(() => {});
+      for (const other of others) {
+        if (!sameProcess(other.pid, other.startedAt)) continue;
+        killGroupNow(other.pid, other.startedAt, "SIGKILL");
+        untrackProcess(other.pid);
+      }
+      if (others.some((other) => sameProcess(other.pid, other.startedAt)))
+        await until("the killed secondary supervisors to exit", () => !others.some((other) => sameProcess(other.pid, other.startedAt)), 1000).catch(() => {});
       // Processes the test started may still be writing their last files on a slow machine.
       for (let tries = 1; ; tries++) {
         try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); break; } catch (error) { if (tries === 10) throw error; await sleep(500); }
@@ -210,7 +262,16 @@ const release = () => { try { fs.rmdirSync(lock); } catch {} };
 const writeState = (s) => { const tmp = file + "." + process.pid + ".tmp"; fs.writeFileSync(tmp, JSON.stringify(s)); fs.renameSync(tmp, file); };
 if (a[0] === "whoami") out({ ok: true });
 else if (a[0] === "version") out({ api_revision: 31 });
-else if (a[0] === "events") setInterval(() => {}, 1000);
+else if (a[0] === "events") {
+  if (process.env.FAKE_REX_STUBBORN_EVENTS) { process.stdin.resume(); setInterval(() => {}, 1000); }
+  else {
+    const parent = process.ppid;
+    process.stdin.resume();
+    process.stdin.on("end", () => process.exit(0));
+    process.stdin.on("error", () => process.exit(0));
+    setInterval(() => { if (process.ppid !== parent || process.ppid === 1) process.exit(0); }, 250);
+  }
+}
 else {
   let code = 0;
   acquire();
@@ -284,6 +345,8 @@ export async function coordinator(w: World, options: { answer?: (request: any) =
     const reply = options.answer?.(event) ?? (event.method === "confirm" ? true : event.options?.includes("Yes") ? "Yes" : undefined);
     pi.write({ type: "extension_ui_response", id: event.id, ...(reply === undefined ? { cancelled: true } : typeof reply === "boolean" ? { confirmed: reply } : { value: reply }) });
   });
+  trackProcess(pi.pid, pi.startedAt);
+  pi.exit.then(() => untrackProcess(pi.pid));
   const state = await pi.send({ type: "get_state" });
   const host: Host = {
     pi, events, notices, dialogs, sessionFile: state.sessionFile,
@@ -295,7 +358,7 @@ export async function coordinator(w: World, options: { answer?: (request: any) =
     },
     // Pi writes the session file only after the first model answer, so ask Pi itself.
     async entries(customType) { return (await pi.send({ type: "get_entries" })).entries.filter((e: any) => e.customType === customType); },
-    close: () => pi.kill(),
+    close: async () => { try { await pi.kill(); } finally { untrackProcess(pi.pid); } },
   };
   return host;
 }

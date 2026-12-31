@@ -122,14 +122,14 @@ test("user resolve and reopen notices reach the coordinator on its next turn wit
   const turns = () => w.asks.filter((a) => a.thread === "coordinator").length;
   try {
     await host.send("/project open");
-    await host.send("/newtask Resting");
+    await host.send("/project start-task Resting");
     await w.state("T01", "idle");
     const before = turns();
-    await host.send("/resolve T01");
+    await host.send("/project resolve-task T01");
     await w.state("T01", "resolved");
     await sleep(500);
     assert.equal(turns(), before, "a user resolve does not wake the coordinator");
-    await host.send("/reopen T01");
+    await host.send("/project reopen-task T01");
     await w.state("T01", "idle");
     await sleep(500);
     assert.equal(turns(), before, "a user reopen does not wake the coordinator");
@@ -168,7 +168,7 @@ test("finished and self-resolved threads wake the coordinator once per batch", a
     await host.send("/project open Test");
     await host.send("/project workers 3");
     const before = turns();
-    for (const name of ["Report one", "Report two", "Self resolve"]) await host.send(`/newtask ${name}`);
+    for (const name of ["Report one", "Report two", "Self resolve"]) await host.send(`/project start-task ${name}`);
     await until("the three result cards", async () => (await host.entries("pi-projects-report")).length === 3);
     await until("the batched wake turn", () => turns() > before);
     await sleep(1800);
@@ -183,7 +183,7 @@ test("finished and self-resolved threads wake the coordinator once per batch", a
 
     // One self-resolve on its own wakes the coordinator too, without needing a batched pair.
     const afterBatch = turns();
-    await host.send("/newtask Resolve later");
+    await host.send("/project start-task Resolve later");
     await until("the single-resolve wake turn", () => turns() > afterBatch, 15_000);
     const single = w.asks.filter((a) => a.thread === "coordinator").at(-1)!;
     assert.match(single.all, /\[T04 · Resolve later\] resolved itself: Checked and resolved/);
@@ -202,7 +202,7 @@ test("a finished wake is dropped if the thread is resolved or starts another run
   const turns = () => w.asks.filter((a) => a.thread === "coordinator").length;
   try {
     await host.send("/project open Test");
-    await host.send("/newtask Resolve me");
+    await host.send("/project start-task Resolve me");
     await w.state("T01", "idle");
     await until("the first report", async () => (await host.entries("pi-projects-report")).length === 1);
     await w.client.request("resolve_task", { threadId: "T01", resolved: true });
@@ -211,7 +211,7 @@ test("a finished wake is dropped if the thread is resolved or starts another run
     assert.equal(turns(), 0, "resolving before the timer fires cancels the stale wake");
     assert.equal((await w.snapshot()).pendingWakes.length, 0);
 
-    await host.send("/newtask Run again");
+    await host.send("/project start-task Run again");
     await w.state("T02", "idle");
     await until("the second thread report", async () => (await host.entries("pi-projects-report")).length === 2);
     await host.send("@T02 next round");
@@ -240,7 +240,7 @@ test("a report delivered before a delayed finish still wakes after a reconnect",
     await host.send("/project open Test");
     await host.say("Ready?");
     const before = turns();
-    await host.send("/newtask Long report");
+    await host.send("/project start-task Long report");
     await until("the report card", async () => (await host.entries("pi-projects-report")).length === 1);
     await sleep(450); // the report event is acked (200ms) while the final answer is still pending
     assert.equal((await w.thread("T01")).thread.state, "running");
@@ -271,7 +271,7 @@ test("a wake and self-resolve card survive a reload shortly after the thread fin
   try {
     await host.send("/project open Test");
     await host.say("Ready?");
-    await host.send("/newtask Report task");
+    await host.send("/project start-task Report task");
     await until("the report card", async () => (await host.entries("pi-projects-report")).length === 1);
     await w.state("T01", "idle");
     await sleep(420); // idle event is acked (200ms), while the 1.5s wake timer is still pending
@@ -286,7 +286,7 @@ test("a wake and self-resolve card survive a reload shortly after the thread fin
     await sleep(1800);
     assert.equal(turns(), 2, "no duplicate wake after reload");
 
-    await host.send("/newtask Self resolve");
+    await host.send("/project start-task Self resolve");
     await until("the self-resolve card", async () => (await host.entries("pi-projects-report")).some((e) => e.data.kind === "resolved"));
     await w.state("T02", "resolved");
     await sleep(420); // resolved event is acked, while its wake is still pending
@@ -310,7 +310,7 @@ test("a wake timer that expires while disconnected is rescheduled on reconnect",
   const turns = () => w.asks.filter((a) => a.thread === "coordinator").length;
   try {
     await host.send("/project open Test");
-    await host.send("/newtask Wait for reconnect");
+    await host.send("/project start-task Wait for reconnect");
     await w.state("T01", "idle");
     await until("the report card", async () => (await host.entries("pi-projects-report")).length === 1);
     await sleep(1280);
@@ -338,7 +338,7 @@ test("a relative data folder works, and a supervisor that cannot start says why"
   try {
     await host.send("/project init Relative");
     assert.match(host.notices.join("\n"), /Project Relative is open/);
-    await host.send("/newtask Say hi");
+    await host.send("/project start-task Say hi");
     await until("the report", async () => (await host.entries("pi-projects-report")).length === 1);
     const projects = readdirSync(path.join(w.workspace, "try-here")).filter((n) => n.startsWith("P-"));
     assert.equal(projects.length, 1);
@@ -390,7 +390,7 @@ test("a folder has one project, which can be archived and brought back", async (
     const holder = rows()[0]!.active_coordinator_pid === a.pi.pid ? a : b, other = holder === a ? b : a;
     await other.close();
 
-    await holder.send("/newtask Say hi");
+    await holder.send("/project start-task Say hi");
     await until("the report", async () => (await holder.entries("pi-projects-report")).length === 1);
     await holder.send("/project close");
     await holder.send("/project init Again");
@@ -463,7 +463,7 @@ test("opening another folder's project moves Pi there, and back to where it was"
     assert.ok(!moved.ask.all.includes("Rules of one"));
     assert.match(moved.ask.all, /where are you\?\n\[M\d+/, "the new conversation holds the project");
     assert.equal(row("One").active_coordinator_pid, null, "the first project is free again");
-    await host.send("/newtask Say hi");
+    await host.send("/project start-task Say hi");
     await until("the report", async () => (await host.entries("pi-projects-report")).length === 1);
 
     await host.send("/project open One");
@@ -560,7 +560,7 @@ test("the coordinator changes a thread's model when the user asks in chat", asyn
   const host = await coordinator(w);
   try {
     await host.send("/project open Test");
-    await host.send("/newtask Say hi");
+    await host.send("/project start-task Say hi");
     await w.state("T01", "idle");
     await host.say("switch T01 to the wrong one");
     assert.match(w.asks.at(-1)!.last, /fake\/nope is not available/);
@@ -602,22 +602,22 @@ test("a correction typed while the coordinator works is tagged and routed; direc
     await host.send("@T01 straight to you");
     await until("the direct message", () => w.asks.some((a) => a.thread === "T01" && a.last.includes("straight to you")));
     await w.state("T01", "idle");
-    await host.send("/resolve T01");
+    await host.send("/project resolve-task T01");
     await w.state("T01", "resolved");
-    await host.send("/reopen T01");
+    await host.send("/project reopen-task T01");
     await w.state("T01", "idle");
     await until("both user notices", async () => {
       const reports = await host.entries("pi-projects-report");
       return reports.some((e) => /The user resolved T01/.test(e.data.body)) && reports.some((e) => /The user reopened T01/.test(e.data.body));
     });
     assert.deepEqual(w.events.filter((e) => ["thread_resolved", "thread_reopened"].includes(e.type)).map((e) => e.payload.by), ["user", "user"]);
-    await host.send("/resolve T01");
-    await host.send("/to T01 one more thing");
+    await host.send("/project resolve-task T01");
+    await host.send("/project message-task T01 one more thing");
     assert.match(host.dialogs.at(-1).title, /Reopen T01\?/);
     await until("the reopened thread", () => w.asks.some((a) => a.thread === "T01" && a.last.includes("one more thing")));
     assert.equal(w.events.filter((e) => e.type === "thread_reopened" && e.payload.by === "user").length, 2);
     assert.equal(w.asks.filter((a) => a.thread === "coordinator").length, before, "state notices and direct messages must not wake the coordinator");
-    await host.send("/to T09 hello");
+    await host.send("/project message-task T09 hello");
     assert.match(host.notices.at(-1)!, /No thread T09|T09/);
   } finally { await host.close(); await w.close(); }
 });
@@ -642,7 +642,7 @@ test("one reply answers several questions, once each, and only the user's words 
   try {
     await host.send("/project open");
     await host.send("/project workers 3");
-    for (const name of ["alpha", "beta", "gamma"]) { await host.send(`/newtask Task ${name}`); await until(name, async () => (await w.snapshot()).decisions.some((d) => d.question.includes(`T0${["alpha", "beta", "gamma"].indexOf(name) + 1}`))); }
+    for (const name of ["alpha", "beta", "gamma"]) { await host.send(`/project start-task Task ${name}`); await until(name, async () => (await w.snapshot()).decisions.some((d) => d.question.includes(`T0${["alpha", "beta", "gamma"].indexOf(name) + 1}`))); }
     await until("three cards", async () => (await host.entries("pi-projects-report")).length === 3);
     const decisionCard = (await host.entries("pi-projects-report")).find((e) => e.data.threadId === "T01")!;
     assert.deepEqual([decisionCard.data.kind, decisionCard.data.decisionId, decisionCard.data.body], ["decision", "DEC001", "Ship T01?"]);
@@ -674,7 +674,7 @@ test("a bare yes in project chat answers the only pending question without a con
   const host = await coordinator(w);
   try {
     await host.send("/project open");
-    await host.send("/newtask Ship it");
+    await host.send("/project start-task Ship it");
     await w.state("T01", "waiting_user");
     assert.equal((await w.snapshot()).decisions[0]!.question, "Ship T01?");
     await host.say("yes");
@@ -699,7 +699,7 @@ test("the coordinator cannot approve a command with an unrelated message", async
   const host = await coordinator(w, { answer: () => answer });
   try {
     await host.send("/project open");
-    await host.send("/newtask Gate");
+    await host.send("/project start-task Gate");
     await w.state("T01", "waiting_user");
     await host.say("what is the weather like?");
     assert.match(host.dialogs.at(-1).title, /^T01: approve\?/);
@@ -732,7 +732,7 @@ test("quitting closes project panes but keeps the supervisor; reload keeps the p
     viewers.push(overview);
     overview.onEphemeral = (frame) => { if (frame.type === "project_closed") closedFrames.push(`overview:${frame.type}`); };
     await overview.hello({ role: "viewer", projectId: w.projectId, scope: "overview", rexBlock: "new1" });
-    await host.send("/newtask Stay open");
+    await host.send("/project start-task Stay open");
     await w.client.request("open_rex_view", { scope: "T01" });
     await until("the thread tab", () => read().opened.length === 2);
     const tab = await WireClient.connect(lock.socketPath, 1000);
@@ -820,7 +820,7 @@ test("reloading leaves one connection, and work continues while the coordinator 
     assert.equal(sockets(), before, "no leaked connections after reloading twice");
     await host.say("still tagged?");
     assert.match(w.asks.at(-1)!.last, /\[M001\]$/);
-    await host.send("/newtask Long work");
+    await host.send("/project start-task Long work");
     await w.state("T01", "running");
     const session = host.sessionFile;
     await host.close();
@@ -853,7 +853,7 @@ test("the coordinator reconnects after the supervisor dies, hears about failures
     assert.match(seen, /^are you there\?/, "a message is never blocked by a dead supervisor");
     await until("a new supervisor", async () => { try { await w.reconnect(); return true; } catch { return false; } });
     await until("the coordinator to reconnect", async () => { await host.say("again"); return /\[M\d+/.test(w.asks.at(-1)!.last); });
-    await host.send("/newtask Will fail");
+    await host.send("/project start-task Will fail");
     await w.state("T01", "failed");
     await until("the failure to reach the model", () => w.asks.some((a) => a.thread === "coordinator" && /T01 · Will fail\] failed/.test(a.last)));
   } finally { await host.close(); await w.close(); }

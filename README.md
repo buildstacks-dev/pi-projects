@@ -91,11 +91,11 @@ Enter switches to a thread's Rex tab only when **Remote Control** is on in Rex's
 
 ## Keep work separate
 
-Threads share the project folder by default, so two threads can change the same files. Ask for a worktree in chat, or use `/newtask --worktree <brief>`.
+Threads share the project folder by default, so two threads can change the same files. Ask for a worktree in chat, or use `/project start-task --worktree <brief>`.
 
 - A worktree is its own branch and folder, starting from your last commit. Uncommitted changes are not included.
 - Resolving a thread keeps its committed branch and folder. Nothing is merged, discarded or pushed automatically.
-- Use `/worktree T12` later to merge, keep or discard that work. A merge asks for your choice; nothing is pushed.
+- Use `/project worktree T12` later to merge, keep or discard that work. A merge asks for your choice; nothing is pushed.
 
 <details>
 <summary>What a worktree copies</summary>
@@ -113,7 +113,7 @@ A worktree gets `.env` files, files listed in `.worktreeinclude`, and, where the
 | `/project open` | Reopens this folder's project (or the nearest one above it) in its last conversation, with reports, questions and failures from while it was closed. |
 | `/project stop` | Lists the threads and jobs it will end, asks, then stops them and the project's supervisor. Use this to end the work. If you closed the project, `/project open` it first. |
 
-To stop one run, select it in the Overview and press `x`, or press `s` in its tab. `/stop-task T12 --jobs` also stops its background jobs.
+To stop one run, select it in the Overview and press `x`, or press `s` in its tab. `/project stop-task T12 --jobs` also stops its background jobs.
 
 ## Update
 
@@ -131,7 +131,7 @@ A supervisor from before this update mechanism cannot notice the change. After y
 - **Two threads run at once by default.** More parallel work can mean more usage. `/project workers 1` lowers the limit; `/project stop` ends the project's work.
 - **Only you approve.** A permission or pending question waits for your own words or key press; a report, model text or timeout never answers it. A plain "yes" picks a one-off or simple allow option, not a wider persistent one. **Ignore** dismisses a question without granting permission.
 - **Approvals guide honest agents; they are not a security boundary.** A malicious or mistaken agent is not contained by them. Project-local extensions and settings still depend on Pi's project trust.
-- **Interruptions happen.** Mac sleep or a dropped network marks a thread interrupted; use `/retry T01`. A model quota failure shows the provider's message; retry with another model if needed.
+- **Interruptions happen.** Mac sleep or a dropped network marks a thread interrupted; use `/project retry-task T01`. A model quota failure shows the provider's message; retry with another model if needed.
 - **Some screens cannot be shown.** A thread stops a step whose extension draws its own screen. One thread at a time uses a screen or browser, even across projects.
 
 <details>

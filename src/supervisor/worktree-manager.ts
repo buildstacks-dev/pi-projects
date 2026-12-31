@@ -135,7 +135,7 @@ export class WorktreeManager {
   retain(threadId: string): string {
     const w = this.read(threadId)!;
     this.save(threadId, { ...w, status: "kept", asked: undefined });
-    return `Kept ${w.branch} in ${w.path}. Use /worktree ${threadId} to merge or discard it later.`;
+    return `Kept ${w.branch} in ${w.path}. Use /project worktree ${threadId} to merge or discard it later.`;
   }
   /** Only after a failed explicit merge. */
   ask(threadId: string, work: Work, problem = ""): string {
@@ -196,7 +196,7 @@ export class WorktreeManager {
         const w = this.read(threadId)!;
         this.save(threadId, { ...w, finishing: undefined });
         if (this.store.threadRow(threadId)!.state === "waiting_user" && !this.store.pendingDecisions(threadId).length) this.store.setThreadState(threadId, "idle");
-        this.say(threadId, `The worktree could not be finished: ${error.message}\nIts branch is ${w.branch}. Try again with /worktree ${threadId}.`);
+        this.say(threadId, `The worktree could not be finished: ${error.message}\nIts branch is ${w.branch}. Try again with /project worktree ${threadId}.`);
       });
     }).finally(() => { this.working--; this.core.wake(); });
   }
@@ -204,7 +204,7 @@ export class WorktreeManager {
     const w = this.read(threadId)!;
     const action = w.finishing;
     if (!action || !present(w)) return;
-    if (action === "keep") return this.close(threadId, { ...w, status: "kept" }, `Kept on branch ${w.branch}, in ${w.path}. Use /worktree ${threadId} to merge or discard it later.`);
+    if (action === "keep") return this.close(threadId, { ...w, status: "kept" }, `Kept on branch ${w.branch}, in ${w.path}. Use /project worktree ${threadId} to merge or discard it later.`);
     await this.runner.release(threadId);
     if (action === "discard") {
       const last = existsSync(w.path) ? await lastCommit(w.path) : null;

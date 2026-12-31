@@ -36,7 +36,7 @@ test("new projects use Pi's default model instead of copying the coordinator's m
         assert.match(host.notices.at(-1), /Default model: Pi's default model \(medium\)/);
         await host.send("/project model");
         assert.match(host.notices.at(-1), /Threads that do not name a model use Pi's default model\. Use \/project model <provider\/id>/);
-        await host.send("/newtask Check inherited model");
+        await host.send("/project start-task Check inherited model");
         await until("the new thread to ask its model", () => w.asks.some((a) => a.thread !== "coordinator"));
         const inheritedReceipt = await until("the start receipt", async () => (await host.entries("pi-projects-receipt")).find((e) => e.data.model === null)?.data);
         assert.equal(inheritedReceipt.thinkingLevel, "medium");
@@ -46,11 +46,11 @@ test("new projects use Pi's default model instead of copying the coordinator's m
         assert.equal(storedDefault(w, row.project_id), "fake/other");
         await host.send("/project status");
         assert.match(host.notices.at(-1), /Default model: fake\/other \(medium\)/);
-        await host.send("/newtask Check project default");
+        await host.send("/project start-task Check project default");
         const projectReceipt = await until("the next start receipt", async () => (await host.entries("pi-projects-receipt")).find((e) => e.data.model === "fake/other")?.data);
         assert.equal(projectReceipt.thinkingLevel, "medium");
         await until("the second thread to use the project default", () => w.asks.filter((a) => a.thread !== "coordinator").some((a) => a.model === "other"));
-        await host.send("/newtask --model fake/script Check override");
+        await host.send("/project start-task --model fake/script Check override");
         const overrideReceipt = await until("the override start receipt", async () => (await host.entries("pi-projects-receipt")).find((e) => e.data.title === "Check override")?.data);
         assert.equal(overrideReceipt.model, "fake/script");
         assert.equal(overrideReceipt.thinkingLevel, "medium");
@@ -64,7 +64,7 @@ test("new projects use Pi's default model instead of copying the coordinator's m
         await existing.send("/project status");
         assert.match(existing.notices.at(-1), /Default model: fake\/script \(low\)/, "existing projects keep their stored default");
         assert.equal(storedDefault(w, w.projectId), "fake/script");
-        await existing.send("/newtask Check existing default");
+        await existing.send("/project start-task Check existing default");
         const existingReceipt = await until("the existing project receipt", async () => (await existing.entries("pi-projects-receipt")).find((e) => e.data.title === "Check existing default")?.data);
         assert.equal(existingReceipt.model, "fake/script");
         assert.equal(existingReceipt.thinkingLevel, "low");
@@ -150,7 +150,7 @@ test("reset with no stored Pi default learns Pi's default from a fresh session a
         await w.client.request("retry_task", { threadId: stale });
         await w.state(stale, "failed");
         assert.equal(asksFor(stale).length, before, "the stale session is not sent to the old model");
-        assert.match((await w.thread(stale)).thread.lastError ?? "", /Pi's default model could not be determined.*\/retry T02 --model <provider\/id>/s);
+        assert.match((await w.thread(stale)).thread.lastError ?? "", /Pi's default model could not be determined.*\/project retry-task T02 --model <provider\/id>/s);
     }
     finally {
         await w.close();
