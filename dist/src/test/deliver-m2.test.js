@@ -639,7 +639,7 @@ describe("deliver M2 review round 1", { concurrency: 4 }, () => {
             await w.close();
         }
     });
-    test("auto-merge requires a start-card approval token with the matching fingerprint, and a token cannot be reused", async () => {
+    test("a preview never approves auto-merge; only the start-card confirmation does, bound to the exact request", async () => {
         const w = await world(scripted(), { setup: (x) => {
                 repo(x.workspace);
                 workflow(x.projectDir, "autowork", { description: "auto build", autoMerge: true, phases: [
@@ -650,18 +650,26 @@ describe("deliver M2 review round 1", { concurrency: 4 }, () => {
         try {
             await assert.rejects(start(w, { workflow: "autowork", title: "No card" }), /start card|approval/i);
             assert.equal((await w.snapshot()).workOrders?.length ?? 0, 0, "nothing started without card evidence");
-            const cited = await w.ask("Do with card");
-            const preview = await w.client.request("preview_delivery", { workflow: "autowork" });
-            assert.equal(typeof preview.cardApproval, "string");
-            await assert.rejects(w.client.request("deliver", { workflow: "autowork", title: "No approval", brief: "Do", citedMessageIds: [cited], previewFingerprint: preview.fingerprint }), /not approved|start card/i);
-            assert.equal((await w.snapshot()).workOrders?.length ?? 0, 0, "a fingerprint alone is not approval");
-            await w.client.request("deliver", { workflow: "autowork", title: "Approved", brief: "Do", citedMessageIds: [cited], previewFingerprint: preview.fingerprint, cardApproval: preview.cardApproval });
+            const citedA = await w.ask("Do A");
+            const previewA = await w.client.request("preview_delivery", { workflow: "autowork", title: "Brief A", brief: "Brief A", citedMessageIds: [citedA] });
+            assert.equal(previewA.cardApproval, undefined, "preview never returns an approval token");
+            await assert.rejects(w.client.request("deliver", { workflow: "autowork", title: "Brief A", brief: "Brief A", citedMessageIds: [citedA], previewFingerprint: previewA.fingerprint }), /not approved|start card/i);
+            assert.equal((await w.snapshot()).workOrders?.length ?? 0, 0, "a preview fingerprint alone is not approval");
+            await w.client.request("confirm_start_card", { fingerprint: previewA.fingerprint });
+            // Changing the brief after the card was confirmed invalidates the fingerprint.
+            await assert.rejects(w.client.request("deliver", { workflow: "autowork", title: "Brief B", brief: "Brief B", citedMessageIds: [citedA], previewFingerprint: previewA.fingerprint }), /changed after the start card/i);
+            await assert.rejects(w.client.request("confirm_start_card", { fingerprint: "not-a-preview" }), /Show the start card/i);
+            // A fresh preview for the exact request plus its confirmation (the key press action) starts and auto-merges.
+            const citedB = await w.ask("Do B");
+            const previewB = await w.client.request("preview_delivery", { workflow: "autowork", title: "Approved", brief: "Do", citedMessageIds: [citedB] });
+            await w.client.request("confirm_start_card", { fingerprint: previewB.fingerprint });
+            await w.client.request("deliver", { workflow: "autowork", title: "Approved", brief: "Do", citedMessageIds: [citedB], previewFingerprint: previewB.fingerprint });
             const merged = await until("auto merged", async () => {
                 const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
                 return o?.mergeState === "merged" ? o : undefined;
             }, 25_000);
             assert.equal(git(w.workspace, "rev-parse", "HEAD"), merged.version);
-            await assert.rejects(w.client.request("deliver", { workflow: "autowork", title: "Reuse", brief: "Do", citedMessageIds: [cited], previewFingerprint: preview.fingerprint, cardApproval: preview.cardApproval }), /already used|not approved|missing/i);
+            await assert.rejects(w.client.request("deliver", { workflow: "autowork", title: "Approved", brief: "Do", citedMessageIds: [citedB], previewFingerprint: previewB.fingerprint }), /not approved|already used/i);
         }
         finally {
             await w.close();
@@ -734,7 +742,7 @@ describe("deliver M2 review round 1", { concurrency: 4 }, () => {
         try {
             let repoDir = "";
             const wrapper = path.join(bin, "git");
-            writeFileSync(wrapper, `#!/bin/sh\nif [ "$1" = "merge" ] && [ -f ${JSON.stringify(path.join(bin, "trigger"))} ]; then\n  rm -f ${JSON.stringify(path.join(bin, "trigger"))}\n  ${JSON.stringify(realGit)} -C ${JSON.stringify("%REPO%")} checkout -q other\nfi\nexec ${JSON.stringify(realGit)} "$@"\n`);
+            writeFileSync(wrapper, `#!/bin/sh\nif [ "$1" = "update-ref" ] && [ -f ${JSON.stringify(path.join(bin, "trigger"))} ]; then\n  rm -f ${JSON.stringify(path.join(bin, "trigger"))}\n  ${JSON.stringify(realGit)} -C ${JSON.stringify("%REPO%")} checkout -q other\nfi\nexec ${JSON.stringify(realGit)} "$@"\n`);
             chmodSync(wrapper, 0o755);
             const w = await world(scripted(), { supervisorEnv: { PATH: `${bin}:${process.env.PATH}` }, setup: (x) => { repo(x.workspace); repoDir = x.workspace; } });
             // Replace the placeholder with the actual workspace path in the wrapper.
@@ -751,7 +759,7 @@ describe("deliver M2 review round 1", { concurrency: 4 }, () => {
                     const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
                     return o?.mergeState === "blocked" ? o : undefined;
                 }, 15_000);
-                assert.match(blocked.mergeMessage, /other branch was restored|not recorded as merged/i);
+                assert.match(blocked.mergeMessage, /during the merge|not recorded as merged|nothing merged/i);
                 assert.equal(git(w.workspace, "rev-parse", "main"), base, "main did not move");
                 assert.equal(git(w.workspace, "rev-parse", "other"), base, "other did not move");
                 assert.notEqual(git(w.workspace, "rev-parse", "HEAD"), commit);
@@ -775,7 +783,7 @@ describe("deliver M2 review round 1", { concurrency: 4 }, () => {
         try {
             const entered = path.join(bin, "entered"), release = path.join(bin, "release");
             const wrapper = path.join(bin, "git");
-            writeFileSync(wrapper, `#!/bin/sh\nif [ "$1" = "merge" ] && [ -f ${JSON.stringify(path.join(bin, "trigger"))} ]; then\n  rm -f ${JSON.stringify(path.join(bin, "trigger"))}\n  touch ${JSON.stringify(entered)}\n  while [ ! -f ${JSON.stringify(release)} ]; do sleep 0.05; done\nfi\nexec ${JSON.stringify(realGit)} "$@"\n`);
+            writeFileSync(wrapper, `#!/bin/sh\nif [ "$1" = "update-ref" ] && [ -f ${JSON.stringify(path.join(bin, "trigger"))} ]; then\n  rm -f ${JSON.stringify(path.join(bin, "trigger"))}\n  touch ${JSON.stringify(entered)}\n  while [ ! -f ${JSON.stringify(release)} ]; do sleep 0.05; done\nfi\nexec ${JSON.stringify(realGit)} "$@"\n`);
             chmodSync(wrapper, 0o755);
             const w = await world(scripted(), { supervisorEnv: { PATH: `${bin}:${process.env.PATH}` }, setup: (x) => { repo(x.workspace); } });
             try {
@@ -877,6 +885,186 @@ describe("deliver M2 review round 1", { concurrency: 4 }, () => {
             await until("named delivery merged by words", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.mergeState === "merged", 15_000);
             assert.equal((await w.snapshot()).workOrders.find((o) => o.id === "D02").mergeState, "asked");
             assert.ok((await w.snapshot()).decisions.some((d) => d.workOrderId === "D02" && d.id !== q1.id && d.status === "pending"), "the other delivery's question stays open");
+        }
+        finally {
+            await w.close();
+        }
+    });
+});
+describe("deliver M2 review round 2", { concurrency: 4 }, () => {
+    test("merge words naming a different target branch are refused", async () => {
+        const w = await world(scripted(), { setup: (x) => { repo(x.workspace); } });
+        try {
+            const base = git(w.workspace, "rev-parse", "HEAD");
+            git(w.workspace, "branch", "release", base);
+            await start(w, { workflow: "build", title: "Target words" });
+            const q = await mergeQuestion(w, "D01");
+            const msg1 = await w.ask("merge into release");
+            await assert.rejects(w.client.request("update_delivery", { workOrderId: "D01", action: "merge", userMessageId: msg1 }), /not the merge target|merge target/i);
+            const msg2 = await w.ask("merge into release");
+            await assert.rejects(w.client.request("answer_decision", { decisionId: q.id, userMessageId: msg2, outcome: "approved", answer: "Merge into main" }), /not the merge target|merge target/i);
+            assert.equal((await w.snapshot()).workOrders.find((o) => o.id === "D01").mergeState, "asked");
+            assert.equal(git(w.workspace, "rev-parse", "main"), base);
+            assert.equal(git(w.workspace, "rev-parse", "release"), base);
+            await answerDecision(w, q.id, "leave it", "answered");
+            await until("declined", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.mergeState === "declined");
+            const msg3 = await w.ask("merge into release");
+            await assert.rejects(w.client.request("update_delivery", { workOrderId: "D01", action: "merge", userMessageId: msg3 }), /not the merge target|merge target/i);
+            assert.equal(git(w.workspace, "rev-parse", "main"), base);
+            assert.equal(git(w.workspace, "rev-parse", "release"), base);
+            const commit = (await w.snapshot()).workOrders.find((o) => o.id === "D01").version;
+            const right = await w.ask("merge into main");
+            await w.client.request("update_delivery", { workOrderId: "D01", action: "merge", userMessageId: right });
+            await until("merged into main", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.mergeState === "merged", 15_000);
+            assert.equal(git(w.workspace, "rev-parse", "main"), commit);
+            assert.equal(git(w.workspace, "rev-parse", "release"), base);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("unaddressed merge words cannot choose among several closed deliveries", async () => {
+        const w = await world(scripted(), { setup: (x) => { repo(x.workspace); } });
+        try {
+            const base = git(w.workspace, "rev-parse", "HEAD");
+            await start(w, { workflow: "build", title: "Closed one" });
+            const q1 = await mergeQuestion(w, "D01");
+            await answerDecision(w, q1.id, "leave it", "answered");
+            await until("D01 declined", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.mergeState === "declined");
+            await start(w, { workflow: "build", title: "Closed two" });
+            const q2 = await mergeQuestion(w, "D02");
+            await answerDecision(w, q2.id, "leave it", "answered");
+            await until("D02 declined", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D02")?.mergeState === "declined");
+            const vague = await w.ask("merge it");
+            await assert.rejects(w.client.request("update_delivery", { workOrderId: "D01", action: "merge", userMessageId: vague }), /Several deliveries|Name one/i);
+            assert.equal(git(w.workspace, "rev-parse", "HEAD"), base);
+            assert.equal((await w.snapshot()).workOrders.find((o) => o.id === "D01").mergeState, "declined");
+            const named = await w.ask("merge D01");
+            await w.client.request("update_delivery", { workOrderId: "D01", action: "merge", userMessageId: named });
+            await until("D01 merged by explicit id", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.mergeState === "merged", 15_000);
+            assert.equal((await w.snapshot()).workOrders.find((o) => o.id === "D02").mergeState, "declined");
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("a branch switch race never force-checkouts away the user's uncommitted edit", async () => {
+        const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+        const bin = mkdtempSync(path.join(tmpdir(), "pi-git-edit-"));
+        try {
+            let repoDir = "";
+            const wrapper = path.join(bin, "git");
+            writeFileSync(wrapper, `#!/bin/sh\nif [ "$1" = "update-ref" ] && [ -f ${JSON.stringify(path.join(bin, "trigger"))} ]; then\n  rm -f ${JSON.stringify(path.join(bin, "trigger"))}\n  ${JSON.stringify(realGit)} -C ${JSON.stringify("%REPO%")} checkout -q other\n  printf 'user-work\\n' >> ${JSON.stringify("%REPO%")}/a.txt\nfi\nexec ${JSON.stringify(realGit)} "$@"\n`);
+            chmodSync(wrapper, 0o755);
+            const w = await world(scripted(), { supervisorEnv: { PATH: `${bin}:${process.env.PATH}` }, setup: (x) => { repo(x.workspace); repoDir = x.workspace; } });
+            writeFileSync(wrapper, readFileSync(wrapper, "utf8").replaceAll(JSON.stringify("%REPO%"), JSON.stringify(repoDir)));
+            try {
+                const base = git(w.workspace, "rev-parse", "HEAD");
+                git(w.workspace, "branch", "other", base);
+                await start(w, { workflow: "build", title: "Edit race" });
+                const q = await mergeQuestion(w, "D01");
+                writeFileSync(path.join(bin, "trigger"), "1");
+                await answerDecision(w, q.id, "merge", "approved");
+                const blocked = await until("blocked preserving edit", async () => {
+                    const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
+                    return o?.mergeState === "blocked" ? o : undefined;
+                }, 15_000);
+                assert.match(blocked.mergeMessage, /during the merge|nothing merged|not recorded/i);
+                assert.equal(readFileSync(path.join(w.workspace, "a.txt"), "utf8"), "one\nuser-work\n", "the user's edit was not discarded");
+                assert.equal(git(w.workspace, "rev-parse", "main"), base);
+                assert.equal(git(w.workspace, "rev-parse", "other"), base);
+            }
+            finally {
+                await w.close();
+            }
+        }
+        finally {
+            execFileSync("rm", ["-rf", bin]);
+        }
+    });
+    test("an independent update to another branch during a merge is left alone and the merge succeeds", async () => {
+        const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+        const bin = mkdtempSync(path.join(tmpdir(), "pi-git-other-"));
+        try {
+            let repoDir = "";
+            const commitFile = path.join(bin, "commit");
+            const trigger = path.join(bin, "trigger");
+            const wrapper = path.join(bin, "git");
+            writeFileSync(wrapper, `#!/bin/sh\nif [ "$1" = "read-tree" ] && [ -f ${JSON.stringify(trigger)} ]; then\n  rm -f ${JSON.stringify(trigger)}\n  ${JSON.stringify(realGit)} -C ${JSON.stringify("%REPO%")} update-ref refs/heads/other "$(cat ${JSON.stringify(commitFile)})"\nfi\nexec ${JSON.stringify(realGit)} "$@"\n`);
+            chmodSync(wrapper, 0o755);
+            const w = await world(scripted(), { supervisorEnv: { PATH: `${bin}:${process.env.PATH}` }, setup: (x) => { repo(x.workspace); repoDir = x.workspace; } });
+            writeFileSync(wrapper, readFileSync(wrapper, "utf8").replaceAll(JSON.stringify("%REPO%"), JSON.stringify(repoDir)));
+            try {
+                const base = git(w.workspace, "rev-parse", "HEAD");
+                git(w.workspace, "branch", "other", base);
+                await start(w, { workflow: "build", title: "Other ref" });
+                const q = await mergeQuestion(w, "D01");
+                const commit = (await w.snapshot()).workOrders.find((o) => o.id === "D01").version;
+                writeFileSync(commitFile, commit);
+                writeFileSync(trigger, "1");
+                await answerDecision(w, q.id, "merge", "approved");
+                await until("merged despite other ref", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.mergeState === "merged", 15_000);
+                assert.equal(git(w.workspace, "rev-parse", "main"), commit);
+                assert.equal(git(w.workspace, "rev-parse", "other"), commit, "the independent other branch update was not reset");
+                assert.equal(git(w.workspace, "rev-parse", "HEAD"), commit);
+            }
+            finally {
+                await w.close();
+            }
+        }
+        finally {
+            execFileSync("rm", ["-rf", bin]);
+        }
+    });
+    test("crash after moving the target ref but before updating files finishes the fast-forward cleanly", async () => {
+        const w = await world(scripted(), { setup: (x) => { repo(x.workspace); } });
+        try {
+            const base = git(w.workspace, "rev-parse", "HEAD");
+            await start(w, { workflow: "build", title: "Crash mid fast-forward" });
+            await mergeQuestion(w, "D01");
+            const commit = (await w.snapshot()).workOrders.find((o) => o.id === "D01").version;
+            // Simulate crash after update-ref moved main, before read-tree updated the folder.
+            git(w.workspace, "update-ref", "refs/heads/main", commit, base);
+            assert.equal(readFileSync(path.join(w.workspace, "a.txt"), "utf8"), "one\n", "worktree is still old");
+            w.store((s) => s.tx(() => {
+                s.run("UPDATE decisions SET status='cancelled' WHERE work_order_id='D01' AND status='pending'");
+                s.run("UPDATE work_orders SET merge_json=? WHERE id='D01'", JSON.stringify({ state: "merging", commit, target: "main", briefVersion: 1, consent: true, workIndex: 0, reviewIndex: 1, oldHead: base }));
+            }));
+            await crashAndReconnect(w);
+            await until("recovered and finished", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D01")?.mergeState === "merged", 15_000);
+            assert.equal(git(w.workspace, "rev-parse", "main"), commit);
+            const head = git(w.workspace, "rev-parse", "HEAD");
+            assert.equal(head, commit);
+            assert.notEqual(readFileSync(path.join(w.workspace, "a.txt"), "utf8"), "one\n", "the worktree was updated to the approved commit");
+            assert.equal(git(w.workspace, "status", "--porcelain"), "", "the folder is clean after the finished recovery");
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("merge cleanup preserves ignored files edited in the delivery worktree", async () => {
+        const w = await world(scripted(), { setup: (x) => {
+                repo(x.workspace);
+                writeFileSync(path.join(x.workspace, ".gitignore"), ".env\n");
+                git(x.workspace, "add", ".gitignore");
+                git(x.workspace, "commit", "-qm", "ignore env");
+                writeFileSync(path.join(x.workspace, ".env"), "user-secret\n");
+            } });
+        try {
+            await start(w, { workflow: "build", title: "Ignored worktree" });
+            const q = await mergeQuestion(w, "D01");
+            const order = (await w.snapshot()).workOrders.find((o) => o.id === "D01");
+            const envFile = path.join(order.worktreePath, ".env");
+            await until("ignored copy in worktree", () => existsSync(envFile), 5000);
+            assert.equal(readFileSync(envFile, "utf8"), "user-secret\n");
+            writeFileSync(envFile, "delivery-worktree-secret\n");
+            await answerDecision(w, q.id, "merge", "approved");
+            await until("merged with note for ignored work", async () => {
+                const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
+                return o?.mergeState === "merged" && w.store((s) => s.all("SELECT body FROM worker_updates")).some((u) => /Left worktree/.test(String(u.body))) ? o : undefined;
+            }, 15_000);
+            assert.equal(readFileSync(envFile, "utf8"), "delivery-worktree-secret\n", "the edited ignored file was not deleted");
+            assert.ok(git(w.workspace, "branch", "--format=%(refname:short)").split("\n").includes(order.branches[0]), "the worktree's branch is kept");
         }
         finally {
             await w.close();
