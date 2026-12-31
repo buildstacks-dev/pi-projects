@@ -25,7 +25,7 @@ export interface WorkflowPhase {
   backups?: string[];
   origins?: PhaseOrigins;
 }
-export interface WorkflowSnapshot { name: string; description: string; source: "project" | "user" | "built-in"; phases: WorkflowPhase[]; autoMerge: boolean; maxCostUsd: number | null }
+export interface WorkflowSnapshot { name: string; description: string; source: "project" | "user" | "built-in"; phases: WorkflowPhase[]; autoMerge: boolean; maxCostUsd: number | null; autoMergeApproved?: boolean }
 export interface LoadedWorkflow {
   name: string; description: string; source: "project" | "user" | "built-in"; dir: string | null;
   phases: WorkflowPhase[]; errors: string[]; files: { name: string; text: string }[];

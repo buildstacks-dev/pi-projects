@@ -1121,11 +1121,13 @@ export default function piProjectsExtension(pi) {
         const chosen = await chooseStartCard(ctx, card, preview.needsApproval ? null : cardSeconds(preview), signal, !!preview.needsApproval);
         if (chosen !== "start")
             throw new Error(chosen === "change" ? "Nothing was started. Ask the user what to change in chat, then call deliver again." : "Cancelled. Nothing was started.");
+        if (preview.cardApproval)
+            body.cardApproval = preview.cardApproval;
         return body;
     });
     tool("preview_delivery", "Preview workflow", "preview_delivery", "Check a workflow file and show its resolved phases, or return every mistake naming file and field. Use after writing a workflow before starting it.", Type.Object({
         workflow: Type.Optional(Type.String({ description: "Workflow folder name; default build" })),
-    }), json);
+    }), (r) => json({ ...r, cardApproval: undefined }));
     tool("update_delivery", "Update delivery", "update_delivery", "Change a delivery's brief, merge a finished delivery when the user asks, or pause, resume or stop it, citing the user's message that asks for it.", Type.Object({
         workOrderId: Type.String(), action: StringEnum(["brief", "pause", "resume", "stop", "merge"]),
         brief: Type.Optional(Type.String({ maxLength: 20000 })),
@@ -1498,6 +1500,8 @@ export default function piProjectsExtension(pi) {
                 throw new Error(`No thread ${threadId} in this project`);
             const preview = await send("preview_delivery", body);
             body.previewFingerprint = preview.fingerprint;
+            if (preview.cardApproval)
+                body.cardApproval = preview.cardApproval;
             const card = deliveryCardText(thread.title, body, preview);
             const chosen = await chooseStartCard(ctx, card, preview.needsApproval ? null : cardSeconds(preview), undefined, !!preview.needsApproval);
             if (chosen === "change") {
@@ -1516,6 +1520,8 @@ export default function piProjectsExtension(pi) {
         const body = { brief: request, citedMessageIds: [messageId], title: titleFrom(request), ...(workflow ? { workflow } : {}) };
         const preview = await send("preview_delivery", body);
         body.previewFingerprint = preview.fingerprint;
+        if (preview.cardApproval)
+            body.cardApproval = preview.cardApproval;
         const card = deliveryCardText(body.title, body, preview);
         const chosen = await chooseStartCard(ctx, card, preview.needsApproval ? null : cardSeconds(preview), undefined, !!preview.needsApproval);
         if (chosen === "change") {

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { addDetachedWorktree, authorIfMissing, branchExists, copyIgnored, ensureBranchWorktree, freeBranch, resolveCommit, removeDetachedWorktree, removeWorktree, worktreeStatus, } from "../git/worktrees.js";
+import { addDetachedWorktree, authorIfMissing, copyIgnored, ensureBranchWorktree, freeBranch, resolveCommit, removeDetachedWorktree, removeWorktree, worktreeStatus, } from "../git/worktrees.js";
 import { formatCheckFailure, formatDeliveryMessage, formatDeliveryReminder, formatPhaseTask, formatReviewRequest, formatReviewsHandover, titleFrom, } from "../protocol/relay.js";
 import { WireError } from "../protocol/wire.js";
 import { isInside, realOrSelf } from "../config/paths.js";
@@ -9,7 +9,7 @@ import { checkedPath, isSensitive, stageArtifact } from "./artifacts.js";
 import { allowedRoots } from "./core.js";
 import { CheckRunner } from "./check-runner.js";
 import { chooseBackup, classifyModelFailure, providerOf } from "./deliver-backups.js";
-import { checkMergeFolder, fastForward, inspectMergeTarget, mergePlan, mergeStateOf } from "./deliver-merge.js";
+import { checkMergeFolder, checkMergeIncoming, fastForward, inspectMergeTarget, mergePlan, mergeStateOf } from "./deliver-merge.js";
 import { catalog, loadWorkflows, resolveDeliveryWorkflow, snapshotWorkflow, } from "./deliver-config.js";
 import { modelName } from "./router.js";
 import { parseModelCatalog } from "./outside.js";
@@ -355,7 +355,7 @@ export class DeliveryManager {
         const branches = members.map((m) => m.branch).filter((b) => !!b);
         const input = row.input_json ? JSON.parse(row.input_json) : null;
         const merge = mergeStateOf(row);
-        const workflowAutoMerge = workflow.autoMerge === true;
+        const workflowAutoMerge = workflow.autoMerge === true && workflow.autoMergeApproved === true;
         const workflowMaxCost = typeof workflow.maxCostUsd === "number" ? workflow.maxCostUsd : null;
         return {
             id: row.id, title: row.title, workflowName: workflow.name, workflowDescription: workflow.description,
@@ -469,13 +469,19 @@ export class DeliveryManager {
             throw new WireError("BAD_REQUEST", error.message);
         }
         this.checkOutside(resolved, project);
+        const fingerprint = this.resolutionFingerprint(resolved, overrides, project);
+        let cardApproval;
+        if (resolved.autoMerge) {
+            cardApproval = randomUUID();
+            this.store.setState(`start_card:${cardApproval}`, JSON.stringify({ fingerprint, autoMerge: true, at: Date.now() }));
+        }
         return {
             workflow: { name: resolved.name, description: resolved.description, source: resolved.source },
             phases: resolved.display, needsApproval: resolved.needsApproval, confirmSeconds: 15,
             needsGit: resolved.phases.some((p) => p.type === "work" && p.output === "commit"),
             autoMerge: resolved.autoMerge, maxCostUsd: resolved.maxCostUsd,
             mergeNote: (() => { const plan = mergePlan(resolved.phases); return plan.canMerge ? null : plan.reason; })(),
-            fingerprint: this.resolutionFingerprint(resolved, overrides, project),
+            fingerprint, ...(cardApproval ? { cardApproval } : {}),
         };
     }
     requireWorkflow(name) {
@@ -570,8 +576,23 @@ export class DeliveryManager {
             throw new WireError("BAD_REQUEST", error.message);
         }
         this.checkOutside(resolved, project);
-        if (typeof b.previewFingerprint === "string" && b.previewFingerprint !== this.resolutionFingerprint(resolved, overrides, project))
+        const fingerprint = this.resolutionFingerprint(resolved, overrides, project);
+        if (typeof b.previewFingerprint === "string" && b.previewFingerprint !== fingerprint)
             throw new WireError("BAD_REQUEST", "The workflow or its settings changed after the start card was shown. Nothing was started; show a fresh card and get the user's approval again.");
+        if (resolved.autoMerge) {
+            if (typeof b.previewFingerprint !== "string" || b.previewFingerprint !== fingerprint)
+                throw new WireError("BAD_REQUEST", "Auto-merge needs the user's own approval on the start card. Nothing was started; show the card and get the user's approval.");
+            const token = typeof b.cardApproval === "string" ? b.cardApproval : "";
+            let record = null;
+            try {
+                record = token ? JSON.parse(this.store.state(`start_card:${token}`) ?? "null") : null;
+            }
+            catch {
+                record = null;
+            }
+            if (!record || record.autoMerge !== true || record.fingerprint !== fingerprint)
+                throw new WireError("BAD_REQUEST", "Auto-merge was not approved on the start card. Nothing was started; show the card and get the user's own approval again.");
+        }
         const phases = resolved.phases;
         const first = phases[0];
         let input;
@@ -673,7 +694,25 @@ export class DeliveryManager {
         const first = phases[0];
         const status = first.type === "review" ? "reviewing" : "working";
         const round = first.type === "review" ? 1 : 0;
-        const snapshot = snapshotWorkflow(pre.resolved);
+        let snapshot = snapshotWorkflow(pre.resolved);
+        if (snapshot.autoMerge) {
+            const token = typeof b.cardApproval === "string" ? b.cardApproval : "";
+            const key = `start_card:${token}`;
+            const row = token ? this.store.get("SELECT value FROM project_state WHERE key=?", key) : undefined;
+            let record = null;
+            try {
+                record = row ? JSON.parse(row.value) : null;
+            }
+            catch {
+                record = null;
+            }
+            const expected = this.resolutionFingerprint(pre.resolved, pre.overrides, project);
+            if (!record || record.autoMerge !== true || record.fingerprint !== expected || b.previewFingerprint !== expected)
+                throw new WireError("BAD_REQUEST", "The start card approval for auto-merge is missing or changed. Nothing was started; show a fresh card and get the user's own approval again.");
+            if (!this.store.run("DELETE FROM project_state WHERE key=?", key))
+                throw new WireError("BAD_REQUEST", "The start card approval for auto-merge was already used. Nothing was started; show a fresh card and get the user's own approval again.");
+            snapshot = { ...snapshot, autoMergeApproved: true };
+        }
         this.store.run(`INSERT INTO work_orders (id,project_id,title,workflow_name,workflow_json,source,brief,brief_version,cited_message_ids_json,overrides_json,
       phase_index,status,status_reason,resume_status,waiting_action,round,input_json,repo,target_branch,base_commit,created_at,updated_at)
       VALUES (?,?,?,?,?,?,?,1,?,?,0,?,'Starting',NULL,NULL,?,?,?,?,?,?,?)`, id, this.store.projectId, title, pre.workflow.name, JSON.stringify(snapshot), threadSource ? `thread:${threadSource.id}` : "chat", brief, JSON.stringify(cited), JSON.stringify(pre.overrides), status, round, inputJson ? JSON.stringify(inputJson) : null, pre.git?.repo ?? null, pre.git?.branch ?? null, pre.git?.head ?? null, now, now);
@@ -813,7 +852,8 @@ export class DeliveryManager {
             if (merge && ["pending", "merging"].includes(merge.state) && order.status === "done")
                 this.scheduleMerge(order.id);
             else if (merge?.state === "merged" && merge.commit && order.status === "done")
-                void this.cleanupAfterMerge(order, merge.commit).catch(() => { });
+                void this.cleanupAfterMerge(order, merge.commit).then((note) => { if (note)
+                    this.say(this.find(order.id), note); }).catch(() => { });
         }
     }
     async advance(orderId) {
@@ -1482,7 +1522,7 @@ export class DeliveryManager {
                 return;
             }
             if (chosenId === "merge") {
-                this.mergeWithConsent(order.id);
+                this.requestMerge(order.id, { source: "question", decisionId: info.decisionId });
                 return;
             }
             return;
@@ -1592,7 +1632,7 @@ export class DeliveryManager {
         if (action === "stop")
             return this.stop(order.id);
         if (action === "merge")
-            return this.mergeWithConsent(order.id, cited[0] ?? null);
+            return this.mergeWithWords(order.id, cited[0] ?? null);
         if (action !== "brief")
             throw new WireError("BAD_REQUEST", "action must be brief, pause, resume, stop or merge");
         const brief = typeof b.brief === "string" ? b.brief.trim() : "";
@@ -1602,6 +1642,9 @@ export class DeliveryManager {
             throw new WireError("BAD_REQUEST", "brief is longer than 20000 characters");
         if (order.status === "stopped" || order.status === "failed")
             throw new WireError("BAD_REQUEST", `${order.id} is ${order.status}; a new brief cannot revive it. Start a new delivery.`);
+        const mergingNow = this.mergeInfo(order);
+        if (mergingNow?.state === "merging")
+            throw new WireError("BAD_REQUEST", `${order.id} is merging into ${mergingNow.target ?? "the starting branch"} right now. Wait for the merge to finish before changing the brief.`);
         const version = Number(order.brief_version) + 1;
         return this.restartOrder(order, version, brief);
     }
@@ -1650,6 +1693,12 @@ export class DeliveryManager {
             }
             const workflow = this.workflow(order);
             let changed = false;
+            // Auto-merge consent belongs to the brief and start card that were approved; a new brief must ask fresh.
+            if (workflow.autoMerge || workflow.autoMergeApproved) {
+                workflow.autoMerge = false;
+                workflow.autoMergeApproved = false;
+                changed = true;
+            }
             workflow.phases = workflow.phases.map((phase) => {
                 const anyPhase = phase;
                 if (anyPhase.rounds_original !== undefined) {
@@ -2056,7 +2105,7 @@ export class DeliveryManager {
             this.scheduleMerge(orderId);
             return;
         }
-        if (workflow.autoMerge === true) {
+        if (workflow.autoMerge === true && workflow.autoMergeApproved === true) {
             void this.requestMerge(orderId, { source: "auto", auto: true });
             return;
         }
@@ -2102,25 +2151,54 @@ export class DeliveryManager {
         this.scheduleMerge(orderId);
         return this.find(orderId);
     }
-    /** Settles a pending merge question when the user asks to merge directly (command or cited words). */
-    settleMergeQuestion(order, userMessageId) {
+    /** The delivery to merge: an explicit ID, or the only finished delivery that is waiting to merge. */
+    mergeOrder(id) {
+        if (id !== undefined && String(id).trim() !== "")
+            return this.find(id);
+        const ready = this.orders().filter((o) => o.status === "done" && mergePlan(this.phases(o)).canMerge && this.mergeInfo(o)?.state !== "merged");
+        if (ready.length === 1)
+            return ready[0];
+        if (ready.length > 1)
+            throw new WireError("BAD_REQUEST", `Several deliveries are ready to merge (${ready.map((o) => o.id).join(", ")}). Name one, for example /project deliver merge ${ready[0].id}.`);
+        const done = this.orders().filter((o) => o.status === "done");
+        if (done.length === 1)
+            return done[0];
+        throw new WireError("BAD_REQUEST", "No finished delivery is waiting to merge in this project.");
+    }
+    /** The user's own command `/project deliver merge [D01]` is a key press that settles a pending merge question. */
+    mergeFromCommand(orderId) {
+        const order = this.mergeOrder(orderId);
         const info = this.mergeInfo(order);
         const pending = this.store.all("SELECT * FROM decisions WHERE work_order_id=? AND status='pending'", order.id);
         for (const decision of pending) {
             if (decision.id !== info?.decisionId)
                 throw new WireError("BAD_REQUEST", `${order.id} has an open question (${decision.id}). Answer it before merging.`);
-            this.router.settleDecision(decision, "approved", "Merge", "user", userMessageId);
+            this.router.settleDecision(decision, "approved", "Merge", "user", null);
         }
-    }
-    /** The user's own command `/project deliver merge` or coordinator tool action with the user's words. */
-    mergeWithConsent(orderId, userMessageId) {
-        const order = this.activeOrOne(orderId);
-        this.settleMergeQuestion(order, userMessageId ?? null);
         const latest = this.find(order.id);
-        const info = this.mergeInfo(latest);
-        if (info?.state === "merged")
+        if (this.mergeInfo(latest)?.state === "merged")
             return latest;
-        return this.requestMerge(latest.id, { source: userMessageId ? "words" : "command", decisionId: info?.decisionId });
+        return this.requestMerge(latest.id, { source: "command", decisionId: info?.decisionId });
+    }
+    /** Merge when the user's own words ask for it (update_delivery action merge citing their message). */
+    mergeWithWords(orderId, messageId) {
+        const order = this.find(orderId);
+        const info = this.mergeInfo(order);
+        const pending = this.store.all("SELECT * FROM decisions WHERE work_order_id=? AND status='pending'", order.id);
+        let mergeDecision = null;
+        for (const decision of pending) {
+            if (decision.id !== info?.decisionId)
+                throw new WireError("BAD_REQUEST", `${order.id} has an open question (${decision.id}). Answer it before merging.`);
+            mergeDecision = decision;
+        }
+        const memberIds = this.members(order.id).map((m) => m.thread_id);
+        const message = this.router.requireMergeWords(messageId, mergeDecision, order, memberIds);
+        if (mergeDecision)
+            this.router.settleDecision(mergeDecision, "approved", "Merge", "user", message.id);
+        const latest = this.find(order.id);
+        if (this.mergeInfo(latest)?.state === "merged")
+            return latest;
+        return this.requestMerge(latest.id, { source: "words", decisionId: mergeDecision?.id ?? info?.decisionId });
     }
     async performMerge(orderId) {
         let sayText = "";
@@ -2147,12 +2225,15 @@ export class DeliveryManager {
             // approved commit means the merge happened; never merge twice.
             if (info.state === "merging") {
                 const resolved = await resolveCommit(repo, commit).catch(() => null);
-                if (resolved && await branchExists(repo, target)) {
-                    const head = await worktreeStatus(repo).then((s) => s.head).catch(() => null);
-                    if (head === resolved) {
-                        const message = `Merged into ${target} at ${resolved.slice(0, 12)}. Nothing was pushed.`;
-                        this.store.tx(() => this.saveMerge(orderId, { ...info, state: "merged", commit: resolved, target, briefVersion, consent: true, mergedAt: Date.now(), message }));
-                        return { kind: "merged", target, commit: resolved, already: true, message };
+                if (resolved) {
+                    const targetRef = await resolveCommit(repo, `refs/heads/${target}`).catch(() => null);
+                    if (targetRef === resolved) {
+                        const status = await worktreeStatus(repo).catch(() => null);
+                        if (status?.branch === target && status.head === resolved && status.dirty.length === 0) {
+                            const message = `Merged into ${target} at ${resolved.slice(0, 12)}. Nothing was pushed.`;
+                            this.store.tx(() => this.saveMerge(orderId, { ...info, state: "merged", commit: resolved, target, briefVersion, consent: true, mergedAt: Date.now(), message }));
+                            return { kind: "merged", target, commit: resolved, already: true, message };
+                        }
                     }
                 }
             }
@@ -2206,17 +2287,36 @@ export class DeliveryManager {
             }
             const resolvedCommit = await resolveCommit(repo, commit).catch(() => commit);
             if (targetState.kind === "contained" && targetState.head === resolvedCommit) {
-                const message = `Merged into ${target} at ${resolvedCommit.slice(0, 12)}. Nothing was pushed.`;
+                const status = await worktreeStatus(repo).catch(() => null);
+                if (status?.branch === target && status.head === resolvedCommit && status.dirty.length === 0) {
+                    const message = `Merged into ${target} at ${resolvedCommit.slice(0, 12)}. Nothing was pushed.`;
+                    this.store.tx(() => {
+                        const latest = this.find(orderId);
+                        if (Number(latest.brief_version) !== briefVersion)
+                            return;
+                        this.saveMerge(orderId, { ...(this.mergeInfo(latest) ?? info), state: "merged", commit: resolvedCommit, target, briefVersion, consent: true, mergedAt: Date.now(), message });
+                    });
+                    return { kind: "merged", target, commit: resolvedCommit, already: true, message };
+                }
+            }
+            if (targetState.kind === "moved")
+                return this.reworkForMovedTarget(orderId, briefVersion, info, target, plan, resolvedCommit);
+            // Ignored uncommitted files (such as .env) do not show in status; never let the fast-forward overwrite one.
+            const incoming = await checkMergeIncoming(repo, target, resolvedCommit);
+            order = this.find(orderId);
+            info = this.mergeInfo(order);
+            if (!info || !["pending", "merging"].includes(info.state) || Number(order.brief_version) !== briefVersion)
+                return { kind: "none" };
+            if (!incoming.ok) {
+                const message = `${incoming.reason} Then run /project deliver merge ${orderId}.`;
                 this.store.tx(() => {
                     const latest = this.find(orderId);
                     if (Number(latest.brief_version) !== briefVersion)
                         return;
-                    this.saveMerge(orderId, { ...(this.mergeInfo(latest) ?? info), state: "merged", commit: resolvedCommit, target, briefVersion, consent: true, mergedAt: Date.now(), message });
+                    this.saveMerge(orderId, { ...(this.mergeInfo(latest) ?? info), state: "blocked", commit: resolvedCommit, target, briefVersion, message });
                 });
-                return { kind: "merged", target, commit: resolvedCommit, already: true, message };
+                return { kind: "blocked", message };
             }
-            if (targetState.kind === "moved")
-                return this.reworkForMovedTarget(orderId, briefVersion, info, target, plan, resolvedCommit);
             // All gates hold now; record "merging" before changing the user's branch so a crash can finish cleanly.
             let proceed = false;
             this.store.tx(() => {
@@ -2263,8 +2363,8 @@ export class DeliveryManager {
         if (outcome.kind === "merged") {
             sayText = outcome.message;
             const order = this.find(orderId);
-            await this.cleanupAfterMerge(order, outcome.commit);
-            this.say(order, sayText);
+            const note = await this.cleanupAfterMerge(order, outcome.commit);
+            this.say(order, note ? `${sayText} ${note}` : sayText);
         }
         else if (outcome.kind === "blocked") {
             this.say(this.find(orderId), `Not merged. ${outcome.message}`);
@@ -2304,18 +2404,26 @@ export class DeliveryManager {
     async cleanupAfterMerge(order, mergedCommit) {
         const plan = mergePlan(this.phases(order));
         const members = this.members(order.id);
+        let note = null;
         if (plan.canMerge && order.repo) {
             const member = this.implementerForPhase(order.id, plan.workIndex);
             if (member?.branch && member.worktree_path) {
                 await this.worktrees.runGit(async () => {
                     const head = await resolveCommit(order.repo, `refs/heads/${member.branch}`).catch(() => null);
-                    // Only a branch that is exactly the merged commit is safe to delete; unmerged work is never deleted.
-                    if (head === mergedCommit)
+                    const folderExists = existsSync(member.worktree_path);
+                    const status = folderExists ? await worktreeStatus(member.worktree_path).catch(() => null) : null;
+                    // Only a branch exactly at the merged commit whose worktree is clean is safe to remove; unmerged or dirty work stays.
+                    if (head === mergedCommit && (!folderExists || (!!status && status.branch === member.branch && status.head === mergedCommit && status.dirty.length === 0))) {
                         await removeWorktree(order.repo, member.worktree_path, member.branch).catch(() => { });
+                    }
+                    else if (folderExists) {
+                        note = `Left worktree ${member.worktree_path} in place because it still has uncommitted or unmerged work${status?.dirty.length ? `: ${status.dirty.slice(0, 5).join(", ")}` : ""}.`;
+                    }
                 });
             }
         }
         await this.cleanupTransient(order, members).catch(() => { });
+        return note;
     }
     // Final report ---------------------------------------------------------------------------------------------------------------
     finalizeDone(order, reason) {

@@ -887,9 +887,11 @@ describe("deliver workflows", { concurrency: 4 }, () => {
                 assert.ok(reopened.get("SELECT 1 AS x FROM work_orders LIMIT 1") === undefined);
                 reopened.run("UPDATE decisions SET work_order_id=NULL WHERE 1=0");
                 assert.equal(Number(reopened.get("SELECT MAX(version) AS version FROM schema_migrations").version), 5);
-                assert.ok(reopened.get("SELECT merge_json, cost_ack FROM work_orders LIMIT 1") !== undefined || true);
-                assert.equal(reopened.all("PRAGMA table_info(work_orders)").some((c) => c.name === "merge_json"), true);
-                assert.equal(reopened.all("PRAGMA table_info(work_order_members)").some((c) => c.name === "model_pinned"), true);
+                assert.equal(reopened.threadRow("T01").brief, "old brief");
+                const orderCols = reopened.all("PRAGMA table_info(work_orders)");
+                assert.ok(orderCols.some((c) => c.name === "merge_json"));
+                assert.ok(orderCols.some((c) => c.name === "cost_ack" && c.notnull === 1 && c.dflt_value === "0"));
+                assert.equal(reopened.all("PRAGMA table_info(work_order_members)").some((c) => c.name === "model_pinned" && c.notnull === 1 && c.dflt_value === "0"), true);
             }
             finally {
                 reopened.close();
@@ -1317,6 +1319,43 @@ describe("deliver workflows", { concurrency: 4 }, () => {
         }
         finally {
             await w.close();
+        }
+    });
+    test("an M1 database gains the M2 columns with defaults and keeps its delivery rows", () => {
+        const dir = mkdtempSync(path.join(tmpdir(), "pi-projects-m1db-"));
+        try {
+            const paths = projectPaths(path.join(dir, "projects"), "P-m1db001");
+            ensureProjectDirs(paths);
+            const seed = new Store(paths.db, "P-m1db001");
+            seed.createProject({ name: "M1", workspaceRoot: path.join(dir, "work"), sessionFile: null, model: "fake/script", thinking: "low" });
+            seed.close();
+            const db = new DatabaseSync(paths.db);
+            db.exec("ALTER TABLE work_order_members DROP COLUMN model_pinned");
+            db.exec("ALTER TABLE work_orders DROP COLUMN cost_ack");
+            db.exec("ALTER TABLE work_orders DROP COLUMN merge_json");
+            db.exec("UPDATE schema_migrations SET version=4");
+            db.prepare("INSERT INTO work_orders (id,project_id,title,workflow_name,workflow_json,source,brief,brief_version,cited_message_ids_json,overrides_json,phase_index,status,round,created_at,updated_at) VALUES ('D01',?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+                .run("P-m1db001", "Old delivery", "build", JSON.stringify({ name: "build", description: "b", source: "built-in", phases: [] }), "chat", "old brief", 1, "[]", "{}", 0, "done", 1, 10, 20);
+            db.prepare("INSERT INTO threads (id,project_id,title,brief,state,cwd,session_file,thinking_level,last_activity_at,created_at) VALUES ('T01',?,?,?,?,?,?,?,?,?)")
+                .run("P-m1db001", "Old thread", "old brief", "resolved", paths.dir, path.join(paths.sessions, "T01.jsonl"), "low", 1, 1);
+            db.prepare("INSERT INTO work_order_members (work_order_id,thread_id,role,phase_index,position) VALUES ('D01','T01','implementer',0,0)").run();
+            db.close();
+            const reopened = new Store(paths.db, "P-m1db001");
+            try {
+                assert.equal(Number(reopened.get("SELECT MAX(version) AS version FROM schema_migrations").version), 5);
+                const row = reopened.get("SELECT * FROM work_orders WHERE id='D01'");
+                assert.deepEqual([row.title, row.brief, row.status, row.merge_json, row.cost_ack], ["Old delivery", "old brief", "done", null, 0]);
+                const member = reopened.get("SELECT * FROM work_order_members WHERE work_order_id='D01' AND thread_id='T01'");
+                assert.equal(member.model_pinned, 0);
+                const orderCols = reopened.all("PRAGMA table_info(work_orders)");
+                assert.equal(orderCols.find((c) => c.name === "cost_ack").dflt_value, "0");
+            }
+            finally {
+                reopened.close();
+            }
+        }
+        finally {
+            rmSync(dir, { recursive: true, force: true });
         }
     });
     test("a previous v4 database gains the new round columns and runs a delivery", async () => {

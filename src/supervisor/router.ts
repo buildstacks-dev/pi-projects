@@ -420,13 +420,14 @@ export class Router {
     return message;
   }
   /** Splits off a leading or trailing thread/decision name without deciding whether it binds yet. */
-  private addressed(message: Row): { words: string; named: { kind: "decision" | "thread"; name: string } | null } {
+  private addressed(message: Row): { words: string; named: { kind: "decision" | "thread" | "delivery"; name: string } | null } {
     const words = legacyText(message.body);
-    const id = "(t0*\\d+|dec0*\\d+)";
+    const id = "(t0*\\d+|dec0*\\d+|d0*\\d+)";
+    const kindOf = (value: string): "decision" | "thread" | "delivery" => value.startsWith("dec") ? "decision" : value.startsWith("t") ? "thread" : "delivery";
     const start = new RegExp(`^${id}[ :,]+(.+)$`).exec(words);
-    if (start) return { words: start[2]!.trim(), named: { kind: start[1]!.startsWith("dec") ? "decision" : "thread", name: normalizeId(start[1]!) } };
+    if (start) return { words: start[2]!.trim(), named: { kind: kindOf(start[1]!.toLowerCase()), name: normalizeId(start[1]!) } };
     const end = new RegExp(`^(.+?),? (?:to |for |on )?${id}$`).exec(words);
-    if (end) return { words: end[1]!.trim(), named: { kind: end[2]!.startsWith("dec") ? "decision" : "thread", name: normalizeId(end[2]!) } };
+    if (end) return { words: end[1]!.trim(), named: { kind: kindOf(end[2]!.toLowerCase()), name: normalizeId(end[2]!) } };
     return { words, named: null };
   }
   /** Decisions still open in the ledger when this message was recorded, in event order so equal timestamps are safe. */
@@ -444,7 +445,7 @@ export class Router {
     return this.store.all("SELECT id, thread_id AS threadId FROM decisions WHERE created_at <= ? AND (answered_at IS NULL OR answered_at > ?)",
       message.created_at, message.created_at);
   }
-  private isBound(decision: Row, message: Row, parsed: { words: string; named: { kind: "decision" | "thread"; name: string } | null }, allowSinglePending: boolean): boolean {
+  private isBound(decision: Row, message: Row, parsed: { words: string; named: { kind: "decision" | "thread" | "delivery"; name: string } | null }, allowSinglePending: boolean): boolean {
     const typed = this.store.state(`answers:${message.id}`);
     const real = !!decision.id && !!this.store.get("SELECT 1 AS x FROM decisions WHERE id=? AND status='pending'", decision.id);
     const open = real ? this.openAt(message) : null;
@@ -453,6 +454,8 @@ export class Router {
       const same = (value: string) => normalizeId(value) === parsed.named!.name;
       if (parsed.named.kind === "decision") {
         if (!(same(decision.id) && (!open || contains))) return false;
+      } else if (parsed.named.kind === "delivery") {
+        if (!decision.work_order_id || !same(decision.work_order_id) || !contains) return false;
       } else {
         if (!same(decision.thread_id)) return false;
         if (open) {
@@ -491,6 +494,38 @@ export class Router {
   requireApproval(decision: Row, message: Row, wanted: string[], what: string, confirmed: unknown, mode: "approval" | "exact" = "exact"): void {
     if (confirmed === true || this.plainlySays(decision, message, wanted, mode)) return;
     throw this.needsConfirm(decision, message, what);
+  }
+  /**
+   * For update_delivery action merge: the user's own message must plainly ask to merge this delivery, and for an open merge
+   * question it must bind to that question. Negative, vague, earlier or misaddressed words never grant merge consent.
+   */
+  requireMergeWords(messageId: unknown, decision: Row | null, order: Row, memberThreadIds: string[] = []): Row {
+    if (decision) {
+      const message = this.userReplyAfter(decision, messageId);
+      const chosen = this.workOrderOption(decision, message, "Merge", false);
+      if (chosen.id !== "merge") throw new WireError("BAD_REQUEST", `${message.id} chose "${chosen.label}", not merging ${order.id}`);
+      return message;
+    }
+    const message = this.message(messageId);
+    if (message.author !== "user") throw new WireError("BAD_REQUEST", `${message.id} was not written by the user, so it cannot approve a merge`);
+    const since = Math.max(Number(order.ended_at ?? 0), Number(order.updated_at ?? 0), Number(order.created_at ?? 0));
+    if (message.created_at < since) throw new WireError("BAD_REQUEST", `${message.id} was written before ${order.id} was ready to merge`);
+    const ids = [...String(message.body).matchAll(/\bd0*(\d+)\b/gi)].map((m) => "D" + m[1]!.padStart(2, "0"));
+    if (ids.some((id) => id !== order.id)) throw new WireError("BAD_REQUEST", `${message.id} names another delivery, not ${order.id}`);
+    const parsed = this.addressed(message);
+    if (parsed.named?.kind === "delivery" && parsed.named.name !== normalizeId(order.id))
+      throw new WireError("BAD_REQUEST", `${message.id} names another delivery, not ${order.id}`);
+    if (message.thread_id !== null && memberThreadIds.length && !memberThreadIds.includes(message.thread_id))
+      throw new WireError("BAD_REQUEST", `${message.id} was written in another thread, not about ${order.id}`);
+    if (parsed.named?.kind === "thread" && memberThreadIds.length && !memberThreadIds.map(normalizeId).includes(parsed.named.name))
+      throw new WireError("BAD_REQUEST", `${message.id} names a thread that is not part of ${order.id}`);
+    const words = normalizeText(parsed.words).replace(/\bd0*\d+\b/gi, " ").replace(/\s+/g, " ").trim();
+    if (/\b(no|not|don't|dont|never|stop|wait|later|cancel|hold|decline)\b/i.test(words))
+      throw new WireError("NEEDS_CONFIRM", `${message.id} does not plainly say to merge ${order.id}`, { title: `merge ${order.id}?`, question: `Should ${order.id} be merged?`, words: message.body });
+    const variants = wordingVariants(words).map((v) => normalizeText(v.replace(/\bd0*\d+\b/gi, " ")));
+    if (!variants.some((v) => /^merge(?: (?:it|this|the branch))?(?: now)?(?: into \S+)?$/.test(v)))
+      throw new WireError("NEEDS_CONFIRM", `${message.id} does not plainly say to merge ${order.id}`, { title: `merge ${order.id}?`, question: `Should ${order.id} be merged?`, words: message.body });
+    return message;
   }
   private clarifyOption(decision: Row, message: Row, options: string[]): WireError {
     const list = options.length ? options.join(" | ") : "(no options)";
@@ -620,9 +655,9 @@ export class Router {
     const byLabel = options.find((o) => variants.has(normalizeText(o.label)) || variants.has(normalizeText(o.id)));
     if (byLabel) return byLabel;
     const mergeOpt = options.find((o) => o.id === "merge"), leaveOpt = options.find((o) => o.id === "leave");
-    if (mergeOpt && leaveOpt) {
-      if ([...variants].some((v) => /^merge\b/.test(v))) return mergeOpt;
-      if ([...variants].some((v) => /^(leave|keep)\b/.test(v))) return leaveOpt;
+    if (mergeOpt && leaveOpt && ![...variants].some((v) => /\b(no|not|don't|dont|never|stop|wait|later|cancel|hold|decline)\b/.test(v))) {
+      if ([...variants].some((v) => /^merge(?: (?:it|this|the branch))?(?: now)?(?: into \S+)?$/.test(v))) return mergeOpt;
+      if ([...variants].some((v) => /^(?:leave|keep)(?: (?:it|this|the branch))?$/.test(v))) return leaveOpt;
     }
     const more = options.find((o) => o.id === "more");
     if (more && [...variants].some((v) => /^(yes )?(allow )?((2|two) )?more rounds$|^(yes )?more rounds$|^(yes )?allow more rounds$/.test(v))) return more;

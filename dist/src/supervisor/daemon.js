@@ -509,7 +509,7 @@ export class Daemon {
             case "deliver_merge": {
                 if (role !== "coordinator")
                     throw new WireError("BAD_REQUEST", "Only the coordinator can merge a delivery");
-                return this.deliver.mergeWithConsent(b.workOrderId, null);
+                return this.deliver.mergeFromCommand(b.workOrderId);
             }
             case "get_thread": return this.detail(store.requireThread(b.threadId).id);
             case "set_stream_detail": {
