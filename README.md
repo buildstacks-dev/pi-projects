@@ -2,12 +2,18 @@
 
 **Run several Pi agents from one conversation.** Ask one to investigate a failing test while another updates the docs. See their progress side by side in [Rex](https://www.superlogical.com/rex), answer questions, and get both reports back in the same chat.
 
+- One **coordinator** routes the work: it starts worker **threads**, forwards your messages word for word, and collects their reports and questions.
+- Each thread is its own Pi process, working in the project folder or in its own git worktree; two run at once by default.
+- [Rex](https://www.superlogical.com/rex) shows an Overview pane and a tab per thread, while you answer and steer from the same chat.
+
+> **Beta:** threads run as you, **without a sandbox**, and can change files and run commands. See [Safety, cost and limits](#safety-cost-and-limits).
+
 ![The Overview and a thread's tab](https://raw.githubusercontent.com/buildstacks-dev/pi-projects/main/docs/screenshot.png)
 *Demo data: the Overview on the left, a thread's tab on the right.*
 
 ## Three things to try
 
-With a project open, type any of these in the chat. Change the task to fit your code.
+With a project open — see [Install](#install) and [Run your first thread](#run-your-first-thread) first — paste any of these into the chat. Change the task to fit your code.
 
 **1. Plan, build, review**
 
@@ -163,6 +169,6 @@ Security problems should be reported privately. See [SECURITY.md](SECURITY.md).
 
 ## Develop
 
-See [DEVELOPMENT.md](DEVELOPMENT.md) for setup, tests and debugging, [docs/architecture.html](docs/architecture.html) for how the processes fit together, and [AGENTS.md](AGENTS.md) for the rules a change must follow. Release notes are in [CHANGELOG.md](CHANGELOG.md).
+See [DEVELOPMENT.md](DEVELOPMENT.md) for setup, tests and debugging, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the processes fit together, and [AGENTS.md](AGENTS.md) for the rules a change must follow. Release notes are in [CHANGELOG.md](CHANGELOG.md).
 
 MIT licensed.

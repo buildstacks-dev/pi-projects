@@ -1,5 +1,7 @@
 # Pi Projects — Engineering Specification (v0.4)
 
+> **Historical.** This is the original v0.4 design spec, kept for context only. It is out of date — the code wins. For how the system works today, see [ARCHITECTURE.md](ARCHITECTURE.md).
+
 > **Status:** Phase 1 is built, and this document describes it as built (supersedes `v0.3`, `v0.2`, `v0.1`). See Appendix A for what was and was not tested.  
 > **Target Runtime:** Pi `1.11.0+` (`@earendil-works/pi-coding-agent`, `@earendil-works/pi-tui`, `typebox`) + Rex with **API revision 31+** (Node.js `>=22.19.0`)  
 > **Platforms:** macOS (`darwin`) is the Phase 1 reference platform. Linux (`linux`) is a Phase 1 target, and is called supported only once the Section 9 tests pass there. Windows (`win32`) is refused.  
