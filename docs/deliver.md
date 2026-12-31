@@ -98,7 +98,7 @@ For files, `submit_work` refuses an empty output folder, a link that leads outsi
 
 ### Brief versions
 
-The brief is stored with the delivery and given to every thread. When the user changes it, it gets a new version, every active member is told, and earlier approvals no longer count. During a review round the round restarts at the same submitted version under the new brief version. A brief update while paused or waiting updates the stored brief and the member instructions; returning to work continues with the new version.
+The brief is stored with the delivery and given to every thread. **A new brief version always restarts the workflow at its first phase.** Nothing from an older version counts any more: earlier reviews, check results, submissions, and answers to checkpoint (`askBeforeNext`) or out-of-rounds questions are discarded, and open delivery questions are cancelled. Threads, branches and outputs are kept, so the work is revised rather than redone blindly. Each thread gets one clear instruction to continue with the current brief version. If the delivery was paused or waiting for the user, it stays paused and does not start until `/project deliver resume`; otherwise it starts again at the first phase immediately. Stopped or failed deliveries cannot be revived by a brief change.
 
 ### Messages and rounds
 
@@ -180,7 +180,7 @@ Outside-agent models (ACP/`-acp`) cannot be work or review members in a delivery
 | Check fails | Back to the work thread with the log and output; no review round used; at most one flaky rerun |
 | Check setup fails | `waiting_user` with a setup problem, coordinator woken |
 | Out of rounds | One delivery question to the user (even if several reviewers raised findings) |
-| Brief changes | New brief version; earlier approvals no longer count; round restarts while reviewing |
+| Brief changes | New brief version restarts the workflow at its first phase; earlier reviews, checks, submissions and checkpoint/out-of-rounds answers no longer count; open questions cancelled; threads, branches and outputs kept; paused/waiting stays paused until resume |
 | Files changed after submit | Submitted read-only copy and its hash never change |
 | Supervisor crash/restart | Resumes from saved status, phase, round, submissions and checks; no duplicate reviews |
 | Plugin update | Waits while a check runs; otherwise turns finish then supervisor hands over |
@@ -241,3 +241,5 @@ From the original plan (all accepted with the workflow-first override):
 13. **Reviewers** are a number or a list of `{model, thinkingLevel, focus}`; the separate `models` list is dropped.
 14. **Per-delivery overrides** can be set by phase in the `deliver` tool; model-supplied provenance is never trusted (all tool overrides count as coordinator choices), the start card shows them and marks coordinator-chosen values, waits without timeout for the user's own approval when any exist, and is bound to a preview fingerprint so a changed workflow config cannot run under the old card.
 15. **The coordinator can write workflow files**; the format is in its policy/instructions, and mistakes are returned naming file and field when it starts or previews one.
+16. **A new brief version always restarts the workflow at its first phase.** Nothing from an older version counts (reviews, check results, submissions, checkpoint and out-of-rounds answers); open questions are cancelled; threads, branches and outputs are kept so work is revised; paused or waiting deliveries stay paused until the user resumes. The start card binds a preview fingerprint so a workflow changed after the card is shown cannot run under the old card.
+17. **Check logs are kept** in `deliver/checks/` after cleanup so the check log path in the final report remains readable.

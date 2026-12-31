@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { addDetachedWorktree, authorIfMissing, copyIgnored, ensureBranchWorktree, freeBranch, resolveCommit, removeDetachedWorktree, worktreeStatus, } from "../git/worktrees.js";
-import { formatBriefUpdate, formatCheckFailure, formatDeliveryMessage, formatDeliveryReminder, formatPhaseTask, formatReviewRequest, formatReviewsHandover, titleFrom, } from "../protocol/relay.js";
+import { formatCheckFailure, formatDeliveryMessage, formatDeliveryReminder, formatPhaseTask, formatReviewRequest, formatReviewsHandover, titleFrom, } from "../protocol/relay.js";
 import { WireError } from "../protocol/wire.js";
 import { isInside, realOrSelf } from "../config/paths.js";
 import { checkedPath, isSensitive, stageArtifact } from "./artifacts.js";
@@ -801,7 +801,7 @@ export class DeliveryManager {
         const inputs = this.inputsBefore(latest, phaseIndex);
         const payload = prior
             ? formatDeliveryMessage({ delivery: "{{delivery}}", kind: "continue",
-                text: `Continue phase "${phase.name}" of ${latest.id}. Use the current brief and the outputs listed below.\n${phase.output === "files" ? `Put the result here: ${resources.outputWhere}` : `Commit on branch ${resources.branch} in ${member.worktree_path}`}` + `\n${inputs.map((i) => `Input from "${i.name}": ${i.kind} ${i.value}`).join("\n")}\nCall submit_work once when ready; do not call resolve_self.` })
+                text: `Continue phase "${phase.name}" of ${latest.id} with brief version ${latest.brief_version}. Anything from an earlier brief version no longer counts.\n${phase.output === "files" ? `Put the result here: ${resources.outputWhere}` : `Commit on branch ${resources.branch} in ${member.worktree_path}`}` + `\n${inputs.map((i) => `Input from "${i.name}": ${i.kind} ${i.value}`).join("\n")}\nCall submit_work once when ready; do not call resolve_self.` })
             : formatPhaseTask({ delivery: "{{delivery}}", orderId: latest.id, phaseIndex, phaseName: phase.name, phaseDescription: phase.description,
                 output: phase.output, outputWhere: resources.outputWhere, branch: resources.branch, inputs, instructions: phase.instructions });
         this.store.tx(() => {
@@ -940,72 +940,6 @@ export class DeliveryManager {
         }
         this.store.emit("work_order_updated", null, { id: order.id, checkFailed: result.version });
     }
-    restartFromWorkPhase(order, workIndex, version, brief, note, members) {
-        const workMember = this.implementerForPhase(order.id, workIndex);
-        const payload = formatBriefUpdate({ delivery: "{{delivery}}", orderId: order.id, briefVersion: version, brief, note });
-        const others = members.filter((m) => m.thread_id !== workMember?.thread_id);
-        const workPhase = this.phases(order)[workIndex];
-        this.store.tx(() => {
-            this.checks.stopPrefix(`${order.id}-`);
-            for (const d of this.store.pendingDecisions())
-                if (d.work_order_id === order.id)
-                    this.router.cancelDecision(d.id);
-            for (const m of others) {
-                for (const d of this.store.all("SELECT id FROM deliveries WHERE thread_id=? AND status IN ('queued','accepted')", m.thread_id)) {
-                    this.store.run("UPDATE deliveries SET status='cancelled' WHERE id=?", d.id);
-                    this.store.emit("delivery_failed", m.thread_id, { id: d.id, status: "cancelled" });
-                }
-            }
-            this.setStatus(order.id, "working", `Brief updated to version ${version}; redoing "${workPhase.name}" and later phases`, {
-                phaseIndex: workIndex, waitingAction: null, resumeStatus: null, ended: null,
-            });
-            const latest = this.find(order.id);
-            if (workMember) {
-                this.store.run("UPDATE work_order_members SET reminders=0, retries=0 WHERE work_order_id=? AND thread_id=?", order.id, workMember.thread_id);
-                this.router.createDelivery({
-                    threadId: workMember.thread_id, origin: "system",
-                    payload: `${payload}\n\nEarlier phases were approved under the old brief, so those approvals no longer count. Update your result for the new brief and call submit_work again.\n${this.workLocation(latest, workMember)}`,
-                    reason: `brief v${version} ${order.id}`, wakeFrom: "user",
-                });
-            }
-            this.store.emit("work_order_updated", null, { id: order.id, briefVersion: version, restart: workIndex });
-        });
-        this.store.after(() => { for (const m of others)
-            void this.runner.stop(m.thread_id, "stopped").catch(() => { }); });
-    }
-    restartReviewPhase(order, reviewIndex, version, brief, note, members) {
-        const oldRow = this.latestRoundRow(order.id, reviewIndex);
-        const newRound = order.round + 1;
-        const paused = order.status === "paused";
-        this.store.tx(() => {
-            this.checks.stopPrefix(`${order.id}-`);
-            for (const d of this.store.pendingDecisions())
-                if (d.work_order_id === order.id)
-                    this.router.cancelDecision(d.id);
-            for (const m of members) {
-                for (const d of this.store.all("SELECT id FROM deliveries WHERE thread_id=? AND status IN ('queued','accepted')", m.thread_id)) {
-                    this.store.run("UPDATE deliveries SET status='cancelled' WHERE id=?", d.id);
-                    this.store.emit("delivery_failed", m.thread_id, { id: d.id, status: "cancelled" });
-                }
-            }
-            if (oldRow)
-                this.store.run("INSERT OR REPLACE INTO work_order_rounds (work_order_id,phase_index,number,version,kind,check_json,created_at) VALUES (?,?,?,?,?,?,?)", order.id, reviewIndex, newRound, oldRow.version, oldRow.kind, oldRow.check_json, Date.now());
-            this.setStatus(order.id, paused ? "paused" : "reviewing", `Brief updated to version ${version}; reviews restart`, {
-                phaseIndex: reviewIndex, round: newRound, resumeStatus: paused ? "reviewing" : null, waitingAction: null, ended: null,
-            });
-            this.store.emit("work_order_updated", null, { id: order.id, briefVersion: version, restartReview: reviewIndex });
-        });
-        this.store.after(() => {
-            void (async () => {
-                for (const m of members)
-                    if (this.runner.isBusy(m.thread_id))
-                        await this.runner.stop(m.thread_id, "stopped").catch(() => { });
-                const latest = this.find(order.id);
-                if (latest.status === "reviewing")
-                    await this.dispatchReviews(order.id, reviewIndex, newRound);
-            })().catch((error) => this.fail(order.id, error));
-        });
-    }
     waitContinue(order, completedPhaseIndex, beforeText, roundNumber) {
         const phase = this.phases(order)[completedPhaseIndex];
         const extraRound = roundNumber ?? order.round;
@@ -1118,7 +1052,8 @@ export class DeliveryManager {
                         this.store.setThreadState(member.thread_id, "queued");
                     continue;
                 }
-                const prior = this.store.get("SELECT id FROM deliveries WHERE thread_id=? AND origin='system' AND routing_reason LIKE ? LIMIT 1", member.thread_id, `review ${orderId} p${phaseIndex} R${round}%`);
+                const subjectRow = this.roundRow(orderId, phaseIndex === 0 ? 0 : phaseIndex - 1, round);
+                const prior = this.store.get("SELECT id FROM deliveries WHERE thread_id=? AND origin='system' AND routing_reason LIKE ? AND created_at >= ? LIMIT 1", member.thread_id, `review ${orderId} p${phaseIndex} R${round}%`, Number(subjectRow?.created_at ?? 0));
                 const config = phase.reviewerConfigs[Math.max(0, member.position - 1)];
                 const payload = formatReviewRequest({
                     delivery: "{{delivery}}", orderId, phaseIndex, phaseName: phase.name, phaseDescription: phase.description, round,
@@ -1323,7 +1258,8 @@ export class DeliveryManager {
             throw new WireError("BAD_REQUEST", `${order.id} has no submitted version to review`);
         if (this.store.get("SELECT 1 AS x FROM work_order_reviews WHERE work_order_id=? AND phase_index=? AND round=? AND thread_id=?", order.id, member.phase_index, round, threadId))
             throw new WireError("BAD_REQUEST", `${threadId} already submitted a review for round ${round}. Only one verdict per round.`);
-        const requested = this.store.get("SELECT 1 AS x FROM deliveries WHERE thread_id=? AND origin='system' AND status='applied' AND routing_reason LIKE ?", threadId, `% ${order.id} p${member.phase_index} R${round}`);
+        const subjectRow = this.roundRow(order.id, member.phase_index === 0 ? 0 : member.phase_index - 1, round) ?? (member.phase_index === 0 ? this.latestRoundRow(order.id, 0) : null);
+        const requested = this.store.get("SELECT 1 AS x FROM deliveries WHERE thread_id=? AND origin='system' AND status='applied' AND routing_reason LIKE ? AND created_at >= ?", threadId, `% ${order.id} p${member.phase_index} R${round}`, Number(subjectRow?.created_at ?? 0));
         if (!requested)
             throw new WireError("BAD_REQUEST", `The review request for ${order.id} round ${round} has not reached ${threadId} yet. Wait for the new request and review that version.`);
         let version = String(b.version ?? b.commit ?? "").trim();
@@ -1429,7 +1365,8 @@ export class DeliveryManager {
                 }
                 if (chosenId === "more") {
                     const extended = phase.rounds + 2;
-                    phases[reviewIndex] = { ...phase, rounds: extended };
+                    const originalRounds = phase.rounds_original ?? phase.rounds;
+                    phases[reviewIndex] = { ...phase, rounds: extended, rounds_original: originalRounds };
                     const workflow = this.workflow(latest);
                     workflow.phases = phases;
                     this.store.run("UPDATE work_orders SET workflow_json=? WHERE id=?", JSON.stringify(workflow), latest.id);
@@ -1468,7 +1405,7 @@ export class DeliveryManager {
     }
     // Brief updates and control --------------------------------------------------------------------------------------------------
     update(b) {
-        let order = this.find(b.workOrderId);
+        const order = this.find(b.workOrderId);
         const action = String(b.action ?? "brief");
         const cited = Array.isArray(b.citedMessageIds) ? b.citedMessageIds : Array.isArray(b.userMessageIds) ? b.userMessageIds : b.userMessageId ? [b.userMessageId] : [];
         if (!cited.length)
@@ -1489,128 +1426,83 @@ export class DeliveryManager {
             throw new WireError("BAD_REQUEST", "brief is required to change the brief");
         if (brief.length > 20_000)
             throw new WireError("BAD_REQUEST", "brief is longer than 20000 characters");
-        const note = typeof b.note === "string" && b.note.trim() ? b.note.trim().slice(0, 1000) : null;
+        if (order.status === "stopped" || order.status === "failed")
+            throw new WireError("BAD_REQUEST", `${order.id} is ${order.status}; a new brief cannot revive it. Start a new delivery.`);
         const version = Number(order.brief_version) + 1;
         this.store.run("UPDATE work_orders SET brief=?, brief_version=?, updated_at=? WHERE id=?", brief, version, Date.now(), order.id);
+        return this.restartOrder(order, version);
+    }
+    /**
+     * One rule for a new brief version: the workflow restarts at its first phase and nothing from an older version counts.
+     * Earlier reviews, check results, submissions and checkpoint/out-of-rounds answers are discarded, open questions are
+     * cancelled, and the member threads, branches and outputs stay so the work is revised. A paused or waiting delivery
+     * stays paused until the user resumes it.
+     */
+    restartOrder(original, version) {
+        const order = this.find(original.id);
         const members = this.members(order.id);
-        const payload = (delivery = "{{delivery}}") => formatBriefUpdate({ delivery, orderId: order.id, briefVersion: version, brief, note });
-        // An earlier approval no longer counts once the brief changes. Go back to the earliest review's work phase, or restart a
-        // review-first phase, unless the work is already actively at that phase or its review is being restarted below.
-        const firstReviewRow = this.store.get("SELECT MIN(phase_index) AS p FROM work_order_reviews WHERE work_order_id=?", order.id);
-        const firstReview = firstReviewRow && firstReviewRow.p !== null && firstReviewRow.p !== undefined ? Number(firstReviewRow.p) : null;
-        if (firstReview !== null) {
-            if (firstReview > 0) {
-                const workIndex = firstReview - 1;
-                const activeWork = order.phase_index === workIndex
-                    && (["working", "fixing", "checking"].includes(order.status) || (order.status === "paused" && ["working", "fixing", "checking"].includes(String(order.resume_status))));
-                const reviewingHere = order.phase_index === firstReview && (order.status === "reviewing" || (order.status === "paused" && order.resume_status === "reviewing"));
-                if (!activeWork && !reviewingHere) {
-                    this.restartFromWorkPhase(order, workIndex, version, brief, note, members);
-                    return { workOrderId: order.id, briefVersion: version, status: this.find(order.id).status };
-                }
-            }
-            else {
-                const reviewingHere = order.phase_index === 0 && (order.status === "reviewing" || (order.status === "paused" && order.resume_status === "reviewing"));
-                if (!reviewingHere) {
-                    this.restartReviewPhase(order, 0, version, brief, note, members);
-                    return { workOrderId: order.id, briefVersion: version, status: this.find(order.id).status };
-                }
-            }
-        }
-        if (order.status === "reviewing" || (order.status === "paused" && order.resume_status === "reviewing")) {
-            const reviewIndex = order.phase_index;
-            const workIndex = reviewIndex === 0 ? 0 : reviewIndex - 1;
-            const oldRow = this.roundRow(order.id, workIndex, order.round) ?? this.roundRow(order.id, reviewIndex, order.round);
-            const newRound = order.round + 1;
-            if (oldRow) {
-                this.store.run("INSERT OR REPLACE INTO work_order_rounds (work_order_id,phase_index,number,version,kind,check_json,created_at) VALUES (?,?,?,?,?,?,?)", order.id, workIndex, newRound, oldRow.version, oldRow.kind, oldRow.check_json, Date.now());
-                if (reviewIndex === 0)
-                    this.store.run("INSERT OR REPLACE INTO work_order_rounds (work_order_id,phase_index,number,version,kind,check_json,created_at) VALUES (?,?,?,?,?,?,?)", order.id, 0, newRound, oldRow.version, oldRow.kind, oldRow.check_json, Date.now());
-            }
-            this.setStatus(order.id, order.status === "paused" ? "paused" : "reviewing", `Brief updated to version ${version}; reviews restart`, {
-                phaseIndex: reviewIndex, round: newRound, resumeStatus: order.status === "paused" ? "reviewing" : null, waitingAction: null,
-            });
-            const reviewers = this.reviewersForPhase(order.id, reviewIndex);
-            for (const reviewer of reviewers) {
-                for (const d of this.store.all("SELECT id FROM deliveries WHERE thread_id=? AND status IN ('queued','accepted')", reviewer.thread_id)) {
-                    this.store.run("UPDATE deliveries SET status='cancelled' WHERE id=?", d.id);
-                    this.store.emit("delivery_failed", reviewer.thread_id, { id: d.id, status: "cancelled" });
-                }
-            }
-            const workMember = this.implementerForPhase(order.id, reviewIndex > 0 ? reviewIndex - 1 : 0);
-            if (workMember)
-                this.router.createDelivery({ threadId: workMember.thread_id, origin: "system", payload: payload(), reason: `brief v${version} ${order.id}`, wakes: false });
-            this.store.after(() => {
-                void (async () => {
-                    for (const reviewer of reviewers) {
-                        if (this.runner.isBusy(reviewer.thread_id))
-                            await this.runner.stop(reviewer.thread_id, "stopped").catch(() => { });
-                    }
-                    const latest = this.find(order.id);
-                    if (latest.status === "reviewing")
-                        await this.dispatchReviews(order.id, reviewIndex, newRound);
-                })().catch((error) => this.fail(order.id, error));
-            });
-            return { workOrderId: order.id, briefVersion: version, status: this.find(order.id).status };
-        }
-        if (order.status === "done") {
-            for (const member of members) {
-                const thread = this.store.threadRow(member.thread_id);
-                if (thread?.state === "resolved")
-                    this.store.setThreadState(member.thread_id, "idle");
-            }
-            const firstWork = this.phases(order).findIndex((p) => p.type === "work");
-            const phaseIndex = firstWork >= 0 ? firstWork : 0;
-            const firstPhase = this.phases(order)[phaseIndex];
-            this.setStatus(order.id, firstPhase.type === "review" ? "reviewing" : "working", `Brief updated to version ${version}; reopened`, { phaseIndex, round: firstPhase.type === "review" ? 1 : 0, waitingAction: null, ended: null });
-            const work = this.implementerForPhase(order.id, phaseIndex);
-            for (const member of members)
-                this.router.createDelivery({ threadId: member.thread_id, origin: "system", payload: payload(), reason: `brief v${version} ${order.id}`, wakes: member.thread_id === work?.thread_id, wakeFrom: "user" });
-            this.store.after(() => { void this.advance(order.id).catch((error) => this.fail(order.id, error)); });
-            return { workOrderId: order.id, briefVersion: version, status: this.find(order.id).status };
-        }
-        if (order.status === "waiting_user") {
+        const phases = this.phases(order);
+        const first = phases[0];
+        const target = first.type === "review" ? "reviewing" : "working";
+        const hold = order.status === "paused" || order.status === "waiting_user";
+        const status = hold ? "paused" : target;
+        const resumeStatus = hold ? target : null;
+        const now = Date.now();
+        this.store.tx(() => {
+            this.checks.stopPrefix(`${order.id}-`);
             for (const d of this.store.pendingDecisions())
                 if (d.work_order_id === order.id)
                     this.router.cancelDecision(d.id);
-            const current = this.phases(order)[order.phase_index];
-            const workIndex = current.type === "work" ? order.phase_index : Math.max(0, order.phase_index - 1);
-            const target = this.phases(order)[workIndex];
-            this.setStatus(order.id, target.type === "review" ? "reviewing" : "working", `Brief updated to version ${version}`, {
-                phaseIndex: workIndex, waitingAction: null, resumeStatus: null,
-            });
-            order = this.find(order.id);
-        }
-        if (order.status === "checking" || (order.status === "paused" && order.resume_status === "checking")) {
-            const workIndex = order.phase_index;
-            const paused = order.status === "paused";
-            this.checks.stopPrefix(`${order.id}-p${workIndex}-`);
-            this.setStatus(order.id, paused ? "paused" : "working", `Brief updated to version ${version}; the work restarts`, {
-                phaseIndex: workIndex, waitingAction: null, resumeStatus: paused ? "working" : null,
-            });
-            const member = this.implementerForPhase(order.id, workIndex);
-            if (member) {
-                this.router.createDelivery({
-                    threadId: member.thread_id, origin: "system",
-                    payload: `${payload()}\n\nThe brief changed while a check was running. That check is abandoned; make sure the work covers the new version, update your result, and call submit_work.\n${this.workLocation(order, member)}`,
-                    reason: `brief v${version} ${order.id}`, wakes: !paused, wakeFrom: "user",
-                });
+            this.store.run("DELETE FROM work_order_reviews WHERE work_order_id=?", order.id);
+            this.store.run("DELETE FROM work_order_answers WHERE work_order_id=?", order.id);
+            this.store.run("DELETE FROM work_order_rounds WHERE work_order_id=?", order.id);
+            if (first.type === "review") {
+                const input = order.input_json ? JSON.parse(order.input_json) : null;
+                if (input)
+                    this.store.run("INSERT INTO work_order_rounds (work_order_id,phase_index,number,version,kind,check_json,created_at) VALUES (?,?,?,?,?,?,?)", order.id, 0, 1, input.version, input.kind, JSON.stringify({ status: "none", note: "Input supplied by the user." }), now);
             }
-            return { workOrderId: order.id, briefVersion: version, status: this.find(order.id).status };
-        }
-        const currentPhase = this.phases(order)[order.phase_index];
-        const workPhaseIndex = currentPhase.type === "work" ? order.phase_index : Math.max(0, order.phase_index - 1);
-        const workMember = this.implementerForPhase(order.id, workPhaseIndex);
-        for (const member of members) {
-            const isCurrentWork = member.thread_id === workMember?.thread_id && ["working", "fixing", "paused"].includes(this.find(order.id).status);
-            this.router.createDelivery({
-                threadId: member.thread_id, origin: "system",
-                payload: isCurrentWork ? `${payload()}\n\nThe brief changed. Make sure the work covers the new version, update your result, and call submit_work.\n${this.workLocation(this.find(order.id), workMember)}` : payload(),
-                reason: `brief v${version} ${order.id}`, wakes: isCurrentWork, wakeFrom: "user",
+            for (const m of members) {
+                for (const d of this.store.all("SELECT id FROM deliveries WHERE thread_id=? AND status IN ('queued','accepted')", m.thread_id)) {
+                    this.store.run("UPDATE deliveries SET status='cancelled' WHERE id=?", d.id);
+                    this.store.emit("delivery_failed", m.thread_id, { id: d.id, status: "cancelled" });
+                }
+                this.store.run("UPDATE work_order_members SET reminders=0, retries=0 WHERE work_order_id=? AND thread_id=?", order.id, m.thread_id);
+                if (order.status === "done") {
+                    const thread = this.store.threadRow(m.thread_id);
+                    if (thread?.state === "resolved")
+                        this.store.setThreadState(m.thread_id, "idle");
+                }
+            }
+            const workflow = this.workflow(order);
+            let changed = false;
+            workflow.phases = workflow.phases.map((phase) => {
+                const anyPhase = phase;
+                if (anyPhase.rounds_original !== undefined) {
+                    changed = true;
+                    const next = { ...anyPhase, rounds: anyPhase.rounds_original };
+                    delete next.rounds_original;
+                    return next;
+                }
+                return phase;
             });
-        }
-        if (order.status === "checking")
-            this.store.after(() => { void this.advance(order.id).catch((error) => this.fail(order.id, error)); });
+            if (changed)
+                this.store.run("UPDATE work_orders SET workflow_json=? WHERE id=?", JSON.stringify(workflow), order.id);
+            this.setStatus(order.id, status, `Brief updated to version ${version}; workflow restarts from "${first.name}"${hold ? " when you resume" : ""}`, {
+                phaseIndex: 0, round: first.type === "review" ? 1 : 0, resumeStatus, waitingAction: null, ended: null,
+            });
+            this.store.emit("work_order_updated", null, { id: order.id, briefVersion: version, restart: 0 });
+        });
+        this.store.after(() => {
+            void (async () => {
+                for (const m of members)
+                    if (this.runner.isBusy(m.thread_id))
+                        await this.runner.stop(m.thread_id, "stopped").catch(() => { });
+                const latest = this.find(order.id);
+                if (latest.status === "paused")
+                    return;
+                await this.advance(order.id);
+            })().catch((error) => this.fail(order.id, error));
+        });
         return { workOrderId: order.id, briefVersion: version, status: this.find(order.id).status };
     }
     pause(orderId) {
@@ -1874,7 +1766,7 @@ export class DeliveryManager {
         }
         let leftovers = [];
         try {
-            leftovers = readdirSync(path.join(this.paths.dir, "deliver", "checks")).filter((name) => name.startsWith(`${order.id}-`));
+            leftovers = readdirSync(path.join(this.paths.dir, "deliver", "checks")).filter((name) => name.startsWith(`${order.id}-`) && !name.endsWith(".log"));
         }
         catch { }
         for (const name of leftovers) {

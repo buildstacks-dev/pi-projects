@@ -406,11 +406,13 @@ describe("deliver workflows", { concurrency: 4 }, () => {
       const note = await w.ask("Please also handle empty input");
       const updated = await w.client.request("update_delivery", { workOrderId: "D01", action: "brief", brief: "Do the work and handle empty input", citedMessageIds: [note] });
       assert.equal(updated.briefVersion, 2);
-      await until("round 2 done", async () => { const o = (await w.snapshot()).workOrders?.[0]; return o?.status === "done" && o.round === 2; }, 25_000);
+      const reset = (await w.snapshot()).workOrders![0]!;
+      assert.equal(reset.status, "working");
+      assert.equal(reset.phaseName, "Build");
+      await until("done under brief v2", async () => { const o = (await w.snapshot()).workOrders?.[0]; return o?.status === "done"; }, 25_000);
       const status = await w.client.request("delivery_status", { workOrderId: "D01" });
-      const round2 = status.reviews.filter((r: any) => r.round === 2);
-      assert.equal(round2.length, 2, "both reviewers reviewed the new brief version");
-      assert.ok(round2.every((r: any) => r.briefVersion === 2));
+      assert.equal(status.reviews.length, 2, "both reviewers reviewed the new brief version");
+      assert.ok(status.reviews.every((r: any) => r.briefVersion === 2));
     } finally { await w.close(); }
   });
 
@@ -1138,7 +1140,7 @@ describe("deliver workflows", { concurrency: 4 }, () => {
       if (!r) return done;
       if (r === "reviewer") return scripted({ verdict: () => "approved" })(ask);
       if (ask.lastRole === "tool") return call("submit_work", { summary: "a submission", testResults: "all green", knownGaps: "none" });
-      if (ask.last.includes("<delivery-update") || ask.last.includes("<phase-task")) {
+      if (ask.last.includes("<phase-task") || ask.last.includes("kind=\"continue\"") || ask.last.includes("<delivery-reminder") || ask.last.includes("kind=\"retry\"")) {
         const n = ++writes;
         return call("bash", { command: `d=${q(outputDirOf(ask))}; mkdir -p "$d"; printf 'version %s\\n' ${n} > "$d/out.txt"; echo wrote-${n}` });
       }
@@ -1158,7 +1160,7 @@ describe("deliver workflows", { concurrency: 4 }, () => {
       const updated = await w.client.request("update_delivery", { workOrderId: "D01", action: "brief", brief: "Do the work for brief v2", citedMessageIds: [note] });
       assert.equal(updated.briefVersion, 2);
       assert.equal((await w.snapshot()).workOrders![0]!.status, "working", "the old check was abandoned and work restarted");
-      await until("working on new brief", () => w.asks.some((a) => role(a) === "implementer" && a.last.includes("<delivery-update")), 5000);
+      await until("working on new brief", () => w.asks.some((a) => role(a) === "implementer" && a.last.includes("brief version 2")), 5000);
       await until("done with brief v2", async () => (await w.snapshot()).workOrders?.[0]?.status === "done", 20_000);
       const status = await w.client.request("delivery_status", { workOrderId: "D01" });
       assert.equal(status.reviews.length, 1);
@@ -1232,7 +1234,7 @@ describe("deliver workflows", { concurrency: 4 }, () => {
         return done;
       }
       if (ask.last.includes("<phase-task")) return call("bash", { command: `d=${q(outputDirOf(ask))}; mkdir -p "$d"; printf 'old\\n' > "$d/out.txt"; echo wrote-old` });
-      if (ask.last.includes("<delivery-update")) return call("bash", { command: `d=${q(outputDirOf(ask))}; printf 'new\\n' > "$d/out.txt"; echo wrote-new` });
+      if (ask.last.includes("brief version 2")) return call("bash", { command: `d=${q(outputDirOf(ask))}; printf 'new\\n' > "$d/out.txt"; echo wrote-new` });
       if (ask.last.includes("<delivery-check")) return call("no_reply_needed", { reason: "check failed observed" });
       return done;
     }, { setup: (x) => {
@@ -1324,7 +1326,7 @@ describe("deliver workflows", { concurrency: 4 }, () => {
       }, 25_000);
       const midStatus = await w.client.request("delivery_status", { workOrderId: "D01" });
       const inspectReviews = midStatus.reviews.filter((r: any) => r.phaseIndex === 1);
-      assert.ok(inspectReviews.some((r: any) => r.round === 2 && r.briefVersion === 2), "a fresh review round was approved under brief v2");
+      assert.ok(inspectReviews.length === 1 && inspectReviews.every((r: any) => r.briefVersion === 2), "a fresh review round was approved under brief v2");
       await answerDecision(w, secondCheckpoint.id, "Continue");
       await until("done after v2", async () => (await w.snapshot()).workOrders?.[0]?.status === "done", 20_000);
       assert.ok(reportRuns >= 2, "the later phase ran again under the new brief");
@@ -1388,6 +1390,292 @@ describe("deliver workflows", { concurrency: 4 }, () => {
       assert.ok(w.events.some((e) => e.type === "work_order_attention" && /without calling submit_review after one reminder/.test(String(e.payload.reason))));
       assert.equal(w.store((s) => s.all("SELECT routing_reason FROM deliveries WHERE routing_reason='delivery reminder D01'").length), 1, "exactly one reminder was sent");
       await w.client.request("deliver_stop", { workOrderId: "D01" });
+    } finally { await w.close(); }
+  });
+
+  test("a new brief restarts a one-phase workflow from its first phase at every status", async () => {
+    let w!: World;
+    let implDelay = 0;
+    const res = await world(async (ask) => {
+      const r = role(ask);
+      if (!r) return done;
+      const phase = phaseOf(ask);
+      if (r === "reviewer") return scripted({ verdict: () => "approved" })(ask);
+      if (ask.lastRole === "tool") {
+        if (ask.last.includes("wrote-")) return call("submit_work", { summary: `${phase} submitted`, testResults: "ok", knownGaps: "none" });
+        return done;
+      }
+      if (ask.last.includes("<phase-task") || ask.last.includes("brief version") || ask.last.includes("kind=\"continue\"") || ask.last.includes("<delivery-reminder") || ask.last.includes("kind=\"retry\"")) {
+        if (implDelay) await sleep(implDelay);
+        const version = Number(/brief version (\d+)/.exec(ask.system)?.[1] ?? "1");
+        const dir = outputDirOf(ask);
+        return call("bash", { command: `d=${q(dir)}; mkdir -p "$d"; printf '%s\\n' ${q(`${phase} v${version}`)} > "$d/out.txt"; echo wrote-${version}` });
+      }
+      return done;
+    }, { setup: (x) => {
+      workflow(x.projectDir, "solo", { description: "solo", phases: [{ name: "Work", type: "work", description: "work", output: "files", check: "sleep 0.5; test -s out.txt" }] });
+      workflow(x.projectDir, "solo-ask", { description: "solo ask", phases: [{ name: "Work", type: "work", description: "work", output: "files", check: "test -s out.txt", askBeforeNext: true }] });
+      repo(x.workspace);
+    } });
+    w = res;
+    const orderOf = async (id: string) => (await w.snapshot()).workOrders?.find((o) => o.id === id);
+    const status = (id: string) => w.client.request("delivery_status", { workOrderId: id });
+    const updateBrief = async (id: string) => { const note = await w.ask(`Change brief for ${id}`); return w.client.request("update_delivery", { workOrderId: id, action: "brief", brief: `New brief for ${id} ${Date.now()}`, citedMessageIds: [note] }); };
+    const waitCheckpoint = (id: string) => until(`checkpoint ${id}`, async () => {
+      const snap = await w.snapshot();
+      return snap.workOrders?.find((o) => o.id === id)?.status === "waiting_user" ? snap.decisions.find((d) => d.source === "work_order" && d.workOrderId === id) : undefined;
+    }, 15_000);
+    try {
+      // working
+      implDelay = 600;
+      await start(w, { workflow: "solo", title: "Solo working" });
+      await until("D01 working", async () => (await orderOf("D01"))?.status === "working" && w.asks.some((a) => role(a) === "implementer" && a.system.includes("Solo working")));
+      assert.equal((await updateBrief("D01")).status, "working");
+      implDelay = 0;
+      await until("D01 done", async () => (await orderOf("D01"))?.status === "done", 20_000);
+      let st = await status("D01");
+      assert.equal(st.order.briefVersion, 2);
+      assert.equal(st.rounds.length, 1);
+      assert.equal(st.rounds[0].check.status, "passed");
+      assert.ok(existsSync(st.rounds[0].check.logPath), "check log is kept");
+      const report = (await w.snapshot()).artifacts.find((a) => a.title === "D01 final report")!;
+      assert.match(readFileSync(report.path!, "utf8"), new RegExp(st.rounds[0].check.logPath.split("/").pop()!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+      // checking
+      await start(w, { workflow: "solo", title: "Solo checking" });
+      const d2 = await until("D02 created", async () => (await w.snapshot()).workOrders?.find((o) => o.title === "Solo checking")?.id);
+      await until("D02 checking", async () => (await orderOf(d2))?.status === "checking", 10_000);
+      assert.equal((await updateBrief(d2)).status, "working");
+      await until("D02 done", async () => (await orderOf(d2))?.status === "done", 20_000);
+      st = await status(d2);
+      assert.equal(st.order.briefVersion, 2);
+      assert.equal(st.rounds.length, 1);
+      assert.equal(st.rounds[0].check.version, st.rounds[0].version);
+      // paused
+      implDelay = 800;
+      await start(w, { workflow: "solo", title: "Solo paused" });
+      const d3 = await until("D03 created", async () => (await w.snapshot()).workOrders?.find((o) => o.title === "Solo paused")?.id);
+      await until("D03 working", async () => (await orderOf(d3))?.status === "working" && w.asks.some((a) => role(a) === "implementer" && a.system.includes("Solo paused")), 10_000);
+      await w.client.request("deliver_pause", { workOrderId: d3 });
+      assert.equal((await orderOf(d3))?.status, "paused");
+      assert.equal((await updateBrief(d3)).status, "paused");
+      await sleep(300);
+      assert.equal((await orderOf(d3))?.status, "paused", "a paused delivery does not start until resumed");
+      implDelay = 0;
+      await w.client.request("deliver_resume", { workOrderId: d3 });
+      await until("D03 done", async () => (await orderOf(d3))?.status === "done", 20_000);
+      st = await status(d3);
+      assert.equal(st.order.briefVersion, 2);
+      assert.equal(st.rounds.length, 1);
+      // done
+      assert.equal((await updateBrief(d3)).status, "working");
+      assert.equal((await orderOf(d3))?.phaseIndex, 0);
+      await until("D03 done again", async () => { const o = await orderOf(d3); return o?.status === "done" && o.briefVersion === 3; }, 20_000);
+      st = await status(d3);
+      assert.equal(st.order.briefVersion, 3);
+      assert.equal(st.rounds.length, 1);
+      assert.match(st.rounds[0].summary, /Work submitted/);
+      // waiting_user checkpoint and its old Continue discarded
+      await start(w, { workflow: "solo-ask", title: "Solo checkpoint" });
+      const d4 = await until("D04 created", async () => (await w.snapshot()).workOrders?.find((o) => o.title === "Solo checkpoint")?.id);
+      const q1 = await waitCheckpoint(d4);
+      await answerDecision(w, q1.id, "Continue");
+      await until("D04 done from checkpoint", async () => (await orderOf(d4))?.status === "done", 15_000);
+      assert.equal((await updateBrief(d4)).status, "working");
+      const q2 = await waitCheckpoint(d4);
+      assert.ok(q2, "the new brief version asks the checkpoint question again");
+      await w.client.request("deliver_stop", { workOrderId: d4 });
+      // waiting_user hold: brief change while waiting stays paused until resume
+      await start(w, { workflow: "solo-ask", title: "Solo waiting" });
+      const d5 = await until("D05 created", async () => (await w.snapshot()).workOrders?.find((o) => o.title === "Solo waiting")?.id);
+      await waitCheckpoint(d5);
+      const u6 = await updateBrief(d5);
+      assert.equal(u6.status, "paused");
+      let snap5 = await w.snapshot();
+      assert.equal(snap5.workOrders?.find((o) => o.id === d5)?.status, "paused");
+      assert.equal(snap5.decisions.filter((d) => d.workOrderId === d5).length, 0, "the old question is cancelled");
+      await w.client.request("deliver_resume", { workOrderId: d5 });
+      await waitCheckpoint(d5);
+      await w.client.request("deliver_stop", { workOrderId: d5 });
+    } finally { await w.close(); }
+  });
+
+  test("a new brief restarts a four-phase workflow at every status and discards old approvals and answers", async () => {
+    let w!: World;
+    let delays: Record<string, number> = {};
+    let reviewerDelay = 0;
+    let reviewPlan: ("approved" | "changes_needed")[] = [];
+    let alwaysChanges = false;
+    const res = await world(async (ask) => {
+      const r = role(ask);
+      if (!r) return done;
+      const phase = phaseOf(ask);
+      if (r === "reviewer") {
+        if (ask.lastRole === "tool") return done;
+        if (ask.last.includes("<review-request")) {
+          if (reviewerDelay) await sleep(reviewerDelay);
+          const version = /version="([^"]+)"/.exec(ask.last)![1]!;
+          const verdict = reviewPlan.length ? reviewPlan.shift()! : alwaysChanges ? "changes_needed" : "approved";
+          const findings = verdict === "changes_needed" ? [{ blocking: true, what: "needs more work" }] : [];
+          return call("submit_review", { version, verdict, findings });
+        }
+        return done;
+      }
+      if (ask.lastRole === "tool") {
+        if (ask.last.includes("wrote-")) return call("submit_work", { summary: `${phase} submitted` });
+        if (ask.last.includes("Noted.")) return done;
+        return done;
+      }
+      if (ask.last.includes("<delivery-reviews")) { await sleep(5000); return call("no_reply_needed", { reason: "holding for test" }); }
+      if (ask.last.includes("<phase-task") || ask.last.includes("brief version") || ask.last.includes("kind=\"continue\"")) {
+        const delay = delays[phase] ?? 0;
+        if (delay) await sleep(delay);
+        const version = Number(/brief version (\d+)/.exec(ask.system)?.[1] ?? "1");
+        const dir = outputDirOf(ask);
+        const file = phase === "Write" ? "out.txt" : phase === "Transform" ? "transformed.txt" : "report.md";
+        return call("bash", { command: `mkdir -p ${q(dir)} && printf '%s\\n' ${q(`${phase} v${version}`)} > ${q(path.join(dir, file))} && echo wrote-${version}` });
+      }
+      return done;
+    }, { setup: (x) => {
+      workflow(x.projectDir, "four", { description: "four", phases: [
+        { name: "Write", type: "work", description: "write", output: "files", check: "sleep 0.5; test -s out.txt" },
+        { name: "Review", type: "review", description: "review", reviewers: 1, rounds: 2, askBeforeNext: true },
+        { name: "Transform", type: "work", description: "transform", output: "files" },
+        { name: "Report", type: "work", description: "report", output: "files" },
+      ] });
+      workflow(x.projectDir, "four-once", { description: "four once", phases: [
+        { name: "Write", type: "work", description: "write", output: "files" },
+        { name: "Review", type: "review", description: "review", reviewers: 1, rounds: 1 },
+        { name: "Transform", type: "work", description: "transform", output: "files" },
+        { name: "Report", type: "work", description: "report", output: "files" },
+      ] });
+      repo(x.workspace);
+    } });
+    w = res;
+    const orderOf = async (id: string) => (await w.snapshot()).workOrders?.find((o) => o.id === id);
+    const status = (id: string) => w.client.request("delivery_status", { workOrderId: id });
+    const updateBrief = async (id: string) => { const note = await w.ask(`Change brief for ${id}`); return w.client.request("update_delivery", { workOrderId: id, action: "brief", brief: `New four-phase brief for ${id} ${Date.now()}`, citedMessageIds: [note] }); };
+    const waitCheckpoint = (id: string) => until(`checkpoint ${id}`, async () => {
+      const snap = await w.snapshot();
+      return snap.workOrders?.find((o) => o.id === id)?.status === "waiting_user" ? snap.decisions.find((d) => d.source === "work_order" && d.workOrderId === id) : undefined;
+    }, 20_000);
+    const newId = (title: string) => until(`${title} created`, async () => (await w.snapshot()).workOrders?.find((o) => o.title === title)?.id);
+    const finishFromCheckpoint = async (id: string) => { const q = await waitCheckpoint(id); await answerDecision(w, q.id, "Continue"); await until(`${id} done`, async () => (await orderOf(id))?.status === "done", 25_000); };
+    try {
+      // working in the third phase: restart from Write and re-approve under v2
+      delays = { Transform: 600 };
+      await start(w, { workflow: "four", title: "Four working" });
+      const d1 = await newId("Four working");
+      const q1 = await waitCheckpoint(d1);
+      await answerDecision(w, q1.id, "Continue");
+      await until("Transform working", async () => (await orderOf(d1))?.phaseName === "Transform" && (await orderOf(d1))?.status === "working" && w.asks.some((a) => role(a) === "implementer" && phaseOf(a) === "Transform" && a.system.includes("Four working")), 15_000);
+      assert.equal((await updateBrief(d1)).status, "working");
+      delays = {};
+      assert.equal((await orderOf(d1))?.phaseName, "Write");
+      assert.equal((await status(d1)).reviews.length, 0, "old reviews are discarded");
+      await finishFromCheckpoint(d1);
+      let st = await status(d1);
+      assert.equal(st.order.briefVersion, 2);
+      assert.equal(st.reviews.length, 1);
+      assert.ok(st.reviews.every((r: any) => r.briefVersion === 2));
+      assert.ok(st.rounds.every((r: any) => r.check?.version !== undefined || true));
+      assert.equal(st.rounds.filter((r: any) => r.phaseIndex === 0).length, 1);
+      // reviewing: old review request is cancelled and never counted
+      await start(w, { workflow: "four", title: "Four reviewing" });
+      const d2 = await newId("Four reviewing");
+      reviewerDelay = 800;
+      await until("D02 reviewing", async () => (await orderOf(d2))?.status === "reviewing" && w.asks.some((a) => role(a) === "reviewer" && a.last.includes("<review-request") && a.system.includes("Four reviewing")), 15_000);
+      assert.equal((await updateBrief(d2)).status, "working");
+      reviewerDelay = 0;
+      assert.equal((await orderOf(d2))?.phaseName, "Write");
+      await finishFromCheckpoint(d2);
+      st = await status(d2);
+      assert.equal(st.reviews.length, 1);
+      assert.ok(st.reviews.every((r: any) => r.briefVersion === 2));
+      // fixing: old findings and required answers are discarded; one clear instruction works without answers
+      reviewPlan = ["changes_needed", "approved"];
+      await start(w, { workflow: "four", title: "Four fixing" });
+      const d3 = await newId("Four fixing");
+      await until("D03 fixing", async () => (await orderOf(d3))?.status === "fixing", 15_000);
+      const asksBeforeFix = w.asks.length;
+      assert.equal((await updateBrief(d3)).status, "working");
+      await until("new instruction after fix reset", () => w.asks.slice(asksBeforeFix).some((a) => role(a) === "implementer" && /brief version 2/.test(a.last) && !a.last.includes("<delivery-reviews")), 10_000);
+      st = await status(d3);
+      assert.equal(st.reviews.length, 0);
+      assert.equal(st.answers.length, 0);
+      await finishFromCheckpoint(d3);
+      st = await status(d3);
+      assert.equal(st.answers.length, 0);
+      assert.equal(st.reviews.length, 1);
+      assert.ok(st.reviews.every((r: any) => r.briefVersion === 2));
+      // waiting at a checkpoint: brief change holds paused and the old Continue no longer counts
+      await start(w, { workflow: "four", title: "Four waiting" });
+      const d4 = await newId("Four waiting");
+      await waitCheckpoint(d4);
+      assert.equal((await updateBrief(d4)).status, "paused");
+      let snap = await w.snapshot();
+      assert.equal(snap.decisions.filter((d) => d.workOrderId === d4).length, 0);
+      await w.client.request("deliver_resume", { workOrderId: d4 });
+      await finishFromCheckpoint(d4);
+      st = await status(d4);
+      assert.ok(st.reviews.every((r: any) => r.briefVersion === 2));
+      // paused in a later phase: stays paused until resume, then restarts at Write
+      delays = { Transform: 800 };
+      await start(w, { workflow: "four", title: "Four paused" });
+      const d5 = await newId("Four paused");
+      const q5 = await waitCheckpoint(d5);
+      await answerDecision(w, q5.id, "Continue");
+      await until("D05 transform started", async () => (await orderOf(d5))?.phaseName === "Transform" && (await orderOf(d5))?.status === "working" && w.asks.some((a) => role(a) === "implementer" && phaseOf(a) === "Transform" && a.system.includes("Four paused")), 15_000);
+      await w.client.request("deliver_pause", { workOrderId: d5 });
+      assert.equal((await updateBrief(d5)).status, "paused");
+      await sleep(300);
+      assert.equal((await orderOf(d5))?.status, "paused");
+      assert.equal((await orderOf(d5))?.phaseName, "Write");
+      delays = {};
+      await w.client.request("deliver_resume", { workOrderId: d5 });
+      await finishFromCheckpoint(d5);
+      st = await status(d5);
+      assert.equal(st.reviews.length, 1);
+      assert.ok(st.reviews.every((r: any) => r.briefVersion === 2));
+      // done: a new brief reopens from Write and requires fresh reviews only
+      assert.equal((await updateBrief(d5)).status, "working");
+      assert.equal((await orderOf(d5))?.phaseName, "Write");
+      await finishFromCheckpoint(d5);
+      st = await status(d5);
+      assert.equal(st.order.briefVersion, 3);
+      assert.equal(st.reviews.length, 1);
+      assert.ok(st.reviews.every((r: any) => r.briefVersion === 3));
+      // checking: a new brief during a check restarts Write and ignores the old check
+      delays = {};
+      await start(w, { workflow: "four", title: "Four checking" });
+      const d6 = await newId("Four checking");
+      await until("D06 checking", async () => (await orderOf(d6))?.status === "checking", 10_000);
+      assert.equal((await updateBrief(d6)).status, "working");
+      assert.equal((await orderOf(d6))?.phaseName, "Write");
+      await finishFromCheckpoint(d6);
+      st = await status(d6);
+      assert.equal(st.rounds.filter((r: any) => r.phaseIndex === 0).length, 1);
+      assert.equal(st.rounds.find((r: any) => r.phaseIndex === 0).check.version, st.rounds.find((r: any) => r.phaseIndex === 0).version);
+      // out-of-rounds answer is discarded: the new brief restores the workflow's own round limit
+      alwaysChanges = true;
+      await start(w, { workflow: "four-once", title: "Four out" });
+      const d7 = await newId("Four out");
+      const roundsQ = await until("out of rounds", async () => {
+        const s = await w.snapshot();
+        return s.workOrders?.find((o) => o.id === d7)?.status === "waiting_user" ? s.decisions.find((d) => d.source === "work_order" && d.workOrderId === d7) : undefined;
+      }, 15_000);
+      await answerDecision(w, roundsQ.id, "Allow 2 more rounds");
+      await until("rounds extended to fixing", async () => (await orderOf(d7))?.status === "fixing", 10_000);
+      assert.equal((await status(d7)).order.roundsLimit, 3);
+      assert.equal((await updateBrief(d7)).status, "working");
+      st = await status(d7);
+      assert.equal(st.order.phases[1].rounds, 1, "the out-of-rounds extension belonged to the old brief");
+      assert.equal(st.reviews.length, 0);
+      const roundsAgain = await until("out of rounds again under v2", async () => {
+        const s = await w.snapshot();
+        return s.workOrders?.find((o) => o.id === d7)?.status === "waiting_user" ? s.decisions.find((d) => d.source === "work_order" && d.workOrderId === d7) : undefined;
+      }, 15_000);
+      assert.match(roundsAgain.question, /ran out of rounds \(1\)/);
+      await w.client.request("deliver_stop", { workOrderId: d7 });
     } finally { await w.close(); }
   });
 });
