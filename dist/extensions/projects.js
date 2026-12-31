@@ -1403,6 +1403,8 @@ export default function piProjectsExtension(pi) {
             if (r.check) {
                 const c = r.check;
                 lines.push(`  Phase ${r.phaseIndex + 1} round ${r.number} ${r.kind} ${String(r.version ?? "").slice(0, 24)}: checks ${c.status}${c.flaky ? " (flaky)" : ""}${c.attempts ? ` after ${c.attempts} attempt(s)` : ""}${c.note ? ` — ${c.note}` : ""}`);
+                if (r.summary)
+                    lines.push(`    Summary: ${String(r.summary).slice(0, 200)}`);
             }
         for (const r of d.reviews) {
             lines.push(`  Phase ${r.phaseIndex + 1} round ${r.round} · ${r.threadId} · ${r.verdict} at ${String(r.version).slice(0, 24)}${r.findings.length ? ` (${r.findings.length} finding${r.findings.length === 1 ? "" : "s"})` : ""}`);
@@ -1439,7 +1441,7 @@ export default function piProjectsExtension(pi) {
         if (["pause", "resume", "stop"].includes(first)) {
             const result = await send(`deliver_${first}`, { workOrderId: rest || undefined });
             await refresh(need());
-            notify(ctx, first === "pause" ? `${result.id} is paused at ${result.status}. /project deliver resume ${result.id} continues.`
+            notify(ctx, first === "pause" ? `${result.id} is paused. /project deliver resume ${result.id} continues.`
                 : first === "resume" ? `${result.id} resumed (${result.status}).`
                     : `${result.id} stopped. Its outputs are kept.`);
             return;

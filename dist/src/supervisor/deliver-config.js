@@ -395,7 +395,7 @@ export function loadWorkflows(paths) {
 export function catalog(paths) {
     return [...loadWorkflows(paths).values()].map((w) => ({
         name: w.name, description: w.description, source: w.source,
-        phases: w.phases.map((p) => ({ name: p.name, description: p.description, type: p.type, output: p.output, reviewers: p.reviewers || undefined, rounds: p.rounds || undefined, check: p.check, model: p.model, thinkingLevel: p.thinkingLevel, askBeforeNext: p.askBeforeNext || undefined, instructions: p.instructions })),
+        phases: w.phases.map((p) => ({ name: p.name, description: p.description, type: p.type, output: p.output, reviewers: p.reviewers || undefined, rounds: p.rounds || undefined, check: p.check, model: p.model, thinkingLevel: p.thinkingLevel, askBeforeNext: p.askBeforeNext || undefined })),
         ...(w.errors.length ? { errors: w.errors } : {}),
     })).sort((a, b) => a.name.localeCompare(b.name));
 }

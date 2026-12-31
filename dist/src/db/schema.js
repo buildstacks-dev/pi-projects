@@ -262,6 +262,9 @@ CREATE TABLE IF NOT EXISTS work_order_rounds (
   number INTEGER NOT NULL,                      -- round number (1-based), or 1 for a work phase without review
   version TEXT NOT NULL,                        -- commit SHA or content hash of submitted files
   kind TEXT NOT NULL,                           -- commit|files
+  summary TEXT,
+  test_results TEXT,
+  known_gaps TEXT,
   check_json TEXT,
   created_at INTEGER NOT NULL,
   PRIMARY KEY (work_order_id, phase_index, number)

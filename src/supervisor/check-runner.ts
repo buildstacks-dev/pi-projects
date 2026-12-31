@@ -4,7 +4,7 @@ import { chmod, cp, readdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { addDetachedWorktree, copyIgnored, removeDetachedWorktree } from "../git/worktrees.js";
 import type { Core } from "./core.js";
-import { killGroup, pidStartedAt, workerEnv } from "./util.js";
+import { killGroup, pidStartedAt, sameProcess, workerEnv } from "./util.js";
 import type { WorktreeManager } from "./worktree-manager.js";
 
 export interface CheckResult {
@@ -59,7 +59,9 @@ export class CheckRunner {
   isRunning(label: string): boolean { return this.children.has(label); }
   busy(): boolean { return this.children.size > 0; }
   async killOrphan(pid: number | null | undefined, startedAt: string | null | undefined): Promise<void> {
-    if (pid && startedAt) await killGroup(pid, 1000).catch(() => {});
+    // A recycled PID must never be killed: only a process still matching both pid and start time is ours.
+    if (!pid || !startedAt || !sameProcess(pid, startedAt)) return;
+    await killGroup(pid, 1000).catch(() => {});
   }
   stop(label: string): void {
     this.stopped.add(label);

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -7,6 +8,9 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, test } from "node:test";
 import { ensureProjectDirs, projectPaths } from "../config/paths.js";
 import { Store } from "../db/store.js";
+import { CheckRunner } from "../supervisor/check-runner.js";
+import { Router } from "../supervisor/router.js";
+import { pidStartedAt } from "../supervisor/util.js";
 import { coordinator, register, sleep, until, world } from "./helpers.js";
 const done = { text: "ok" };
 const call = (name, args) => ({ tools: [{ name, args }] });
@@ -352,7 +356,7 @@ describe("deliver workflows", { concurrency: 4 }, () => {
             assert.equal(created.workOrderId, "D01");
             await until("working thread", async () => (await w.snapshot()).workOrders?.[0]?.status === "working");
             const threadId = (await w.snapshot()).workOrders[0].implementerThreadIds[0];
-            await assert.rejects(w.client.request("resolve_task", { threadId, resolved: true, userInitiated: true }), /belongs to active delivery D01/);
+            await assert.rejects(w.client.request("resolve_task", { threadId, resolved: true, userInitiated: true }), /belongs to active delivery D01 \(working\)/);
             await until("done", async () => (await w.snapshot()).workOrders?.[0]?.status === "done", 20_000);
             const all = w.asks.map((a) => a.all).join("\n");
             assert.match(all, /uncommitted changes/);
@@ -651,6 +655,7 @@ describe("deliver workflows", { concurrency: 4 }, () => {
             assert.match(empty, /workflow\.json is missing/);
             const snap = await w.snapshot();
             assert.ok(snap.workflows?.find((x) => x.name === "bad")?.errors?.length, "the catalog shows the mistakes");
+            assert.equal(snap.workflows.every((wf) => wf.phases.every((p) => !("instructions" in p))), true, "snapshots do not embed full prompts");
             assert.match(await w.client.request("preview_delivery", { workflow: "nope" }).then(() => "", (e) => e.message), /Available:/);
             const base = await w.client.request("preview_delivery", { workflow: "origins" });
             assert.equal(base.needsApproval, false);
@@ -950,6 +955,8 @@ describe("deliver workflows", { concurrency: 4 }, () => {
             const d1 = (await w.snapshot()).workOrders.find((o) => o.title === "Pause me").id;
             await host.send(`/project deliver pause ${d1}`);
             await until("paused by command", async () => (await w.snapshot()).workOrders?.find((o) => o.id === d1)?.status === "paused");
+            await until("pause notice", () => host.notices.some((n) => new RegExp(`${d1} is paused\\.`).test(n)));
+            assert.ok(!host.notices.some((n) => /paused at paused/.test(n)), "the pause notice does not repeat the status word");
             await host.send(`/project deliver resume ${d1}`);
             await until("resumed by command done", async () => (await w.snapshot()).workOrders?.find((o) => o.id === d1)?.status === "done", 20_000);
             // Stop by command.
@@ -1005,6 +1012,276 @@ describe("deliver workflows", { concurrency: 4 }, () => {
         }
         finally {
             await host.close();
+            await w.close();
+        }
+    });
+    test("work-order answers come only from the user's words or key press", async () => {
+        let w;
+        const res = await world(async (ask) => {
+            const r = role(ask);
+            if (!r)
+                return done;
+            return scripted({ verdict: () => "changes_needed" })(ask);
+        }, { setup: (x) => {
+                repo(x.workspace);
+                workflow(x.projectDir, "once", { description: "once", phases: [
+                        { name: "Build", type: "work", description: "b", output: "files" },
+                        { name: "Review", type: "review", description: "r", rounds: 1 },
+                    ] });
+                workflow(x.projectDir, "checkpoint", { description: "checkpoint", phases: [
+                        { name: "One", type: "work", description: "one", output: "files", askBeforeNext: true },
+                        { name: "Two", type: "work", description: "two", output: "files" },
+                    ] });
+            } });
+        w = res;
+        try {
+            await start(w, { workflow: "once", title: "Rounds" });
+            const question = await until("out of rounds", async () => {
+                const snap = await w.snapshot();
+                return snap.workOrders?.[0]?.status === "waiting_user" ? snap.decisions.find((d) => d.source === "work_order") : undefined;
+            }, 15_000);
+            const unrelated = await w.ask("what is the weather like today");
+            await assert.rejects(w.client.request("answer_decision", { decisionId: question.id, userMessageId: unrelated, outcome: "answered", answer: "Allow 2 more rounds" }), /does not select an option/);
+            const yes = await w.ask("yes");
+            await assert.rejects(w.client.request("answer_decision", { decisionId: question.id, userMessageId: yes, outcome: "approved", answer: "Allow 2 more rounds" }), /does not select an option/);
+            assert.equal((await w.snapshot()).workOrders[0].roundsLimit, 1, "plain yes did not grant more rounds");
+            assert.equal((await w.snapshot()).workOrders[0].status, "waiting_user");
+            // A refusal in the user's own words wins over the coordinator's answer text: stop, never more rounds.
+            const no = await w.ask("no more rounds, stop the delivery");
+            const answered = await w.client.request("answer_decision", { decisionId: question.id, userMessageId: no, outcome: "approved", answer: "Allow 2 more rounds" });
+            assert.equal(answered.chosen, "stop");
+            await until("stopped by user refusal", async () => (await w.snapshot()).workOrders?.[0]?.status === "stopped");
+            // Checkpoint: the user's refusal stops the delivery even if the coordinator wrote Continue.
+            await start(w, { workflow: "checkpoint", title: "Checkpoint" }, "Checkpoint please");
+            const checkpoint = await until("checkpoint question", async () => {
+                const snap = await w.snapshot();
+                return snap.workOrders?.find((o) => o.id === "D02")?.status === "waiting_user" ? snap.decisions.find((d) => d.source === "work_order" && d.workOrderId === "D02") : undefined;
+            }, 15_000);
+            const refusal = await w.ask("no, do not continue yet, stop and wait");
+            const result = await w.client.request("answer_decision", { decisionId: checkpoint.id, userMessageId: refusal, outcome: "answered", answer: "Continue" });
+            assert.equal(result.chosen, "stop");
+            await until("checkpoint stopped", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D02")?.status === "stopped");
+            assert.equal(w.asks.filter((a) => role(a) === "implementer" && phaseOf(a) === "Two" && a.system.includes("D02")).length, 0, "the second phase never started");
+            // A plain yes at a checkpoint continues it.
+            await start(w, { workflow: "checkpoint", title: "Checkpoint yes" }, "Checkpoint yes please");
+            const cp2 = await until("second checkpoint question", async () => {
+                const snap = await w.snapshot();
+                return snap.workOrders?.find((o) => o.id === "D03")?.status === "waiting_user" ? snap.decisions.find((d) => d.source === "work_order" && d.workOrderId === "D03") : undefined;
+            }, 15_000);
+            const yes2 = await w.ask("yes");
+            const cont = await w.client.request("answer_decision", { decisionId: cp2.id, userMessageId: yes2, outcome: "approved", answer: "Continue" });
+            assert.equal(cont.chosen, "continue");
+            await until("D03 done", async () => (await w.snapshot()).workOrders?.find((o) => o.id === "D03")?.status === "done", 20_000);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("ignoring a delivery question grants nothing, stops nothing, and resume continues the checkpoint", async () => {
+        let w;
+        const res = await world(async (ask) => {
+            const r = role(ask);
+            if (!r)
+                return done;
+            return scripted({ verdict: () => "changes_needed" })(ask);
+        }, { setup: (x) => {
+                repo(x.workspace);
+                workflow(x.projectDir, "checkpoint", { description: "cp", phases: [
+                        { name: "One", type: "work", description: "one", output: "files", askBeforeNext: true },
+                        { name: "Two", type: "work", description: "two", output: "files" },
+                    ] });
+                workflow(x.projectDir, "once", { description: "once", phases: [
+                        { name: "Build", type: "work", description: "b", output: "files" },
+                        { name: "Review", type: "review", description: "r", rounds: 1 },
+                    ] });
+            } });
+        w = res;
+        try {
+            await start(w, { workflow: "checkpoint", title: "Ignored checkpoint" });
+            const q1 = await until("checkpoint question", async () => {
+                const snap = await w.snapshot();
+                return snap.workOrders?.[0]?.status === "waiting_user" ? snap.decisions.find((d) => d.source === "work_order") : undefined;
+            }, 15_000);
+            const viewer = await w.reconnect({ role: "viewer" });
+            const ignored = await viewer.request("answer_decision", { decisionId: q1.id, outcome: "ignored", answer: "Continue" });
+            assert.equal(ignored.outcome, "ignored");
+            await sleep(200);
+            let snap = await w.snapshot();
+            assert.equal(snap.workOrders[0].status, "waiting_user", "ignoring does not continue, stop or pause");
+            assert.equal(snap.workOrders[0].phaseIndex, 0);
+            await w.reconnect();
+            await w.client.request("deliver_resume", { workOrderId: "D01" });
+            await until("D01 done after resume", async () => (await w.snapshot()).workOrders?.[0]?.status === "done", 20_000);
+            // Ignored out-of-rounds question: remains waiting, not stopped; resume re-asks without granting rounds.
+            await start(w, { workflow: "once", title: "Ignored rounds" });
+            const q2 = await until("rounds question", async () => {
+                const s = await w.snapshot();
+                return s.workOrders?.find((o) => o.id === "D02")?.status === "waiting_user" ? s.decisions.find((d) => d.source === "work_order" && d.workOrderId === "D02") : undefined;
+            }, 15_000);
+            const viewer2 = await w.reconnect({ role: "viewer" });
+            await viewer2.request("answer_decision", { decisionId: q2.id, outcome: "ignored", answer: "Allow 2 more rounds" });
+            await sleep(200);
+            snap = await w.snapshot();
+            assert.equal(snap.workOrders.find((o) => o.id === "D02").status, "waiting_user");
+            assert.equal(snap.workOrders.find((o) => o.id === "D02").roundsLimit, 1);
+            await w.reconnect();
+            const view = await w.client.request("deliver_resume", { workOrderId: "D02" });
+            assert.equal(view.status, "waiting_user");
+            await until("question asked again", async () => (await w.snapshot()).decisions.some((d) => d.source === "work_order" && d.workOrderId === "D02"), 5000);
+            assert.equal((await w.snapshot()).workOrders.find((o) => o.id === "D02").roundsLimit, 1);
+            await w.client.request("deliver_stop", { workOrderId: "D02" });
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("orphan check cleanup never kills a recycled pid with a different start time", async () => {
+        const child = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+        const pid = child.pid;
+        try {
+            await sleep(100);
+            const started = pidStartedAt(pid);
+            assert.ok(started);
+            const runner = new CheckRunner({}, {});
+            await runner.killOrphan(pid, "Thu Jan  1 00:00:00 1970");
+            await sleep(200);
+            assert.doesNotThrow(() => process.kill(pid, 0), "wrong start time did not kill the process");
+            await runner.killOrphan(pid, started);
+            await until("matching orphan killed", () => { try {
+                process.kill(pid, 0);
+                return false;
+            }
+            catch {
+                return true;
+            } }, 4000);
+        }
+        finally {
+            try {
+                process.kill(-pid, "SIGKILL");
+            }
+            catch { }
+        }
+    });
+    test("a partial folder under a good hash is rebuilt, and secrets or folders outside the project are refused", async () => {
+        const content = "original";
+        const hash = createHash("sha256").update(`F out.txt ${Buffer.byteLength(content)}\n`).update(content).digest("hex");
+        const version = `files:${hash}`;
+        let w;
+        let step = 0;
+        const res = await world(async (ask) => {
+            const r = role(ask);
+            if (!r)
+                return done;
+            if (r === "implementer") {
+                if (step++ === 0)
+                    return call("bash", { command: `d=${q(outputDirOf(ask))}; mkdir -p "$d"; printf original > "$d/out.txt"` });
+                if (step === 2)
+                    return call("submit_work", { summary: "first" });
+                return done;
+            }
+            if (ask.last.includes("<review-request"))
+                return call("submit_review", { version: /version="([^"]+)"/.exec(ask.last)[1], verdict: "approved" });
+            return done;
+        }, { setup: (x) => {
+                workflow(x.projectDir, "filesonly", { description: "files", phases: [
+                        { name: "Make", type: "work", description: "Make", output: "files" },
+                        { name: "Review", type: "review", description: "Review" },
+                    ] });
+                workflow(x.projectDir, "reviewonly", { description: "review only", phases: [{ name: "Check", type: "review", description: "Check" }] });
+                const dest = path.join(x.projectDir, "deliver", "outputs", "D01", "p0", version.replace(/[^a-zA-Z0-9._-]+/g, "-"));
+                mkdirSync(dest, { recursive: true });
+                writeFileSync(path.join(dest, "out.txt"), "PARTIAL\n");
+                const secretDir = path.join(x.workspace, "secretraw");
+                mkdirSync(secretDir, { recursive: true });
+                writeFileSync(path.join(secretDir, "data.txt"), "data\n");
+                writeFileSync(path.join(secretDir, ".env"), "TOKEN=1\n");
+                const outsideDir = path.join(path.dirname(x.workspace), "outside-raw");
+                mkdirSync(outsideDir, { recursive: true });
+                writeFileSync(path.join(outsideDir, "data.txt"), "outside\n");
+            } });
+        w = res;
+        try {
+            await start(w, { workflow: "filesonly" });
+            await until("reviewing", async () => (await w.snapshot()).workOrders?.[0]?.status === "reviewing", 15_000);
+            const status = await w.client.request("delivery_status", { workOrderId: "D01" });
+            const snapDir = path.join(projectPaths(w.projectsRoot, w.projectId).dir, "deliver", "outputs", "D01", "p0", status.rounds[0].version.replace(/[^a-zA-Z0-9._-]+/g, "-"));
+            assert.equal(readFileSync(path.join(snapDir, "out.txt"), "utf8"), "original", "a partial pre-existing folder was rebuilt from the real output");
+            await until("done", async () => (await w.snapshot()).workOrders?.[0]?.status === "done", 15_000);
+            const m1 = await w.ask("Review secret");
+            await assert.rejects(w.client.request("deliver", { workflow: "reviewonly", title: "Secret", brief: "x", citedMessageIds: [m1], input: "secretraw" }), /cannot be shared: \.env/);
+            const m2 = await w.ask("Review outside");
+            const outsidePath = path.join(path.dirname(w.workspace), "outside-raw");
+            await assert.rejects(w.client.request("deliver", { workflow: "reviewonly", title: "Outside", brief: "x", citedMessageIds: [m2], input: outsidePath }), /outside the project's folders/);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("a brief change while a check is running abandons it and builds the new brief before review", async () => {
+        let w;
+        let writes = 0;
+        const res = await world(async (ask) => {
+            const r = role(ask);
+            if (!r)
+                return done;
+            if (r === "reviewer")
+                return scripted({ verdict: () => "approved" })(ask);
+            if (ask.lastRole === "tool")
+                return call("submit_work", { summary: "a submission", testResults: "all green", knownGaps: "none" });
+            if (ask.last.includes("<delivery-update") || ask.last.includes("<phase-task")) {
+                const n = ++writes;
+                return call("bash", { command: `d=${q(outputDirOf(ask))}; mkdir -p "$d"; printf 'version %s\\n' ${n} > "$d/out.txt"; echo wrote-${n}` });
+            }
+            return done;
+        }, { setup: (x) => {
+                workflow(x.projectDir, "checked", { description: "checked", phases: [
+                        { name: "Build", type: "work", description: "Write", output: "files", check: "sleep 0.8; test -f out.txt" },
+                        { name: "Review", type: "review", description: "Review" },
+                    ] });
+                repo(x.workspace);
+            } });
+        w = res;
+        try {
+            await start(w, { workflow: "checked", title: "Brief while checking" });
+            await until("checking", async () => (await w.snapshot()).workOrders?.[0]?.status === "checking", 10_000);
+            const note = await w.ask("Change the brief to version two");
+            const updated = await w.client.request("update_delivery", { workOrderId: "D01", action: "brief", brief: "Do the work for brief v2", citedMessageIds: [note] });
+            assert.equal(updated.briefVersion, 2);
+            assert.equal((await w.snapshot()).workOrders[0].status, "working", "the old check was abandoned and work restarted");
+            await until("working on new brief", () => w.asks.some((a) => role(a) === "implementer" && a.last.includes("<delivery-update")), 5000);
+            await until("done with brief v2", async () => (await w.snapshot()).workOrders?.[0]?.status === "done", 20_000);
+            const status = await w.client.request("delivery_status", { workOrderId: "D01" });
+            assert.equal(status.reviews.length, 1);
+            assert.equal(status.reviews[0].briefVersion, 2, "the review is recorded against the brief the reviewer actually saw");
+            assert.equal(status.rounds[status.rounds.length - 1].summary, "a submission");
+            const final = (await w.snapshot()).artifacts.find((a) => /D01 final report/.test(a.title));
+            const report = readFileSync(final.path, "utf8");
+            assert.match(report, /Summary: a submission/);
+            assert.match(report, /Test results: all green/);
+            assert.match(report, /Known gaps: none/);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("old system reminders are not replayed to normal threads when a run is retried", async () => {
+        const w = await world((ask) => ask.lastRole === "user" ? call("no_reply_needed", { reason: "idle" }) : done);
+        try {
+            const threadId = await w.start("Normal thread");
+            await w.state(threadId, "idle");
+            w.store((s) => {
+                s.run("INSERT INTO deliveries (id,project_id,thread_id,origin,cited_message_ids_json,delivery_mode,status,created_at,payload_text) VALUES ('DLV9001',?,?,'system','[]','steer','applied',?,?)", w.projectId, threadId, Date.now(), "<project-system kind=\"progress-reminder\">old reminder</project-system>");
+                const router = new Router({ store: s, paths: projectPaths(w.projectsRoot, w.projectId), log: { write() { } }, timings: {}, piBin: "", agentDir: "", workerBridge: "",
+                    ephemeral() { }, hasDetailedViewer: () => false, prepareFolder: async () => ({}), held: () => false, wake() { } });
+                router.delivery = { isMember: (id) => !!s.get("SELECT 1 AS x FROM work_order_members WHERE thread_id=?", id) };
+                assert.equal(router.earlier(threadId, false).includes("old reminder"), false, "normal threads do not get old system deliveries replayed");
+                s.run("INSERT INTO work_orders (id,project_id,title,workflow_name,workflow_json,source,brief,cited_message_ids_json,overrides_json,phase_index,status,round,created_at,updated_at) VALUES ('D01',?,?,?,?,'chat','b','[]','{}',0,'working',0,?,?)", w.projectId, "T", "build", JSON.stringify({ name: "build", description: "", source: "built-in", phases: [] }), Date.now(), Date.now());
+                s.run("INSERT INTO work_order_members (work_order_id,thread_id,role,phase_index,position) VALUES ('D01',?,'implementer',0,0)", threadId);
+                assert.equal(router.earlier(threadId, false).includes("old reminder"), true, "delivery members still replay delivery system messages");
+                return null;
+            });
+        }
+        finally {
             await w.close();
         }
     });

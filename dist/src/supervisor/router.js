@@ -204,6 +204,20 @@ function optionLabels(decision) {
         return [];
     }
 }
+function optionEntries(decision) {
+    if (!decision.options_json)
+        return [];
+    try {
+        const raw = JSON.parse(decision.options_json);
+        if (!Array.isArray(raw))
+            return [];
+        return raw.map((o, i) => typeof o === "string" ? { id: String(i + 1), label: o } : { id: String(o?.id ?? i + 1), label: String(o?.label ?? "") })
+            .filter((o) => o.id || o.label);
+    }
+    catch {
+        return [];
+    }
+}
 /** An option that grants something. Labels such as "Proceed once" count too, although they do not start with allow or yes. */
 function grants(info) {
     return info.choice === "allow" || (info.choice === undefined && ["once", "generic", "session", "always"].includes(info.scope));
@@ -324,8 +338,10 @@ export class Router {
      * task" names a task. Agent output is not included, and neither are old answers to questions: they approved only what was asked then.
      */
     earlier(threadId, retry) {
+        const member = !!this.delivery?.isMember(threadId);
         const rows = this.store.all("SELECT * FROM deliveries WHERE thread_id=? AND origin IN ('task','project_relay','direct_thread','system') ORDER BY created_at, id", threadId)
-            .filter((d) => d.status === "applied" || (retry && d.origin === "task"));
+            .filter((d) => d.status === "applied" || (retry && d.origin === "task"))
+            .filter((d) => d.origin !== "system" || member);
         const texts = rows.map((d) => this.compose(d).message.replace(` delivery="${d.id}"`, ""));
         let room = 60_000 - (texts[0]?.length ?? 0);
         const kept = texts.filter((_t, i) => i === 0);
@@ -677,6 +693,48 @@ export class Router {
             this.store.emit("decision_answered", this.store.get("SELECT thread_id FROM decisions WHERE id=?", id).thread_id, { id, outcome: "cancelled" });
     }
     /**
+     * A delivery question is answered by the user's own words or key press. A coordinator's interpretation is not trusted for it:
+     * the option is matched against the user's message (or the option the user selected directly), and a plain yes never grants
+     * extra rounds or widens anything.
+     */
+    workOrderOption(decision, message, answer, direct) {
+        const options = optionEntries(decision);
+        if (direct) {
+            const wanted = normalizeText(answer);
+            const picked = options.find((o) => normalizeText(o.id) === wanted || normalizeText(o.label) === wanted || legacyText(o.label) === legacyText(answer));
+            if (!picked)
+                throw new WireError("BAD_REQUEST", `answer must be one of: ${options.map((o) => o.label || o.id).join(" | ") || "(no options)"}`);
+            return picked;
+        }
+        if (!message)
+            throw new WireError("BAD_REQUEST", `${decision.id} needs the user's own message`);
+        const parsed = this.addressed(message);
+        if (!this.isBound(decision, message, parsed, true))
+            throw new WireError("NEEDS_CONFIRM", `${message.id} does not answer ${decision.id}`, { title: `answer ${decision.id}?`, question: decision.question, words: message.body });
+        const variants = new Set(wordingVariants(parsed.words).map((v) => normalizeText(v)));
+        const words = normalizeText(parsed.words);
+        const plainYes = isPlainApproval(parsed.words);
+        const refusal = NO_WORDS.has(words) || /^(no|not yet|wait|do not|don't|stop)\b/.test(words);
+        const byLabel = options.find((o) => variants.has(normalizeText(o.label)) || variants.has(normalizeText(o.id)));
+        if (byLabel)
+            return byLabel;
+        const more = options.find((o) => o.id === "more");
+        if (more && [...variants].some((v) => /^(yes )?(allow )?((2|two) )?more rounds$|^(yes )?more rounds$|^(yes )?allow more rounds$/.test(v)))
+            return more;
+        const cont = options.find((o) => o.id === "continue"), stop = options.find((o) => o.id === "stop");
+        if (cont && stop) {
+            if (plainYes)
+                return cont;
+            if (refusal)
+                return stop;
+            throw new WireError("BAD_REQUEST", `${message.id} does not plainly select an option for ${decision.id}. Ask the user to choose one of: ${options.map((o) => o.label).join(" | ")}`);
+        }
+        // Multi-option questions such as out-of-rounds: a plain yes never grants extra work, only a named option does.
+        if (refusal && stop)
+            return stop;
+        throw new WireError("BAD_REQUEST", `${message.id} does not select an option for ${decision.id}. Ask the user to choose one of: ${options.map((o) => o.label).join(" | ")}`);
+    }
+    /**
      * Records what the user decided. It checks who wrote the answer and when, never what the words mean: that judgment belongs to the
      * agent that read them. Viewers pass `direct` instead of a message when the user picked an option with a key.
      */
@@ -689,7 +747,7 @@ export class Router {
             if (decision.source === "rpc_ui")
                 this.store.after(() => answerDialog(decision, dialogResponse(decision, "declined", "")));
             if (decision.source === "work_order") {
-                this.workOrderChoice(decision, outcome, "The user ignored this question.");
+                this.workOrderChoice(decision, outcome, "ignore", "Ignored");
                 return { decisionId: decision.id, threadId: decision.thread_id, outcome };
             }
             // A finished worktree must not start another run just to repeat the question.
@@ -702,6 +760,7 @@ export class Router {
         const direct = role === "viewer";
         const message = direct ? null : this.userReplyAfter(decision, b.userMessageId);
         const by = direct || b.confirmed === true ? "user" : "coordinator";
+        let workOrderChosen = null;
         if (message) {
             // Saying no is always safe. Everything a paused dialog accepts, and every yes, needs the user's own clear word or a key press.
             const { source, rpc_method: method } = decision;
@@ -721,7 +780,7 @@ export class Router {
                     answer = this.approvedToolAnswer(decision, message, answer, b.confirmed);
             }
             else if (source === "work_order") {
-                // The work-order question is a normal question with options; the coordinator interprets the user's reply, as for tool questions.
+                workOrderChosen = this.workOrderOption(decision, message, answer, false);
             }
             else if (outcome !== "declined") {
                 if (method !== "confirm")
@@ -730,9 +789,10 @@ export class Router {
             }
         }
         if (decision.source === "work_order") {
-            this.settleDecision(decision, outcome, answer, by, message?.id ?? null);
-            this.workOrderChoice(decision, outcome, answer);
-            return { decisionId: decision.id, threadId: decision.thread_id, outcome };
+            const chosen = workOrderChosen ?? this.workOrderOption(decision, null, answer, true);
+            this.settleDecision(decision, outcome, chosen.label, by, message?.id ?? null);
+            this.workOrderChoice(decision, outcome, chosen.id, chosen.label);
+            return { decisionId: decision.id, threadId: decision.thread_id, outcome, chosen: chosen.id };
         }
         if (decision.source === "rpc_ui") {
             const response = dialogResponse(decision, outcome, answer);

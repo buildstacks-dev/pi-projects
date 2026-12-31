@@ -3,7 +3,7 @@ import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readSync } f
 import { chmod, cp, readdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { addDetachedWorktree, copyIgnored, removeDetachedWorktree } from "../git/worktrees.js";
-import { killGroup, pidStartedAt, workerEnv } from "./util.js";
+import { killGroup, pidStartedAt, sameProcess, workerEnv } from "./util.js";
 function tailFile(file, lines = 80) {
     let fd;
     try {
@@ -45,8 +45,10 @@ export class CheckRunner {
     isRunning(label) { return this.children.has(label); }
     busy() { return this.children.size > 0; }
     async killOrphan(pid, startedAt) {
-        if (pid && startedAt)
-            await killGroup(pid, 1000).catch(() => { });
+        // A recycled PID must never be killed: only a process still matching both pid and start time is ours.
+        if (!pid || !startedAt || !sameProcess(pid, startedAt))
+            return;
+        await killGroup(pid, 1000).catch(() => { });
     }
     stop(label) {
         this.stopped.add(label);

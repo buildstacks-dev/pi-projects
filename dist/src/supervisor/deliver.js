@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { addDetachedWorktree, authorIfMissing, copyIgnored, ensureBranchWorktree, freeBranch, resolveCommit, removeDetachedWorktree, worktreeStatus, } from "../git/worktrees.js";
 import { formatBriefUpdate, formatCheckFailure, formatDeliveryMessage, formatDeliveryReminder, formatPhaseTask, formatReviewRequest, formatReviewsHandover, titleFrom, } from "../protocol/relay.js";
 import { WireError } from "../protocol/wire.js";
 import { isInside, realOrSelf } from "../config/paths.js";
-import { stageArtifact } from "./artifacts.js";
+import { checkedPath, isSensitive, stageArtifact } from "./artifacts.js";
+import { allowedRoots } from "./core.js";
 import { CheckRunner } from "./check-runner.js";
 import { catalog, loadWorkflows, resolveDeliveryWorkflow, snapshotWorkflow, } from "./deliver-config.js";
 import { modelName } from "./router.js";
@@ -15,6 +16,41 @@ const TERMINAL = ["done", "stopped", "failed"];
 const MAX_OUTPUT_BYTES = 50 * 1024 * 1024;
 const clip = (value, max) => (value.length > max ? `${value.slice(0, max)}\n… (${value.length - max} more characters)` : value);
 const safe = (value) => value.replace(/[^a-zA-Z0-9._-]+/g, "-");
+/** Read-only copies use 0555 directories; make a tree writable again before removing it. */
+function forceRemove(target) {
+    if (!existsSync(target))
+        return;
+    const unlock = (dir) => {
+        try {
+            chmodSync(dir, 0o700);
+        }
+        catch { }
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+            if (entry.isSymbolicLink())
+                continue;
+            const child = path.join(dir, entry.name);
+            if (entry.isDirectory())
+                unlock(child);
+            else
+                try {
+                    chmodSync(child, 0o600);
+                }
+                catch { }
+        }
+    };
+    const info = lstatSync(target);
+    if (info.isDirectory()) {
+        unlock(target);
+        rmSync(target, { recursive: true, force: true, maxRetries: 3 });
+    }
+    else {
+        try {
+            chmodSync(target, 0o600);
+        }
+        catch { }
+        rmSync(target, { force: true });
+    }
+}
 /** Walks an output folder, refusing empty folders, links outside it, special files and oversized results. */
 function inspectOutputFolder(root) {
     const resolvedRoot = realOrSelf(root);
@@ -25,6 +61,8 @@ function inspectOutputFolder(root) {
     const walk = (dir, relDir) => {
         for (const name of readdirSync(dir).sort()) {
             const abs = path.join(dir, name), rel = relDir ? `${relDir}/${name}` : name;
+            if (isSensitive(abs))
+                throw new WireError("BAD_REQUEST", `The output folder has a secret file that cannot be shared: ${rel}`);
             const info = lstatSync(abs);
             if (info.isSymbolicLink()) {
                 let real;
@@ -78,24 +116,42 @@ function snapshotFolder(source, dest, version) {
     const inspected = inspectOutputFolder(source);
     if (inspected.version !== version)
         throw new WireError("BAD_REQUEST", "The output folder changed while it was being submitted. Try submit_work again.");
-    if (!existsSync(dest)) {
-        mkdirSync(dest, { recursive: true, mode: 0o700 });
+    if (existsSync(dest)) {
+        try {
+            if (inspectOutputFolder(dest).version === version)
+                return { version, path: dest };
+        }
+        catch { }
+        // A partial or wrong folder must never be trusted under a good hash.
+        forceRemove(dest);
+    }
+    const temp = `${dest}.tmp-${process.pid}-${Date.now()}`;
+    try {
+        mkdirSync(temp, { recursive: true, mode: 0o700 });
         for (const dir of inspected.dirs)
-            mkdirSync(path.join(dest, dir), { recursive: true, mode: 0o755 });
+            mkdirSync(path.join(temp, dir), { recursive: true, mode: 0o755 });
         for (const file of inspected.files) {
-            const target = path.join(dest, file.rel);
+            const target = path.join(temp, file.rel);
             mkdirSync(path.dirname(target), { recursive: true, mode: 0o755 });
             copyFileSync(file.abs, target);
             chmodSync(target, 0o444);
         }
-        for (const dir of inspected.dirs)
-            chmodSync(path.join(dest, dir), 0o755);
-        chmodSync(dest, 0o755);
+        for (const dir of [...inspected.dirs].sort((a, b) => b.length - a.length))
+            chmodSync(path.join(temp, dir), 0o555);
+        chmodSync(temp, 0o555);
+        if (inspectOutputFolder(temp).version !== version)
+            throw new WireError("BAD_REQUEST", "The submitted copy did not match the content hash. Try submit_work again.");
+        mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
+        renameSync(temp, dest);
+    }
+    catch (error) {
+        forceRemove(temp);
+        throw error;
     }
     return { version, path: dest };
 }
 function copyFolderReadonly(source, dest) {
-    rmSync(dest, { recursive: true, force: true });
+    forceRemove(dest);
     mkdirSync(dest, { recursive: true, mode: 0o700 });
     const walk = (from, to) => {
         for (const name of readdirSync(from).sort()) {
@@ -116,7 +172,7 @@ function copyFolderReadonly(source, dest) {
     walk(source, dest);
     const lock = (dir) => { for (const entry of readdirSync(dir, { withFileTypes: true }))
         if (entry.isDirectory())
-            lock(path.join(dir, entry.name)); chmodSync(dir, 0o755); };
+            lock(path.join(dir, entry.name)); chmodSync(dir, 0o555); };
     lock(dest);
 }
 function reviewFolderPath(projectDir, orderId, phaseIndex, position) {
@@ -280,7 +336,7 @@ export class DeliveryManager {
         return {
             order: this.view(order), workflow: { name: workflow.name, description: workflow.description, source: workflow.source },
             members: this.members(order.id).map((m) => ({ threadId: m.thread_id, role: m.role, phaseIndex: m.phase_index, phaseName: workflow.phases[m.phase_index]?.name ?? "", position: m.position, model: m.model, thinkingLevel: m.thinking_level, branch: m.branch, worktreePath: m.worktree_path, outputDir: m.output_dir })),
-            rounds: this.store.all("SELECT * FROM work_order_rounds WHERE work_order_id=? ORDER BY phase_index, number", order.id).map((r) => ({ phaseIndex: r.phase_index, number: r.number, version: r.version, kind: r.kind, check: r.check_json ? JSON.parse(r.check_json) : null, createdAt: r.created_at })),
+            rounds: this.store.all("SELECT * FROM work_order_rounds WHERE work_order_id=? ORDER BY phase_index, number", order.id).map((r) => ({ phaseIndex: r.phase_index, number: r.number, version: r.version, kind: r.kind, summary: r.summary ?? null, testResults: r.test_results ?? null, knownGaps: r.known_gaps ?? null, check: r.check_json ? JSON.parse(r.check_json) : null, createdAt: r.created_at })),
             reviews: this.store.all("SELECT * FROM work_order_reviews WHERE work_order_id=? ORDER BY phase_index, round, thread_id", order.id).map((r) => ({ phaseIndex: r.phase_index, round: r.round, threadId: r.thread_id, version: r.version, briefVersion: r.brief_version, verdict: r.verdict, findings: JSON.parse(r.findings_json), createdAt: r.created_at })),
             answers: this.store.all("SELECT * FROM work_order_answers WHERE work_order_id=? ORDER BY created_at", order.id),
             decisions: this.store.all("SELECT * FROM decisions WHERE work_order_id=? ORDER BY created_at", order.id).map((d) => ({ id: d.id, status: d.status, outcome: d.outcome, answer: d.answer_json ? JSON.parse(d.answer_json) : null, question: d.question })),
@@ -428,8 +484,16 @@ export class DeliveryManager {
                 throw new WireError("BAD_REQUEST", `Workflow "${loaded.name}" starts with a review phase, so give an input: a folder path or a commit to review.`);
             const candidate = path.resolve(project.workspace_root, raw);
             if (existsSync(candidate) && statSync(candidate).isDirectory()) {
-                const inspected = inspectOutputFolder(candidate);
-                input = { kind: "files", source: realOrSelf(candidate), version: inspected.version };
+                // A review-only input is read by the supervisor and copied into project data, so it must be inside the project's allowed folders and never a secret.
+                const safeDir = checkedPath(raw, project.workspace_root, allowedRoots(this.store));
+                let inspected;
+                try {
+                    inspected = inspectOutputFolder(safeDir);
+                }
+                catch (error) {
+                    throw new WireError("BAD_REQUEST", error.message);
+                }
+                input = { kind: "files", source: realOrSelf(safeDir), version: inspected.version };
             }
             else {
                 const repo = await this.inspectRepoForDelivery(project);
@@ -686,6 +750,12 @@ export class DeliveryManager {
             this.store.tx(() => this.store.run("UPDATE work_order_members SET output_dir=? WHERE work_order_id=? AND thread_id=?", outputDir, order.id, member.thread_id));
         this.store.tx(() => this.store.run("UPDATE threads SET cwd=?, rev=rev+1 WHERE id=?", project.workspace_root, member.thread_id));
         return { outputWhere: outputDir, branch: null };
+    }
+    workLocation(order, member) {
+        const phase = this.phases(order)[member.phase_index];
+        if (phase.output === "files")
+            return `Put the result here: ${member.output_dir ?? this.outputWorkDir(order, member.phase_index)}`;
+        return `Commit on branch ${member.branch} in ${member.worktree_path}`;
     }
     async advanceWorkPhase(order) {
         const phaseIndex = order.phase_index;
@@ -962,6 +1032,26 @@ export class DeliveryManager {
             this.store.emit("work_order_updated", null, { id: orderId, round, reviewing: true });
         });
     }
+    askOutOfRounds(order, phaseIndex, round) {
+        const phase = this.phases(order)[phaseIndex];
+        const workIndex = phaseIndex - 1;
+        this.setStatus(order.id, "waiting_user", `Round ${round} of "${phase.name}" ended with blocking findings after ${phase.rounds} round(s).`, { waitingAction: "more_rounds" });
+        const pending = this.store.get("SELECT id FROM decisions WHERE work_order_id=? AND status='pending'", order.id);
+        if (!pending) {
+            const primary = this.implementerForPhase(order.id, workIndex) ?? this.reviewersForPhase(order.id, phaseIndex)[0];
+            if (primary)
+                this.router.insertDecision({
+                    threadId: primary.thread_id, runId: null, source: "work_order", kind: "question", workOrderId: order.id,
+                    question: `${order.id} ran out of rounds (${phase.rounds}) in "${phase.name}". Round ${round} still has blocking findings. What next?`,
+                    options: [
+                        { id: "more", label: "Allow 2 more rounds", description: "The work thread fixes the findings and reviewers look again." },
+                        { id: "pause", label: "Leave it open and pause", description: "Keep the result as it is. Resume later to continue." },
+                        { id: "stop", label: "Stop the delivery", description: "Stop its threads and keep the outputs." },
+                    ], freeform: true,
+                });
+        }
+        this.store.emit("work_order_updated", null, { id: order.id, waitingForUser: true });
+    }
     processReviews(orderId, phaseIndex, round) {
         const order = this.find(orderId);
         if (order.status === "paused")
@@ -990,21 +1080,7 @@ export class DeliveryManager {
             return;
         }
         if (order.round >= phase.rounds) {
-            this.setStatus(order.id, "waiting_user", `Round ${round} of "${phase.name}" ended with blocking findings after ${phase.rounds} round(s).`, { waitingAction: "more_rounds" });
-            const pending = this.store.get("SELECT id FROM decisions WHERE work_order_id=? AND status='pending'", order.id);
-            if (!pending) {
-                const primary = this.implementerForPhase(orderId, workIndex) ?? this.reviewersForPhase(orderId, phaseIndex)[0];
-                if (primary)
-                    this.router.insertDecision({
-                        threadId: primary.thread_id, runId: null, source: "work_order", kind: "question", workOrderId: orderId,
-                        question: `${orderId} ran out of rounds (${phase.rounds}) in "${phase.name}". Round ${round} still has blocking findings. What next?`,
-                        options: [
-                            { id: "more", label: "Allow 2 more rounds", description: "The work thread fixes the findings and reviewers look again." },
-                            { id: "pause", label: "Leave it open and pause", description: "Keep the result as it is. Resume later to continue." },
-                            { id: "stop", label: "Stop the delivery", description: "Stop its threads and keep the outputs." },
-                        ], freeform: true,
-                    });
-            }
+            this.askOutOfRounds(order, phaseIndex, round);
             return;
         }
         this.setStatus(order.id, "fixing", `Reviews for round ${round} of "${phase.name}" need changes`, { phaseIndex: workIndex, waitingAction: null });
@@ -1094,7 +1170,15 @@ export class DeliveryManager {
             if (missing.length)
                 throw new WireError("BAD_REQUEST", `Answer every finding from round ${order.round}: missing ${missing.join(", ")}`);
         }
-        return { orderId: order.id, phaseIndex: member.phase_index, kind, version, commit, snapshotDir, answers };
+        const note = (value, field) => {
+            if (value === undefined || value === null)
+                return null;
+            if (typeof value !== "string")
+                throw new WireError("BAD_REQUEST", `${field} must be text`);
+            return value.trim().slice(0, 4000) || null;
+        };
+        return { orderId: order.id, phaseIndex: member.phase_index, kind, version, commit, snapshotDir,
+            summary: note(b.summary, "summary"), testResults: note(b.testResults, "testResults"), knownGaps: note(b.knownGaps, "knownGaps"), answers };
     }
     submitWork(threadId, b, facts) {
         const order = this.find(facts.orderId);
@@ -1103,7 +1187,7 @@ export class DeliveryManager {
         for (const answer of facts.answers) {
             this.store.run("INSERT OR REPLACE INTO work_order_answers (work_order_id,finding_id,answer,detail,version,created_at) VALUES (?,?,?,?,?,?)", order.id, answer.finding, answer.answer, answer.detail ?? null, facts.version, now);
         }
-        this.store.run("INSERT OR REPLACE INTO work_order_rounds (work_order_id,phase_index,number,version,kind,check_json,created_at) VALUES (?,?,?,?,?,?,?)", order.id, facts.phaseIndex, nextRound, facts.version, facts.kind, JSON.stringify({ status: "pending", version: facts.version, kind: facts.kind }), now);
+        this.store.run("INSERT OR REPLACE INTO work_order_rounds (work_order_id,phase_index,number,version,kind,summary,test_results,known_gaps,check_json,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)", order.id, facts.phaseIndex, nextRound, facts.version, facts.kind, facts.summary, facts.testResults, facts.knownGaps, JSON.stringify({ status: "pending", version: facts.version, kind: facts.kind }), now);
         this.store.run("UPDATE work_order_members SET reminders=0, retries=0 WHERE work_order_id=? AND thread_id=?", order.id, threadId);
         if (order.status === "paused") {
             this.setStatus(order.id, "paused", `Paused after submit_work on ${facts.version.slice(0, 24)}`, { phaseIndex: facts.phaseIndex, resumeStatus: "checking" });
@@ -1130,6 +1214,9 @@ export class DeliveryManager {
             throw new WireError("BAD_REQUEST", `${order.id} has no submitted version to review`);
         if (this.store.get("SELECT 1 AS x FROM work_order_reviews WHERE work_order_id=? AND phase_index=? AND round=? AND thread_id=?", order.id, member.phase_index, round, threadId))
             throw new WireError("BAD_REQUEST", `${threadId} already submitted a review for round ${round}. Only one verdict per round.`);
+        const requested = this.store.get("SELECT 1 AS x FROM deliveries WHERE thread_id=? AND origin='system' AND status='applied' AND routing_reason LIKE ?", threadId, `% ${order.id} p${member.phase_index} R${round}`);
+        if (!requested)
+            throw new WireError("BAD_REQUEST", `The review request for ${order.id} round ${round} has not reached ${threadId} yet. Wait for the new request and review that version.`);
         let version = String(b.version ?? b.commit ?? "").trim();
         if (!version)
             throw new WireError("BAD_REQUEST", "version is required");
@@ -1196,57 +1283,54 @@ export class DeliveryManager {
         stageArtifact(this.store, this.paths.objects, { file, title: `${order.id} ${phase.name} review · ${threadId}`, producer: "worker", threadId, pinned: false });
     }
     // Decisions ------------------------------------------------------------------------------------------------------------------
-    onDecision(decision, outcome, answer) {
+    /** Called by the Router with the option matched from the user's own words or key press; never from a coordinator's wording. */
+    onDecision(decision, outcome, chosenId, chosenLabel) {
         if (!decision.work_order_id)
             return;
         const order = this.find(decision.work_order_id);
         if (order.status !== "waiting_user")
             return;
         const action = order.waiting_action;
-        const text = `${outcome} ${answer}`.toLowerCase();
+        if (chosenId === "ignore" || outcome === "ignored")
+            return; // Ignoring grants nothing, stops nothing and leaves the question for the user to revisit.
         this.store.tx(() => {
             const latest = this.find(order.id);
             if (latest.status !== "waiting_user")
                 return;
             if (action === "continue") {
-                if ((/stop|declin|no\b/.test(text) && !/continue|go on|yes|allow/.test(text)) || outcome === "declined") {
+                if (chosenId === "continue") {
+                    const completed = latest.phase_index;
+                    this.store.run("UPDATE work_orders SET waiting_action=NULL WHERE id=?", latest.id);
+                    this.advanceAfterCompletedPhase(this.find(latest.id), completed);
+                }
+                else if (chosenId === "stop")
                     this.stop(latest.id);
-                    return;
-                }
-                if (outcome === "ignored") {
-                    this.setStatus(latest.id, "paused", "The user ignored the continue question", { resumeStatus: "working" });
-                    return;
-                }
-                const completed = latest.phase_index;
-                this.store.run("UPDATE work_orders SET waiting_action=NULL WHERE id=?", latest.id);
-                this.advanceAfterCompletedPhase(this.find(latest.id), completed);
                 return;
             }
             if (action === "more_rounds") {
-                if (outcome === "ignored" || (/stop|declin|no\b/.test(text) && !/pause|leave|more|round|allow/.test(text))) {
-                    this.stop(latest.id);
-                    return;
-                }
                 const phases = this.phases(latest);
                 const reviewIndex = latest.phase_index;
                 const workIndex = reviewIndex - 1;
                 const phase = phases[reviewIndex];
-                const extended = phase.rounds + 2;
-                phases[reviewIndex] = { ...phase, rounds: extended };
-                const workflow = this.workflow(latest);
-                workflow.phases = phases;
-                this.store.run("UPDATE work_orders SET workflow_json=? WHERE id=?", JSON.stringify(workflow), latest.id);
                 const reviews = this.reviewsFor(latest.id, reviewIndex, latest.round);
                 const member = this.implementerForPhase(latest.id, workIndex);
-                if (outcome === "ignored") {
-                    this.setStatus(latest.id, "paused", "The user ignored the round question", { resumeStatus: "fixing", phaseIndex: workIndex, waitingAction: null });
+                if (chosenId === "stop") {
+                    this.stop(latest.id);
                     return;
                 }
-                const pause = /pause|leave|open/.test(text) && !/more|round|allow/.test(text);
-                if (pause)
-                    this.setStatus(latest.id, "paused", `Paused after round ${latest.round}; resume to continue`, { phaseIndex: workIndex, resumeStatus: "fixing", waitingAction: null });
-                else
+                if (chosenId === "more") {
+                    const extended = phase.rounds + 2;
+                    phases[reviewIndex] = { ...phase, rounds: extended };
+                    const workflow = this.workflow(latest);
+                    workflow.phases = phases;
+                    this.store.run("UPDATE work_orders SET workflow_json=? WHERE id=?", JSON.stringify(workflow), latest.id);
                     this.setStatus(latest.id, "fixing", `The user allowed more rounds (${extended} total)`, { phaseIndex: workIndex, waitingAction: null });
+                }
+                else if (chosenId === "pause") {
+                    this.setStatus(latest.id, "paused", `Paused after round ${latest.round}; resume to continue`, { phaseIndex: workIndex, resumeStatus: "fixing", waitingAction: null });
+                }
+                else
+                    return;
                 if (member && reviews.length) {
                     const latestOrder = this.find(latest.id);
                     const workPhase = phases[workIndex];
@@ -1262,7 +1346,7 @@ export class DeliveryManager {
                 return;
             }
             if (action === "check_setup") {
-                if (/stop/.test(text)) {
+                if (chosenId === "stop") {
                     this.stop(latest.id);
                     return;
                 }
@@ -1365,6 +1449,23 @@ export class DeliveryManager {
             });
             order = this.find(order.id);
         }
+        if (order.status === "checking" || (order.status === "paused" && order.resume_status === "checking")) {
+            const workIndex = order.phase_index;
+            const paused = order.status === "paused";
+            this.checks.stop(`${order.id}-p${workIndex}-r${order.round + 1}`);
+            this.setStatus(order.id, paused ? "paused" : "working", `Brief updated to version ${version}; the work restarts`, {
+                phaseIndex: workIndex, waitingAction: null, resumeStatus: paused ? "working" : null,
+            });
+            const member = this.implementerForPhase(order.id, workIndex);
+            if (member) {
+                this.router.createDelivery({
+                    threadId: member.thread_id, origin: "system",
+                    payload: `${payload()}\n\nThe brief changed while a check was running. That check is abandoned; make sure the work covers the new version, update your result, and call submit_work.\n${this.workLocation(order, member)}`,
+                    reason: `brief v${version} ${order.id}`, wakes: !paused, wakeFrom: "user",
+                });
+            }
+            return { workOrderId: order.id, briefVersion: version, status: this.find(order.id).status };
+        }
         const currentPhase = this.phases(order)[order.phase_index];
         const workPhaseIndex = currentPhase.type === "work" ? order.phase_index : Math.max(0, order.phase_index - 1);
         const workMember = this.implementerForPhase(order.id, workPhaseIndex);
@@ -1372,7 +1473,7 @@ export class DeliveryManager {
             const isCurrentWork = member.thread_id === workMember?.thread_id && ["working", "fixing", "paused"].includes(this.find(order.id).status);
             this.router.createDelivery({
                 threadId: member.thread_id, origin: "system",
-                payload: isCurrentWork ? `${payload()}\n\nThe brief changed. Make sure the work covers the new version, update your result, and call submit_work.` : payload(),
+                payload: isCurrentWork ? `${payload()}\n\nThe brief changed. Make sure the work covers the new version, update your result, and call submit_work.\n${this.workLocation(this.find(order.id), workMember)}` : payload(),
                 reason: `brief v${version} ${order.id}`, wakes: isCurrentWork, wakeFrom: "user",
             });
         }
@@ -1401,6 +1502,20 @@ export class DeliveryManager {
         if (order.status === "waiting_user" && order.waiting_action === "check_setup" && !this.store.get("SELECT 1 FROM decisions WHERE work_order_id=? AND status='pending'", order.id)) {
             this.store.tx(() => this.setStatus(order.id, "checking", "Retrying the check after the setup problem", { waitingAction: null }));
             this.store.after(() => { void this.runCheck(order.id, order.phase_index, order.round + 1).catch((error) => this.fail(order.id, error)); });
+            return this.view(this.find(order.id));
+        }
+        if (order.status === "waiting_user" && order.waiting_action === "continue" && !this.store.get("SELECT 1 FROM decisions WHERE work_order_id=? AND status='pending'", order.id)) {
+            // The user ignored or dismissed the checkpoint question; the resume command itself is their own choice to go on.
+            const completed = order.phase_index;
+            this.store.tx(() => this.store.run("UPDATE work_orders SET waiting_action=NULL WHERE id=?", order.id));
+            this.store.after(() => { void this.advanceAfterCompletedPhase(this.find(order.id), completed); });
+            return this.view(this.find(order.id));
+        }
+        if (order.status === "waiting_user" && order.waiting_action === "more_rounds" && !this.store.get("SELECT 1 FROM decisions WHERE work_order_id=? AND status='pending'", order.id)) {
+            // No consent for more rounds was given; ask again rather than granting anything.
+            const rounds = order.round;
+            const phaseIndex = Math.max(1, order.phase_index);
+            this.store.after(() => { this.store.tx(() => this.askOutOfRounds(this.find(order.id), phaseIndex, rounds)); });
             return this.view(this.find(order.id));
         }
         if (order.status !== "paused")
@@ -1553,6 +1668,12 @@ export class DeliveryManager {
             lines.push(`### ${index + 1}. ${phase.name} (${phase.type}${phase.output ? `, output ${phase.output}` : ""})`, "", phase.description);
             if (last) {
                 lines.push(`- Version: ${last.version} (${last.kind})`);
+                if (last.summary)
+                    lines.push(`- Summary: ${last.summary}`);
+                if (last.test_results)
+                    lines.push(`- Test results: ${last.test_results}`);
+                if (last.known_gaps)
+                    lines.push(`- Known gaps: ${last.known_gaps}`);
                 if (last.check_json) {
                     const c = JSON.parse(last.check_json);
                     lines.push(`- Check: ${c.status}${c.flaky ? " (flaky; passed on rerun)" : ""}${c.attempts ? ` after ${c.attempts} attempt(s)` : ""}${c.note ? ` — ${c.note}` : ""}`);
@@ -1617,7 +1738,7 @@ export class DeliveryManager {
             if (commitSubject)
                 await this.worktrees.runGit(() => removeDetachedWorktree(order.repo, folder)).catch(() => { });
             else
-                rmSync(folder, { recursive: true, force: true });
+                forceRemove(folder);
         }
         for (const [phaseIndex] of this.phases(order).entries()) {
             for (const round of [order.round, order.round + 1])

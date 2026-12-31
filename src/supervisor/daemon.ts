@@ -123,7 +123,7 @@ export class Daemon {
       this.deliver.defaultModel = (cwd) => this.defaultModel(cwd);
       this.runner.delivery = this.deliver;
       this.router.delivery = this.deliver;
-      this.router.workOrderChoice = (decision, outcome, answer) => this.deliver.onDecision(decision, outcome, answer);
+      this.router.workOrderChoice = (decision, outcome, chosenId, chosenLabel) => this.deliver.onDecision(decision, outcome, chosenId, chosenLabel);
       this.router.worktreeChoice = (threadId, answer) => this.worktrees.choose(threadId, parseAction(answer));
       this.router.outside = (cwd, model) => this.outsideFor(model ?? this.defaultModel(cwd));
       this.rex = new RexReconciler({
@@ -497,7 +497,7 @@ export class Daemon {
       case "finish_worktree": {
         const thread = store.requireThread(b.threadId);
         const activeDelivery = this.deliver.activeOrderForThread(thread.id);
-        if (activeDelivery) throw new WireError("BAD_REQUEST", `${thread.id} belongs to active delivery ${activeDelivery.id} (${activeDelivery.stage}). Finish or stop the delivery instead.`);
+        if (activeDelivery) throw new WireError("BAD_REQUEST", `${thread.id} belongs to active delivery ${activeDelivery.id} (${activeDelivery.status}). Finish or stop the delivery instead.`);
         const message = router.message(b.userMessageId);
         if (message.author !== "user") throw new WireError("BAD_REQUEST", "userMessageId must be the user's own message");
         const action = parseAction(String(b.action));
@@ -560,7 +560,7 @@ export class Daemon {
       case "resolve_task": {
         const thread = store.requireThread(b.threadId);
         const activeDelivery = this.deliver.activeOrderForThread(thread.id);
-        if (activeDelivery) throw new WireError("BAD_REQUEST", `${thread.id} belongs to active delivery ${activeDelivery.id} (${activeDelivery.stage}). The delivery ends its threads; use /project deliver stop to end it.`);
+        if (activeDelivery) throw new WireError("BAD_REQUEST", `${thread.id} belongs to active delivery ${activeDelivery.id} (${activeDelivery.status}). The delivery ends its threads; use /project deliver stop to end it.`);
         return this.resolve(thread, b.resolved !== false, b.summary ?? null, role === "viewer" || b.userInitiated === true ? "user" : "coordinator", git.work);
       }
       case "inspect_task": {
