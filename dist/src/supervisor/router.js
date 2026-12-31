@@ -712,9 +712,7 @@ export class Router {
         if (!this.isBound(decision, message, parsed, true))
             throw new WireError("NEEDS_CONFIRM", `${message.id} does not answer ${decision.id}`, { title: `answer ${decision.id}?`, question: decision.question, words: message.body });
         const variants = new Set(wordingVariants(parsed.words).map((v) => normalizeText(v)));
-        const words = normalizeText(parsed.words);
         const plainYes = isPlainApproval(parsed.words);
-        const refusal = NO_WORDS.has(words) || /^(no|not yet|wait|do not|don't|stop)\b/.test(words);
         const byLabel = options.find((o) => variants.has(normalizeText(o.label)) || variants.has(normalizeText(o.id)));
         if (byLabel)
             return byLabel;
@@ -722,17 +720,13 @@ export class Router {
         if (more && [...variants].some((v) => /^(yes )?(allow )?((2|two) )?more rounds$|^(yes )?more rounds$|^(yes )?allow more rounds$/.test(v)))
             return more;
         const cont = options.find((o) => o.id === "continue"), stop = options.find((o) => o.id === "stop");
-        if (cont && stop) {
-            if (plainYes)
-                return cont;
-            if (refusal)
-                return stop;
-            throw new WireError("BAD_REQUEST", `${message.id} does not plainly select an option for ${decision.id}. Ask the user to choose one of: ${options.map((o) => o.label).join(" | ")}`);
-        }
-        // Multi-option questions such as out-of-rounds: a plain yes never grants extra work, only a named option does.
-        if (refusal && stop)
-            return stop;
-        throw new WireError("BAD_REQUEST", `${message.id} does not select an option for ${decision.id}. Ask the user to choose one of: ${options.map((o) => o.label).join(" | ")}`);
+        if (cont && stop && plainYes)
+            return cont;
+        // Anything else (wait, not yet, plain no, unrelated words) is ambiguous: leave the question open for the user to choose.
+        // Only an explicit option label or id, or a plain yes at a Continue/Stop checkpoint, chooses an option.
+        throw new WireError("NEEDS_CONFIRM", `${message.id} does not plainly select an option for ${decision.id}`, {
+            title: `answer ${decision.id}?`, question: `${decision.question} Choose one of: ${options.map((o) => o.label || o.id).join(" | ")}. You wrote: "${message.body.slice(0, 500)}"`, words: message.body,
+        });
     }
     /**
      * Records what the user decided. It checks who wrote the answer and when, never what the words mean: that judgment belongs to the

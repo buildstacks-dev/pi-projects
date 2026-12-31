@@ -68,6 +68,12 @@ export class CheckRunner {
     const child = this.children.get(label)?.child;
     if (child?.pid) void killGroup(child.pid, 1000).catch(() => {});
   }
+  /** Stops every attempt whose label starts with prefix, so a replaced check cannot keep running. */
+  stopPrefix(prefix: string): void {
+    const labels = new Set<string>([...this.children.keys()].filter((label) => label.startsWith(prefix)));
+    for (const label of labels) this.stop(label);
+  }
+  isStopped(label: string): boolean { return this.stopped.has(label); }
   dispose(): void {
     this.disposed = true;
     for (const entry of this.children.values()) if (entry.pid) void killGroup(entry.pid, 1000).catch(() => {});
@@ -133,8 +139,9 @@ export class CheckRunner {
       }
       if (this.stopped.has(req.label) || this.disposed) return { failed: "stopped" as const, note: null };
       const result = await this.runShell(req.label, req.command!, req.folder, logPath, n, req.onRunning);
-      if (result.code === 0) return { failed: null, note: null };
+      // A cancelled check is cancelled even if it managed to exit 0 while being stopped.
       if (this.stopped.has(req.label) || this.disposed) return { failed: "stopped" as const, note: null };
+      if (result.code === 0) return { failed: null, note: null };
       return { failed: "command" as const, note: null };
     };
     const first = await attempt(1, false);

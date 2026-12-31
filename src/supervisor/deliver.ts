@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
@@ -202,7 +202,7 @@ export class DeliveryManager {
   private reviewerFolder(order: Row, member: Row): string {
     return member.worktree_path || reviewFolderPath(this.paths.dir, order.id, member.phase_index, member.position);
   }
-  private checkFolder(order: Row, phaseIndex: number, round: number): string { return path.join(this.paths.dir, "deliver", "checks", `${order.id}-p${phaseIndex}-r${round}`); }
+  private checkFolder(order: Row, phaseIndex: number, round: number, attempt: string): string { return path.join(this.paths.dir, "deliver", "checks", `${order.id}-p${phaseIndex}-r${round}-${attempt}`); }
   private artifactsDir(): string { return path.join(this.paths.dir, "deliver", "artifacts"); }
   private runsDir(orderId: string): string { return path.join(this.paths.dir, "deliver", "runs", orderId); }
   private innerPath(repo: string | null, root: string): string {
@@ -321,17 +321,26 @@ export class DeliveryManager {
   }
 
   // Preview and creation -----------------------------------------------------------------------------------------------------
+  private resolutionFingerprint(resolved: ReturnType<typeof resolveDeliveryWorkflow>, overrides: DeliveryOverrides, project: Row): string {
+    const payload = {
+      workflow: snapshotWorkflow(resolved), display: resolved.display, needsApproval: resolved.needsApproval, overrides,
+      defaultModel: project.default_model ?? this.defaultModel(project.workspace_root), defaultThinking: project.default_thinking,
+    };
+    return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+  }
   preview(b: Row): Row {
     const loaded = this.requireWorkflow(typeof b.workflow === "string" && b.workflow.trim() ? b.workflow.trim() : "build");
     const project = this.store.projectRow();
+    const overrides = this.overridesOf(b);
     let resolved: ReturnType<typeof resolveDeliveryWorkflow>;
-    try { resolved = resolveDeliveryWorkflow(loaded, this.overridesOf(b), project.default_model ?? this.defaultModel(project.workspace_root), project.default_thinking); }
+    try { resolved = resolveDeliveryWorkflow(loaded, overrides, project.default_model ?? this.defaultModel(project.workspace_root), project.default_thinking); }
     catch (error) { throw new WireError("BAD_REQUEST", (error as Error).message); }
     this.checkOutside(resolved, project);
     return {
       workflow: { name: resolved.name, description: resolved.description, source: resolved.source },
       phases: resolved.display, needsApproval: resolved.needsApproval, confirmSeconds: 15,
       needsGit: resolved.phases.some((p) => p.type === "work" && p.output === "commit"),
+      fingerprint: this.resolutionFingerprint(resolved, overrides, project),
     };
   }
   private requireWorkflow(name: string): LoadedWorkflow {
@@ -350,10 +359,15 @@ export class DeliveryManager {
     if (b.rounds !== undefined) out.rounds = Number(b.rounds);
     if (typeof b.also === "string") out.also = b.also;
     if (typeof b.focus === "string") out.focus = b.focus;
-    out.overrideSource = b.overrideSource === "user" ? "user" : "coordinator";
+    // Provenance is never taken from model-supplied input: a coordinator/tool override is always coordinator-chosen and needs the user's approval.
+    out.overrideSource = "coordinator";
     if (b.phaseOverrides !== undefined) {
       if (!Array.isArray(b.phaseOverrides)) throw new WireError("BAD_REQUEST", "phaseOverrides must be a list");
-      out.phaseOverrides = b.phaseOverrides as PhaseOverrideInput[];
+      out.phaseOverrides = (b.phaseOverrides as Row[]).map((raw) => {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new WireError("BAD_REQUEST", "Each phase override must be an object");
+        const { source: _source, ...rest } = raw;
+        return { ...rest, source: "coordinator" } as PhaseOverrideInput;
+      });
     }
     return out;
   }
@@ -386,6 +400,8 @@ export class DeliveryManager {
     try { resolved = resolveDeliveryWorkflow(loaded, overrides, project.default_model ?? this.defaultModel(project.workspace_root), project.default_thinking); }
     catch (error) { throw new WireError("BAD_REQUEST", (error as Error).message); }
     this.checkOutside(resolved, project);
+    if (typeof b.previewFingerprint === "string" && b.previewFingerprint !== this.resolutionFingerprint(resolved, overrides, project))
+      throw new WireError("BAD_REQUEST", "The workflow or its settings changed after the start card was shown. Nothing was started; show a fresh card and get the user's approval again.");
     const phases = resolved.phases;
     const first = phases[0]!;
     let input: DeliveryPrecheck["input"];
@@ -652,7 +668,7 @@ export class DeliveryManager {
     const inputs = this.inputsBefore(latest, phaseIndex);
     const payload = prior
       ? formatDeliveryMessage({ delivery: "{{delivery}}", kind: "continue",
-        text: `The supervisor restarted while phase "${phase.name}" of ${latest.id} was ${latest.status}. Continue from what is already done.\n${phase.output === "files" ? `Put the result here: ${resources.outputWhere}` : `Commit on branch ${resources.branch} in ${member.worktree_path}`}` + `\n${inputs.map((i) => `Input from "${i.name}": ${i.kind} ${i.value}`).join("\n")}\nCall submit_work once when ready; do not call resolve_self.` })
+        text: `Continue phase "${phase.name}" of ${latest.id}. Use the current brief and the outputs listed below.\n${phase.output === "files" ? `Put the result here: ${resources.outputWhere}` : `Commit on branch ${resources.branch} in ${member.worktree_path}`}` + `\n${inputs.map((i) => `Input from "${i.name}": ${i.kind} ${i.value}`).join("\n")}\nCall submit_work once when ready; do not call resolve_self.` })
       : formatPhaseTask({ delivery: "{{delivery}}", orderId: latest.id, phaseIndex, phaseName: phase.name, phaseDescription: phase.description,
         output: phase.output!, outputWhere: resources.outputWhere, branch: resources.branch, inputs, instructions: phase.instructions });
     this.store.tx(() => {
@@ -668,10 +684,9 @@ export class DeliveryManager {
     const roundNumber = order.round + 1;
     const row = this.roundRow(order.id, order.phase_index, roundNumber);
     if (!row) return;
-    const label = `${order.id}-p${order.phase_index}-r${roundNumber}`;
-    if (this.checks.isRunning(label)) return;
     const check = row.check_json ? JSON.parse(row.check_json) : null;
-    if (check && ["passed", "failed", "none", "setup_failed"].includes(check.status)) {
+    const current = check && check.version === row.version && check.kind === row.kind;
+    if (current && ["passed", "failed", "none", "setup_failed"].includes(check.status)) {
       this.store.tx(() => {
         const latest = this.find(order.id);
         if (latest.status !== "checking" || latest.phase_index !== order.phase_index || latest.round + 1 !== roundNumber) return;
@@ -679,6 +694,7 @@ export class DeliveryManager {
       });
       return;
     }
+    if (current && check.status === "running" && check.label && this.checks.isRunning(check.label)) return;
     await this.runCheck(order.id, order.phase_index, roundNumber);
   }
   private async runCheck(orderId: string, phaseIndex: number, roundNumber: number): Promise<void> {
@@ -686,39 +702,51 @@ export class DeliveryManager {
     const phase = this.phases(order)[phaseIndex]!;
     const row = this.roundRow(orderId, phaseIndex, roundNumber);
     if (!row) return;
-    const label = `${order.id}-p${phaseIndex}-r${roundNumber}`;
+    const runVersion = row.version as string, runKind = row.kind as "files" | "commit";
+    const runId = randomUUID();
+    const label = `${order.id}-p${phaseIndex}-r${roundNumber}-${runId.slice(0, 8)}`;
     const previous = row.check_json ? JSON.parse(row.check_json) : {};
     if (previous.pid) await this.checks.killOrphan(previous.pid, previous.pid_started_at);
-    const folder = this.checkFolder(order, phaseIndex, roundNumber);
-    const sourceDir = row.kind === "files" ? this.snapshotDir(order, phaseIndex, row.version) : undefined;
-    if (row.kind === "files" && !existsSync(sourceDir!)) throw new WireError("BAD_REQUEST", `The submitted output folder for ${order.id} is missing`);
+    const folder = this.checkFolder(order, phaseIndex, roundNumber, runId.slice(0, 8));
+    const sourceDir = runKind === "files" ? this.snapshotDir(order, phaseIndex, runVersion) : undefined;
+    if (runKind === "files" && !existsSync(sourceDir!)) throw new WireError("BAD_REQUEST", `The submitted output folder for ${order.id} is missing`);
+    let started = false;
     this.store.tx(() => {
+      const cur = this.roundRow(orderId, phaseIndex, roundNumber);
+      // A superseded submission/round must not be overwritten or checked.
+      if (!cur || cur.version !== runVersion || cur.kind !== runKind) return;
+      started = true;
       this.store.run("UPDATE work_order_rounds SET check_json=? WHERE work_order_id=? AND phase_index=? AND number=?",
-        JSON.stringify({ status: "running", version: row.version, kind: row.kind, attempts: 0, command: phase.check ? [phase.check] : [] }), orderId, phaseIndex, roundNumber);
-      this.store.emit("work_order_updated", null, { id: orderId, checking: row.version });
+        JSON.stringify({ status: "running", version: runVersion, kind: runKind, runId, label, attempts: 0, command: phase.check ? [phase.check] : [] }), orderId, phaseIndex, roundNumber);
+      this.store.emit("work_order_updated", null, { id: orderId, checking: runVersion });
     });
+    if (!started) return;
     const logBase = path.join(this.paths.dir, "deliver", "checks", label);
     const result: CheckResult = await this.checks.run({
-      label, kind: row.kind, repo: order.repo ?? undefined, commit: row.kind === "commit" ? row.version : undefined,
+      label, kind: runKind, repo: order.repo ?? undefined, commit: runKind === "commit" ? runVersion : undefined,
       sourceDir, folder, command: phase.check,
       onRunning: (info) => this.store.tx(() => {
         const cur = this.roundRow(orderId, phaseIndex, roundNumber);
-        if (!cur) return;
+        if (!cur || cur.version !== runVersion || cur.kind !== runKind) return;
         const base = cur.check_json ? JSON.parse(cur.check_json) : {};
+        if (base.runId !== runId) return;
         this.store.run("UPDATE work_order_rounds SET check_json=? WHERE work_order_id=? AND phase_index=? AND number=?",
-          JSON.stringify({ ...base, status: "running", version: row.version, kind: row.kind, pid: info.pid, pid_started_at: info.pid_started_at, logPath: info.logPath, attempt: info.attempt }), orderId, phaseIndex, roundNumber);
+          JSON.stringify({ ...base, status: "running", version: runVersion, kind: runKind, runId, label, pid: info.pid, pid_started_at: info.pid_started_at, logPath: info.logPath, attempt: info.attempt }), orderId, phaseIndex, roundNumber);
       }),
     }, logBase).catch((error: Error): CheckResult => ({ status: "setup_failed", command: phase.check ? [phase.check] : [], attempts: 1, flaky: false, note: `Could not run the check: ${error.message}`, tail: "", logPath: null }));
-    const saved = { ...result, version: row.version, kind: row.kind, tail: clip(result.tail ?? "", 4000) };
+    const saved = { ...result, version: runVersion, kind: runKind, runId, tail: clip(result.tail ?? "", 4000) };
     this.store.tx(() => {
       const cur = this.roundRow(orderId, phaseIndex, roundNumber);
-      if (!cur) return;
+      // Only this exact attempt on this exact version may record or apply a result.
+      if (!cur || cur.version !== runVersion || cur.kind !== runKind) return;
+      const base = cur.check_json ? JSON.parse(cur.check_json) : {};
+      if (base.runId !== runId) return;
       this.store.run("UPDATE work_order_rounds SET check_json=? WHERE work_order_id=? AND phase_index=? AND number=?", JSON.stringify(saved), orderId, phaseIndex, roundNumber);
       const latest = this.find(orderId);
       if (latest.status !== "checking" || latest.phase_index !== phaseIndex || latest.round + 1 !== roundNumber) return;
       this.applyCheckResult(latest, phaseIndex, roundNumber, saved as any);
     });
-    await this.checks.cleanup({ kind: row.kind, repo: order.repo ?? undefined, folder }).catch(() => {});
+    await this.checks.cleanup({ kind: runKind, repo: order.repo ?? undefined, folder }).catch(() => {});
   }
   private applyCheckResult(order: Row, workPhaseIndex: number, roundNumber: number, result: CheckResult & { version: string; kind: "files" | "commit" }): void {
     const phases = this.phases(order);
@@ -763,6 +791,64 @@ export class DeliveryManager {
       this.router.createDelivery({ threadId: member.thread_id, origin: "system", payload, reason: `check failed ${order.id} p${workPhaseIndex} r${roundNumber}`, wakeFrom: "user" });
     }
     this.store.emit("work_order_updated", null, { id: order.id, checkFailed: result.version });
+  }
+  private restartFromWorkPhase(order: Row, workIndex: number, version: number, brief: string, note: string | null, members: Row[]): void {
+    const workMember = this.implementerForPhase(order.id, workIndex);
+    const payload = formatBriefUpdate({ delivery: "{{delivery}}", orderId: order.id, briefVersion: version, brief, note });
+    const others = members.filter((m) => m.thread_id !== workMember?.thread_id);
+    const workPhase = this.phases(order)[workIndex]!;
+    this.store.tx(() => {
+      this.checks.stopPrefix(`${order.id}-`);
+      for (const d of this.store.pendingDecisions()) if (d.work_order_id === order.id) this.router.cancelDecision(d.id);
+      for (const m of others) {
+        for (const d of this.store.all("SELECT id FROM deliveries WHERE thread_id=? AND status IN ('queued','accepted')", m.thread_id)) {
+          this.store.run("UPDATE deliveries SET status='cancelled' WHERE id=?", d.id);
+          this.store.emit("delivery_failed", m.thread_id, { id: d.id, status: "cancelled" });
+        }
+      }
+      this.setStatus(order.id, "working", `Brief updated to version ${version}; redoing "${workPhase.name}" and later phases`, {
+        phaseIndex: workIndex, waitingAction: null, resumeStatus: null, ended: null,
+      });
+      const latest = this.find(order.id);
+      if (workMember) {
+        this.store.run("UPDATE work_order_members SET reminders=0, retries=0 WHERE work_order_id=? AND thread_id=?", order.id, workMember.thread_id);
+        this.router.createDelivery({
+          threadId: workMember.thread_id, origin: "system",
+          payload: `${payload}\n\nEarlier phases were approved under the old brief, so those approvals no longer count. Update your result for the new brief and call submit_work again.\n${this.workLocation(latest, workMember)}`,
+          reason: `brief v${version} ${order.id}`, wakeFrom: "user",
+        });
+      }
+      this.store.emit("work_order_updated", null, { id: order.id, briefVersion: version, restart: workIndex });
+    });
+    this.store.after(() => { for (const m of others) void this.runner.stop(m.thread_id, "stopped").catch(() => {}); });
+  }
+  private restartReviewPhase(order: Row, reviewIndex: number, version: number, brief: string, note: string | null, members: Row[]): void {
+    const oldRow = this.latestRoundRow(order.id, reviewIndex);
+    const newRound = order.round + 1;
+    const paused = order.status === "paused";
+    this.store.tx(() => {
+      this.checks.stopPrefix(`${order.id}-`);
+      for (const d of this.store.pendingDecisions()) if (d.work_order_id === order.id) this.router.cancelDecision(d.id);
+      for (const m of members) {
+        for (const d of this.store.all("SELECT id FROM deliveries WHERE thread_id=? AND status IN ('queued','accepted')", m.thread_id)) {
+          this.store.run("UPDATE deliveries SET status='cancelled' WHERE id=?", d.id);
+          this.store.emit("delivery_failed", m.thread_id, { id: d.id, status: "cancelled" });
+        }
+      }
+      if (oldRow) this.store.run("INSERT OR REPLACE INTO work_order_rounds (work_order_id,phase_index,number,version,kind,check_json,created_at) VALUES (?,?,?,?,?,?,?)",
+        order.id, reviewIndex, newRound, oldRow.version, oldRow.kind, oldRow.check_json, Date.now());
+      this.setStatus(order.id, paused ? "paused" : "reviewing", `Brief updated to version ${version}; reviews restart`, {
+        phaseIndex: reviewIndex, round: newRound, resumeStatus: paused ? "reviewing" : null, waitingAction: null, ended: null,
+      });
+      this.store.emit("work_order_updated", null, { id: order.id, briefVersion: version, restartReview: reviewIndex });
+    });
+    this.store.after(() => {
+      void (async () => {
+        for (const m of members) if (this.runner.isBusy(m.thread_id)) await this.runner.stop(m.thread_id, "stopped").catch(() => {});
+        const latest = this.find(order.id);
+        if (latest.status === "reviewing") await this.dispatchReviews(order.id, reviewIndex, newRound);
+      })().catch((error) => this.fail(order.id, error));
+    });
   }
   private waitContinue(order: Row, completedPhaseIndex: number, beforeText: string, roundNumber?: number): void {
     const phase = this.phases(order)[completedPhaseIndex]!;
@@ -901,10 +987,20 @@ export class DeliveryManager {
     const reviewers = this.reviewersForPhase(orderId, phaseIndex);
     const reviews = this.reviewsFor(orderId, phaseIndex, round);
     if (reviews.length < reviewers.length) return;
-    if (phaseIndex === 0) { this.finalizeDone(order, "Review complete"); return; }
+    const allApproved = reviews.every((r) => r.verdict === "approved" && r.brief_version === order.brief_version);
+    if (phaseIndex === 0) {
+      // Review-first delivery: there is no work thread to send changes back to.
+      if (!allApproved) { this.finalizeDone(order, "Review complete with findings"); return; }
+      if (phase.askBeforeNext) {
+        const next = this.phases(order)[1];
+        this.waitContinue(order, 0, next ? `before "${next.name}"` : "before finishing");
+        return;
+      }
+      this.advanceAfterCompletedPhase(order, 0);
+      return;
+    }
     const workIndex = phaseIndex - 1;
     const workPhase = this.phases(order)[workIndex]!;
-    const allApproved = reviews.every((r) => r.verdict === "approved" && r.brief_version === order.brief_version);
     if (allApproved) {
       if (phase.askBeforeNext) {
         const next = this.phases(order)[phaseIndex + 1];
@@ -1164,6 +1260,28 @@ export class DeliveryManager {
     this.store.run("UPDATE work_orders SET brief=?, brief_version=?, updated_at=? WHERE id=?", brief, version, Date.now(), order.id);
     const members = this.members(order.id);
     const payload = (delivery = "{{delivery}}") => formatBriefUpdate({ delivery, orderId: order.id, briefVersion: version, brief, note });
+    // An earlier approval no longer counts once the brief changes. Go back to the earliest review's work phase, or restart a
+    // review-first phase, unless the work is already actively at that phase or its review is being restarted below.
+    const firstReviewRow = this.store.get("SELECT MIN(phase_index) AS p FROM work_order_reviews WHERE work_order_id=?", order.id);
+    const firstReview = firstReviewRow && firstReviewRow.p !== null && firstReviewRow.p !== undefined ? Number(firstReviewRow.p) : null;
+    if (firstReview !== null) {
+      if (firstReview > 0) {
+        const workIndex = firstReview - 1;
+        const activeWork = order.phase_index === workIndex
+          && (["working", "fixing", "checking"].includes(order.status) || (order.status === "paused" && ["working", "fixing", "checking"].includes(String(order.resume_status))));
+        const reviewingHere = order.phase_index === firstReview && (order.status === "reviewing" || (order.status === "paused" && order.resume_status === "reviewing"));
+        if (!activeWork && !reviewingHere) {
+          this.restartFromWorkPhase(order, workIndex, version, brief, note, members);
+          return { workOrderId: order.id, briefVersion: version, status: this.find(order.id).status };
+        }
+      } else {
+        const reviewingHere = order.phase_index === 0 && (order.status === "reviewing" || (order.status === "paused" && order.resume_status === "reviewing"));
+        if (!reviewingHere) {
+          this.restartReviewPhase(order, 0, version, brief, note, members);
+          return { workOrderId: order.id, briefVersion: version, status: this.find(order.id).status };
+        }
+      }
+    }
     if (order.status === "reviewing" || (order.status === "paused" && order.resume_status === "reviewing")) {
       const reviewIndex = order.phase_index;
       const workIndex = reviewIndex === 0 ? 0 : reviewIndex - 1;
@@ -1225,7 +1343,7 @@ export class DeliveryManager {
     if (order.status === "checking" || (order.status === "paused" && order.resume_status === "checking")) {
       const workIndex = order.phase_index;
       const paused = order.status === "paused";
-      this.checks.stop(`${order.id}-p${workIndex}-r${order.round + 1}`);
+      this.checks.stopPrefix(`${order.id}-p${workIndex}-`);
       this.setStatus(order.id, paused ? "paused" : "working", `Brief updated to version ${version}; the work restarts`, {
         phaseIndex: workIndex, waitingAction: null, resumeStatus: paused ? "working" : null,
       });
@@ -1300,7 +1418,7 @@ export class DeliveryManager {
     if (order.status === "stopped") return this.view(order);
     const members = this.members(order.id);
     for (const [phaseIndex] of this.phases(order).entries()) this.checks.stop(`${order.id}-p${phaseIndex}-r${order.round}`);
-    this.checks.stop(`${order.id}-p${order.phase_index}-r${order.round + 1}`);
+    this.checks.stopPrefix(`${order.id}-`);
     this.store.tx(() => {
       for (const d of this.store.pendingDecisions()) if (d.work_order_id === order.id) this.router.cancelDecision(d.id);
       this.setStatus(order.id, "stopped", "Stopped by the user");
@@ -1321,7 +1439,7 @@ export class DeliveryManager {
 
   // Thread hooks ----------------------------------------------------------------------------------------------------------------
   private expectedSubmission(order: Row, member: Row): "submit_work" | "submit_review" | null {
-    const activeStatus = (order.status === "working" || order.status === "fixing") ? order.status : order.status === "paused" ? order.resume_status : null;
+    const activeStatus = order.status === "paused" ? order.resume_status : order.status;
     if (member.role === "implementer" && (activeStatus === "working" || activeStatus === "fixing") && order.phase_index === member.phase_index) return "submit_work";
     if (member.role === "reviewer" && activeStatus === "reviewing" && order.phase_index === member.phase_index
       && !this.store.get("SELECT 1 AS x FROM work_order_reviews WHERE work_order_id=? AND phase_index=? AND round=? AND thread_id=?", order.id, member.phase_index, order.round, member.thread_id)) return "submit_review";
@@ -1475,8 +1593,12 @@ export class DeliveryManager {
       if (commitSubject) await this.worktrees.runGit(() => removeDetachedWorktree(order.repo, folder)).catch(() => {});
       else forceRemove(folder);
     }
-    for (const [phaseIndex] of this.phases(order).entries()) {
-      for (const round of [order.round, order.round + 1]) await this.checks.cleanup({ kind: "files", folder: this.checkFolder(order, phaseIndex, round) }).catch(() => {});
+    let leftovers: string[] = [];
+    try { leftovers = readdirSync(path.join(this.paths.dir, "deliver", "checks")).filter((name) => name.startsWith(`${order.id}-`)); } catch {}
+    for (const name of leftovers) {
+      const folder = path.join(this.paths.dir, "deliver", "checks", name);
+      if (order.repo) await this.worktrees.runGit(() => removeDetachedWorktree(order.repo, folder)).catch(() => {});
+      else forceRemove(folder);
     }
   }
 

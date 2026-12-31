@@ -67,9 +67,9 @@ The coordinator sees each workflow's name, description and validation errors in 
 The `deliver` tool accepts choices for one delivery without changing the file:
 
 - top-level `model`, `thinkingLevel`, `reviewers`, `rounds`, `also` (extra instructions for every phase), `focus`;
-- `phaseOverrides`: a list of `{ phase: <name or 1-based number>, model?, thinkingLevel?, reviewers?, rounds?, focus?, instructions?, source? }`.
+- `phaseOverrides`: a list of `{ phase: <name or 1-based number>, model?, thinkingLevel?, reviewers?, rounds?, focus?, instructions? }`.
 
-`source` is `"user"` when the value came from the user's words and `"coordinator"` when the coordinator chose it. The start card shows model, effort, reviewers and rounds for each phase and marks every value the coordinator chose. **If the coordinator chose any of them, the start card waits for the user's own approval with no timeout.** If all values come from the workflow file, the user's words or the defaults, the normal 15-second countdown applies.
+Provenance cannot be set by the model: every model, effort, reviewer or round the tool sets counts as chosen by the coordinator, and any provenance field the tool sends is ignored. The start card shows model, effort, reviewers and rounds for each phase and marks every value the coordinator chose. **If the coordinator chose any of them, the start card waits for the user's own approval with no timeout.** If all values come from the workflow file or the defaults, the normal 15-second countdown applies. The preview pins the resolved workflow and settings with a fingerprint; the `deliver` call must send that fingerprint, and if the workflow file or settings changed while the card was open the start is refused and a fresh card is required.
 
 ## 3. How a delivery runs
 
@@ -239,5 +239,5 @@ From the original plan (all accepted with the workflow-first override):
 11. **Name:** `/project deliver`.
 12. **Workflows are data at the core; Git is optional; phases have user names and prompts; status is a small fixed set with no phase names in tables/statuses.**
 13. **Reviewers** are a number or a list of `{model, thinkingLevel, focus}`; the separate `models` list is dropped.
-14. **Per-delivery overrides** can be set by phase in the `deliver` tool; the start card shows them and marks coordinator-chosen values, waiting without timeout for the user's own approval when any exist.
+14. **Per-delivery overrides** can be set by phase in the `deliver` tool; model-supplied provenance is never trusted (all tool overrides count as coordinator choices), the start card shows them and marks coordinator-chosen values, waits without timeout for the user's own approval when any exist, and is bound to a preview fingerprint so a changed workflow config cannot run under the old card.
 15. **The coordinator can write workflow files**; the format is in its policy/instructions, and mistakes are returned naming file and field when it starts or previews one.

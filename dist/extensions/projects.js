@@ -1113,6 +1113,7 @@ export default function piProjectsExtension(pi) {
             checkOverrideModels(over);
         const body = { ...params };
         const preview = await send("preview_delivery", body);
+        body.previewFingerprint = preview.fingerprint;
         const title = params.title ?? (params.threadId ? bound?.snapshot?.threads.find((t) => t.id.replace(/^T0*/, "") === params.threadId.toUpperCase().replace(/^T0*/, ""))?.title : undefined) ?? (params.brief ? titleFrom(params.brief) : preview.workflow?.name ?? "Delivery");
         const card = deliveryCardText(title, params, preview);
         const chosen = await chooseStartCard(ctx, card, preview.needsApproval ? null : cardSeconds(preview), signal, !!preview.needsApproval);
@@ -1467,6 +1468,7 @@ export default function piProjectsExtension(pi) {
             if (!thread)
                 throw new Error(`No thread ${threadId} in this project`);
             const preview = await send("preview_delivery", body);
+            body.previewFingerprint = preview.fingerprint;
             const card = deliveryCardText(thread.title, body, preview);
             const chosen = await chooseStartCard(ctx, card, cardSeconds(preview), undefined, !!preview.needsApproval);
             if (chosen === "change") {
@@ -1484,6 +1486,7 @@ export default function piProjectsExtension(pi) {
         const { messageId } = await send("record_chat_message", { author: "user", text: request });
         const body = { brief: request, citedMessageIds: [messageId], title: titleFrom(request), ...(workflow ? { workflow } : {}) };
         const preview = await send("preview_delivery", body);
+        body.previewFingerprint = preview.fingerprint;
         const card = deliveryCardText(body.title, body, preview);
         const chosen = await chooseStartCard(ctx, card, cardSeconds(preview), undefined, !!preview.needsApproval);
         if (chosen === "change") {

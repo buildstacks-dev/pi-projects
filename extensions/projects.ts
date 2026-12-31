@@ -931,6 +931,7 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     for (const over of params.phaseOverrides ?? []) checkOverrideModels(over);
     const body = { ...params };
     const preview = await send("preview_delivery", body);
+    body.previewFingerprint = preview.fingerprint;
     const title = params.title ?? (params.threadId ? bound?.snapshot?.threads.find((t) => t.id.replace(/^T0*/, "") === params.threadId!.toUpperCase().replace(/^T0*/, ""))?.title : undefined) ?? (params.brief ? titleFrom(params.brief) : preview.workflow?.name ?? "Delivery");
     const card = deliveryCardText(title, params, preview);
     const chosen = await chooseStartCard(ctx, card, preview.needsApproval ? null : cardSeconds(preview), signal, !!preview.needsApproval);
@@ -1235,6 +1236,7 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
       const thread = b.snapshot?.threads.find((t) => t.id === threadId);
       if (!thread) throw new Error(`No thread ${threadId} in this project`);
       const preview = await send("preview_delivery", body);
+      body.previewFingerprint = preview.fingerprint;
       const card = deliveryCardText(thread.title, body, preview);
       const chosen = await chooseStartCard(ctx, card, cardSeconds(preview), undefined, !!preview.needsApproval);
       if (chosen === "change") { notify(ctx, "Nothing was started. Tell the coordinator what to change, then say deliver again."); return; }
@@ -1246,6 +1248,7 @@ export default function piProjectsExtension(pi: ExtensionAPI): void {
     const { messageId } = await send("record_chat_message", { author: "user", text: request });
     const body: Record<string, unknown> = { brief: request, citedMessageIds: [messageId], title: titleFrom(request), ...(workflow ? { workflow } : {}) };
     const preview = await send("preview_delivery", body);
+    body.previewFingerprint = preview.fingerprint;
     const card = deliveryCardText(body.title as string, body, preview);
     const chosen = await chooseStartCard(ctx, card, cardSeconds(preview), undefined, !!preview.needsApproval);
     if (chosen === "change") { notify(ctx, "Nothing was started. Tell the coordinator what to change, then say deliver again."); return; }

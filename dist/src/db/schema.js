@@ -304,6 +304,10 @@ export function migrate(db) {
         db.exec(V4);
         if (!db.prepare("PRAGMA table_info(decisions)").all().some((column) => column.name === "work_order_id"))
             db.exec("ALTER TABLE decisions ADD COLUMN work_order_id TEXT");
+        for (const column of ["summary", "test_results", "known_gaps"]) {
+            if (!db.prepare("PRAGMA table_info(work_order_rounds)").all().some((existing) => existing.name === column))
+                db.exec(`ALTER TABLE work_order_rounds ADD COLUMN ${column} TEXT`);
+        }
         db.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(SCHEMA_VERSION, Date.now());
         db.exec("COMMIT");
     }
