@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { isInside, realOrSelf } from "../config/paths.js";
@@ -58,8 +58,8 @@ class Worker {
   greeted = false;
   inflight = new Set<string>();
   sendChain: Promise<void> = Promise.resolve();
-  /** Start times of running tool calls, to time the ones Pi does not report a duration for. */
-  toolStarts = new Map<string, number>();
+  /** Start times of running tool calls, to time the ones Pi does not report a duration for; shell calls also keep a fingerprint of the command. */
+  toolStarts = new Map<string, { at: number; cmdHash?: string }>();
   constructor(readonly threadId: string) {}
 }
 
@@ -593,7 +593,7 @@ export class WorkerRunner {
       if (e.type === "text_delta") send("stream_text_delta", { kind: "text", id, text: e.delta }, true);
       if (e.type === "thinking_delta") send("stream_thinking_delta", { kind: "thinking", id, text: e.delta }, true);
     } else if (event.type === "tool_execution_start") {
-      w.toolStarts.set(event.toolCallId, Date.now());
+      w.toolStarts.set(event.toolCallId, { at: Date.now(), cmdHash: commandHash(this.store.projectId, event.toolName, event.args) });
       send("stream_tool_start", { kind: "tool", id: event.toolCallId, tool: event.toolName, args: clip(toolArgs(event.args), 2000), text: "", done: false });
     } else if (event.type === "tool_execution_update")
       send("stream_tool_update", { kind: "tool", id: event.toolCallId, tool: event.toolName, args: clip(toolArgs(event.args), 2000), text: clip(contentText(event.partialResult?.content)), done: false });
@@ -606,15 +606,23 @@ export class WorkerRunner {
   }
   /** Records one finished tool call in the ledger: name, duration, outcome and result size, never arguments.
    * The supervisor sees every execution over the worker's RPC stream (extensions have already had their say on
-   * the result, so a classifier block counts as failed), so no extra socket op is needed and only the supervisor writes. */
+   * the result, so a classifier block counts as failed), so no extra socket op is needed and only the supervisor writes.
+   * Failures also carry a coarse errorKind and shell calls a command fingerprint, so the report can tell failure
+   * classes and repeated failing commands apart without storing any command text. */
   private recordToolCall(w: Worker, event: any): void {
     const started = w.toolStarts.get(event.toolCallId);
     w.toolStarts.delete(event.toolCallId);
-    const ms = typeof event.durationMs === "number" && event.durationMs >= 0 ? event.durationMs : started === undefined ? 0 : Date.now() - started;
+    const ms = typeof event.durationMs === "number" && event.durationMs >= 0 ? event.durationMs : started === undefined ? 0 : Date.now() - started.at;
+    const ok = event.isError !== true;
     this.store.tx(() => this.store.emit("tool_call", w.threadId, {
       tool: String(event.toolName ?? "").slice(0, 80), callId: String(event.toolCallId ?? "").slice(0, 120),
-      durationMs: Math.round(ms), ok: event.isError !== true, bytes: contentBytes(event.result?.content),
+      durationMs: Math.round(ms), ok, bytes: contentBytes(event.result?.content),
+      ...(ok ? {} : { errorKind: failureKind(event) }),
+      ...(started?.cmdHash ? { cmdHash: started.cmdHash } : {}),
     }, w.runId));
+    // A successful call is progress and resets the silence watchdog; a failed one does not, so a worker
+    // flailing in a failure loop is still nudged while a productive one is not.
+    if (ok) this.touch(w.threadId);
   }
   private turn = 0;
   async sendStats(threadId: string): Promise<void> {
@@ -722,6 +730,21 @@ function contentBytes(content: unknown): number {
     else if (part?.type === "image" && typeof part.data === "string") bytes += Math.round(part.data.length * 0.75);
   }
   return bytes;
+}
+/** A privacy-safe fingerprint of a shell command: salted with the project id and truncated, so repeated identical
+ * commands can be counted without storing the command itself, which may carry secrets. */
+function commandHash(projectId: string, toolName: string, args: any): string | undefined {
+  if ((toolName !== "bash" && toolName !== "powershell") || typeof args?.command !== "string") return undefined;
+  return createHash("sha256").update(`${projectId}:${args.command}`).digest("hex").slice(0, 16);
+}
+/** Why a call failed, judged from its result text and tool name — the text itself is never stored. Heuristic:
+ * classifier and permission blocks name themselves, shell failures end with the exit code, the rest are tool errors. */
+function failureKind(event: any): string {
+  const text = contentText(event.result?.content);
+  if (/\[pi-automode\][^\n]*blocked/i.test(text) || /\baction blocked\b/i.test(text)) return "classifier_block";
+  if (/permission denied|access denied|denied by the user|user (?:denied|rejected|declined)|rejected by the user|declined by the user/i.test(text)) return "permission_deny";
+  if (/Command exited with code \d+|Command terminated without an exit code/i.test(text)) return "command_error";
+  return "tool_error";
 }
 function toolArgs(args: any): string {
   if (typeof args?.command === "string") return args.command;

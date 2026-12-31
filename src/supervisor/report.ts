@@ -372,9 +372,12 @@ export function buildReport(store: Store): ProjectReport {
   // 9. Tool activity
   add("## 9. Tool activity");
   add();
-  const toolCalls = store.all<Row>(`SELECT thread_id, json_extract(payload_json,'$.tool') AS tool, json_extract(payload_json,'$.ok') AS ok,
-    json_extract(payload_json,'$.durationMs') AS ms FROM events WHERE type = 'tool_call'`);
+  const toolCalls = store.all<Row>(`SELECT e.thread_id, e.created_at, json_extract(e.payload_json,'$.tool') AS tool, json_extract(e.payload_json,'$.ok') AS ok,
+    json_extract(e.payload_json,'$.durationMs') AS ms, json_extract(e.payload_json,'$.errorKind') AS errorKind,
+    json_extract(e.payload_json,'$.cmdHash') AS cmdHash, r.model AS runModel
+    FROM events e LEFT JOIN runs r ON e.run_id = r.id WHERE e.type = 'tool_call'`);
   const toolFailed = toolCalls.filter((c) => !c.ok).length;
+  let repeatedHoles = 0;
   if (!toolCalls.length) {
     add("No tool calls recorded yet. Records appear for threads that ran with this version or later; earlier runs have none.");
     add();
@@ -406,6 +409,91 @@ export function buildReport(store: Store): ProjectReport {
       add(`| ${id}${t ? ` ${short(t.title, 40)}` : ""} | ${a.n} | ${a.failed} | ${pct(a.failed, a.n)} |`);
     }
     add();
+
+    if (toolFailed) {
+      add("### Failure classes");
+      add();
+      add("Judged from the result text when the call was recorded; the text itself is never stored, so these are heuristics, not guarantees.");
+      add();
+      add("| Class | Failures | Share of failures |");
+      add("| --- | --- | --- |");
+      const labels: Record<string, string> = { classifier_block: "classifier block", permission_deny: "permission deny", command_error: "command error", tool_error: "tool/usage error" };
+      const byKind = new Map<string, number>();
+      for (const c of toolCalls) if (!c.ok) {
+        const kind = typeof c.errorKind === "string" ? c.errorKind : "tool_error";
+        byKind.set(kind, (byKind.get(kind) ?? 0) + 1);
+      }
+      for (const [kind, n] of [...byKind].sort((a, b) => b[1] - a[1]))
+        add(`| ${labels[kind] ?? plain(kind)} | ${n} | ${pct(n, toolFailed)} |`);
+      add();
+    }
+
+    add("### Failures by tool × model");
+    add();
+    add("The model is the one recorded on the run that made the call; calls from runs without a recorded model are grouped as *not recorded*.");
+    add();
+    add("| Tool | Model | Calls | Failed | Failure rate |");
+    add("| --- | --- | --- | --- | --- |");
+    const byToolModel = new Map<string, { tool: string; model: string; n: number; failed: number }>();
+    for (const c of toolCalls) {
+      const tool = plain(c.tool) || "?", model = typeof c.runModel === "string" && c.runModel ? plain(c.runModel) : "not recorded";
+      const key = `${tool}${model}`;
+      const agg = byToolModel.get(key) ?? { tool, model, n: 0, failed: 0 };
+      agg.n++; if (!c.ok) agg.failed++;
+      byToolModel.set(key, agg);
+    }
+    const toolModelRows = [...byToolModel.values()].sort((a, b) => b.failed - a.failed || b.n - a.n);
+    for (const r of toolModelRows.slice(0, 15))
+      add(`| ${r.tool} | ${r.model} | ${r.n} | ${r.failed} | ${pct(r.failed, r.n)} |`);
+    if (toolModelRows.length > 15) add(`| … | ${toolModelRows.length - 15} more rows | | | |`);
+    add();
+
+    // Rabbit holes: the same shell command failing again and again. Only a fingerprint of the command is
+    // stored, so the report cannot show the command itself — the thread's log (l in its tab) can.
+    const holes = new Map<string, { thread: string; tool: string; hash: string; n: number }>();
+    for (const c of toolCalls) {
+      if (c.ok || typeof c.cmdHash !== "string" || !c.cmdHash) continue;
+      const key = `${c.thread_id}:${c.cmdHash}`;
+      const hole = holes.get(key) ?? { thread: c.thread_id, tool: plain(c.tool) || "?", hash: c.cmdHash, n: 0 };
+      hole.n++;
+      holes.set(key, hole);
+    }
+    const repeated = [...holes.values()].filter((h) => h.n >= 3).sort((a, b) => b.n - a.n);
+    repeatedHoles = repeated.length;
+    if (repeated.length) {
+      add("### Repeated failing commands (rabbit holes)");
+      add();
+      add("The same shell command failed three or more times in one thread. Only a fingerprint of the command is stored, never the command itself; open the thread's log (l in its tab) to see it.");
+      add();
+      add("| Thread | Tool | Times failed | Fingerprint |");
+      add("| --- | --- | --- | --- |");
+      for (const h of repeated.slice(0, 10)) {
+        const t = threadById.get(h.thread);
+        add(`| ${h.thread}${t ? ` ${short(t.title, 30)}` : ""} | ${h.tool} | ${h.n} | \`${h.hash.slice(0, 8)}\` |`);
+      }
+      add();
+    }
+
+    add("### Failure rate by model × task kind");
+    add();
+    add("Task kind is the thread's delivery role (work phase, review phase) or *independent* for plain threads — the confound to control for when comparing models.");
+    add();
+    const roleOf = new Map<string, string>();
+    for (const m of store.all<Row>("SELECT thread_id, role FROM work_order_members")) roleOf.set(m.thread_id, m.role === "reviewer" ? "review" : "work");
+    add("| Model | Task kind | Calls | Failed | Failure rate |");
+    add("| --- | --- | --- | --- | --- |");
+    const byModelKind = new Map<string, { model: string; kind: string; n: number; failed: number }>();
+    for (const c of toolCalls) {
+      const model = typeof c.runModel === "string" && c.runModel ? plain(c.runModel) : "not recorded";
+      const kind = roleOf.get(c.thread_id) ?? "independent";
+      const key = `${model}${kind}`;
+      const agg = byModelKind.get(key) ?? { model, kind, n: 0, failed: 0 };
+      agg.n++; if (!c.ok) agg.failed++;
+      byModelKind.set(key, agg);
+    }
+    for (const r of [...byModelKind.values()].sort((a, b) => a.model.localeCompare(b.model) || a.kind.localeCompare(b.kind)))
+      add(`| ${r.model} | ${r.kind} | ${r.n} | ${r.failed} | ${pct(r.failed, r.n)} |`);
+    add();
   }
 
   // Executive summary, spliced in right after the header.
@@ -432,6 +520,7 @@ export function buildReport(store: Store): ProjectReport {
   if (rework.length) exec.push(`- **Rework:** ${rework.map((r) => `${r.t.id}${r.reopened > 1 ? ` (${r.reopened}×)` : ""}`).join(", ")} resolved and later reopened.`);
   if (failed.length) exec.push(`- **Failures:** ${failed.length} runs not settled (${fmtUsd(failed.reduce((a, r) => a + (r.cost_usd ?? 0), 0))}), mostly external — see section 4.`);
   if (toolCalls.length) exec.push(`- **Tool activity:** ${toolCalls.length} tool calls, ${toolFailed} failed (${pct(toolFailed, toolCalls.length)}) — see section 9.`);
+  if (repeatedHoles) exec.push(`- **Rabbit holes:** ${repeatedHoles} shell command${repeatedHoles === 1 ? "" : "s"} failed 3+ times in one thread — see section 9.`);
   exec.push("");
   L.splice(summaryAt, 0, ...exec);
 

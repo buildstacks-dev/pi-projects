@@ -24,11 +24,18 @@ test("a worker's tool calls are recorded in the ledger without arguments", async
     assert.deepEqual(payloads.map((p) => [p.tool, p.ok]), [["bash", true], ["bash", false], ["post_update", true]]);
     for (const p of payloads) {
       // Names, durations, outcomes and result sizes only: no arguments, so no secrets.
-      assert.deepEqual(Object.keys(p).sort(), ["bytes", "callId", "durationMs", "ok", "tool"]);
+      for (const key of Object.keys(p)) assert.ok(["bytes", "callId", "cmdHash", "durationMs", "errorKind", "ok", "tool"].includes(key), `unexpected key ${key}`);
       assert.ok(typeof p.durationMs === "number" && p.durationMs >= 0, `durationMs in ${JSON.stringify(p)}`);
       assert.ok(typeof p.bytes === "number" && p.bytes >= 0, `bytes in ${JSON.stringify(p)}`);
     }
     assert.ok(payloads[0]!.bytes > 0, "the echo output is counted");
+    // The failed bash call carries a coarse failure class and both shell calls a command fingerprint.
+    assert.equal(payloads[1]!.errorKind, "command_error");
+    assert.match(payloads[0]!.cmdHash, /^[0-9a-f]{16}$/);
+    assert.match(payloads[1]!.cmdHash, /^[0-9a-f]{16}$/);
+    assert.notEqual(payloads[0]!.cmdHash, payloads[1]!.cmdHash, "different commands fingerprint differently");
+    assert.equal(payloads[2]!.cmdHash, undefined, "channel tools have no command fingerprint");
+    assert.equal(payloads[2]!.errorKind, undefined, "successful calls carry no failure class");
     assert.ok(events.every((e) => e.thread_id === id && typeof e.run_id === "string" && e.run_id), "attributed to thread and run");
     // Record-only: the high-frequency records are not broadcast to connected clients.
     assert.ok(!w.events.some((e) => e.type === "tool_call"), "tool_call events are not broadcast");
@@ -53,6 +60,27 @@ test("tool calls recorded before a restart are still in the ledger and the timel
     assert.deepEqual(events.map((e) => JSON.parse(e.payload_json).tool), ["bash", "post_update"]);
     const tools = (await w.thread(id)).timeline.filter((i) => i.kind === "tool");
     assert.deepEqual(tools.map((t) => t.tool), ["bash", "post_update"]);
+  } finally { await w.close(); }
+});
+
+test("repeated failing commands share a fingerprint, and no command text is stored", async () => {
+  const w = await world((ask) => {
+    if (ask.turn === 0) return call("bash", { command: "exit 3" });
+    if (ask.turn === 1) return call("bash", { command: "exit 3" });
+    if (ask.turn === 2) return call("bash", { command: "echo different" });
+    if (ask.turn === 3) return call("post_update", { text: "Done" });
+    return done;
+  });
+  try {
+    const id = await w.start("Fingerprint");
+    await w.state(id, "idle");
+    const payloads = w.store((s) => s.all("SELECT payload_json FROM events WHERE type='tool_call' ORDER BY seq")).map((e) => JSON.parse(e.payload_json));
+    const failed = payloads.filter((p) => !p.ok);
+    assert.equal(failed.length, 2);
+    assert.equal(failed[0]!.cmdHash, failed[1]!.cmdHash, "the same command fingerprints the same");
+    assert.notEqual(failed[0]!.cmdHash, payloads[2]!.cmdHash, "a different command fingerprints differently");
+    assert.ok(!JSON.stringify(payloads).includes("exit 3"), "no command text reaches the ledger");
+    assert.ok(!JSON.stringify(payloads).includes("echo different"), "no command text reaches the ledger");
   } finally { await w.close(); }
 });
 
