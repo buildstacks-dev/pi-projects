@@ -6,7 +6,7 @@ import { git, GitError, resolveCommit } from "./worktrees.js";
 
 const SLOW = 10 * 60_000;
 
-export type GithubErrorKind = "missing" | "auth" | "network" | "other" | "remote" | "unclear";
+export type GithubErrorKind = "missing" | "auth" | "network" | "other" | "remote" | "unclear" | "secret";
 export class GithubError extends Error {
   constructor(message: string, readonly kind: GithubErrorKind, readonly code: number | string | null = null, readonly stderr = "", readonly stdout = "") {
     super(message); this.name = "GithubError";
@@ -30,7 +30,8 @@ export function classifyGhError(prefix: string, code: number | string | null, st
 }
 
 function ghEnv(): NodeJS.ProcessEnv {
-  return { ...process.env, GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", NO_COLOR: "1", LC_ALL: "C" };
+  // Pin github.com explicitly: GH_HOST inherited from the shell must never move requests to another host.
+  return { ...process.env, GH_HOST: "github.com", GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", NO_COLOR: "1", LC_ALL: "C" };
 }
 
 /** Runs gh with fixed arguments. Text goes through stdin only. Tokens stay with gh. */
@@ -79,10 +80,36 @@ export async function resolveGithubRemote(repo: string): Promise<GithubRemoteFac
     if (!pushRepo || pushRepo.toLowerCase() !== parsed.toLowerCase())
       throw new GithubError(`Remote ${remote} has a pushurl (${pushUrl}) that is not the same GitHub repository (${parsed}). Remove that pushurl or point it at the same repository before using GitHub deliveries.`, "unclear");
   }
+  await verifyGithubRemoteDestination(repo, { remote, remoteUrl, repo: parsed });
   return { remote, remoteUrl, repo: parsed };
 }
 export async function currentRemoteUrl(repo: string, remote: string): Promise<string | null> {
   return git(repo, ["config", "--get", `remote.${remote}.url`]).then((s) => s.trim(), () => null);
+}
+export interface EffectiveRemoteUrls { fetch: string[]; push: string[] }
+/** The URLs Git would actually contact after insteadOf / pushInsteadOf / pushurl rewriting. */
+export async function effectiveRemoteUrls(repo: string, remote: string): Promise<EffectiveRemoteUrls> {
+  const read = async (args: string[]) => {
+    try { return (await git(repo, args)).split("\n").map((line) => line.trim()).filter(Boolean); } catch (error) { throw new GithubError(`Could not resolve remote ${remote} destinations: ${(error as Error).message}`, "unclear"); }
+  };
+  const fetchUrls = await read(["remote", "get-url", "--all", remote]);
+  const pushUrls = await read(["remote", "get-url", "--push", "--all", remote]);
+  if (!fetchUrls.length || !pushUrls.length) throw new GithubError(`The URLs of remote ${remote} are unclear.`, "unclear");
+  return { fetch: fetchUrls, push: pushUrls };
+}
+/** Re-checks that the raw remote and every Git-rewritten fetch/push destination still point at the approved repo. */
+export async function verifyGithubRemoteDestination(repo: string, facts: { remote: string; remoteUrl: string; repo: string }): Promise<EffectiveRemoteUrls> {
+  const raw = await currentRemoteUrl(repo, facts.remote);
+  if (raw !== facts.remoteUrl) throw new GithubError(`The Git remote ${facts.remote} changed from ${facts.remoteUrl} to ${raw ?? "(none)"}. The repository is fixed at the start, so Projects stopped acting.`, "unclear");
+  const urls = await effectiveRemoteUrls(repo, facts.remote);
+  for (const [kind, list] of [["fetch", urls.fetch], ["push", urls.push]] as const) {
+    for (const url of list) {
+      const dest = parseGithubRepoUrl(url);
+      if (!dest || dest.toLowerCase() !== facts.repo.toLowerCase())
+        throw new GithubError(`Git URL rewriting (insteadOf/pushInsteadOf/pushurl) sends ${kind} for ${facts.remote} to ${url}, which is not the approved GitHub repository ${facts.repo}. Remove that rule before using GitHub deliveries.`, "unclear");
+    }
+  }
+  return urls;
 }
 
 /** Says before anything starts whether gh is installed and signed in. */
@@ -329,6 +356,18 @@ export function sanitizePublicText(text: string, localPaths: string[] = []): str
   out = out.replace(/\u0000URL(\d+)\u0000/g, (_, index) => urls[Number(index)] ?? "");
   return out.replace(/[ \t]+\n/g, "\n").trim();
 }
+const SECRET_PATTERNS: RegExp[] = [
+  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
+  /\bsk-[A-Za-z0-9_-]{20,}\b/,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
+];
+export function hasLikelySecret(text: string): boolean {
+  return SECRET_PATTERNS.some((pattern) => pattern.test(text));
+}
 export function truncatePublicComment(body: string, limit = GITHUB_COMMENT_LIMIT): string {
   if (body.length <= limit) return body;
   const note = "\n\n(Review cut to fit GitHub's 65,536-character comment limit. The full review is stored in the project.)";
@@ -364,5 +403,7 @@ export function publicReviewComment(input: {
     if (finding.criterion) lines.push("", `Criterion: ${clean(finding.criterion, 1000)}`);
     lines.push("");
   }
-  return truncatePublicComment(lines.join("\n").trimEnd());
+  const output = lines.join("\n").trimEnd();
+  if (hasLikelySecret(output)) throw new GithubError("The review contains what looks like a credential or private key, so Projects refused to post it publicly. Remove the secret from the reviewed result and start again.", "secret");
+  return truncatePublicComment(output);
 }

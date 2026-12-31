@@ -211,7 +211,7 @@ export class DeliveryManager {
             reviewsReady: (id, briefVersion) => this.githubReviewsReady(id, briefVersion),
             ciPassed: (id, briefVersion, commit) => this.githubCiPassed(id, briefVersion, commit),
             reworkForGithub: (id, briefVersion, commit, detail, kind) => this.reworkForGithub(id, briefVersion, commit, detail, kind),
-            mergeReadiness: (id) => this.gateReadiness(id),
+            mergeReadiness: (id, skipGithubCi) => this.gateReadiness(id, skipGithubCi),
             saveMerge: (id, state) => this.saveMerge(id, state),
             mergeInfo: (order) => this.mergeInfo(order),
             finishMergeOutcome: (id, outcome) => this.finishMergeOutcome(id, outcome),
@@ -2240,11 +2240,11 @@ export class DeliveryManager {
             this.saveMerge(order.id, { state: "discarded", briefVersion: Number(this.find(order.id).brief_version), message: "The worktree and branch were discarded; there is nothing left to merge." });
         });
     }
-    gateReadiness(orderId) {
+    gateReadiness(orderId, skipGithubCi = false) {
         const order = this.find(orderId);
-        return this.mergeReadiness(order, mergePlan(this.phases(order)));
+        return this.mergeReadiness(order, mergePlan(this.phases(order)), skipGithubCi);
     }
-    mergeReadiness(order, plan) {
+    mergeReadiness(order, plan, skipGithubCi = false) {
         if (order.status === "paused")
             return { ok: false, reason: "it is paused. Resume it before merging." };
         if (order.status !== "done")
@@ -2283,7 +2283,7 @@ export class DeliveryManager {
             if (!latest || missing.length || wrong)
                 return { ok: false, reason: `review phase "${phase.name}" has not approved ${commit.slice(0, 12)} at brief version ${order.brief_version}.` };
         }
-        const ghGate = this.github.mergeGateForCommit(order, commit);
+        const ghGate = this.github.mergeGateForCommit(order, commit, skipGithubCi);
         if (!ghGate.ok)
             return { ok: false, reason: ghGate.reason ?? "GitHub merge gates did not pass." };
         const target = this.github.isPublish(order) ? (this.github.state(order)?.base ?? order.target_branch) : order.target_branch;

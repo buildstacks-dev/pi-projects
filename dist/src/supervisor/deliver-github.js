@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import { untrustedBlock } from "../protocol/relay.js";
 import { WireError } from "../protocol/wire.js";
-import { GithubError, branchRequiresUpToDate, checkGhAuth, commentMarker, createPr, currentRemoteUrl, fetchPullHead, listPrComments, listPrsForHead, lsRemoteBranch, matchPostedComment, mergePr, postPrComment, prChecks, publicReviewComment, pushBranch, readIssue, readPr, requiredCheckNames, resolveGithubRemote, retryDelayMs, sanitizePublicText, } from "../git/github.js";
+import { GithubError, branchRequiresUpToDate, checkGhAuth, commentMarker, createPr, fetchPullHead, hasLikelySecret, listPrComments, listPrsForHead, lsRemoteBranch, matchPostedComment, mergePr, postPrComment, prChecks, publicReviewComment, pushBranch, readIssue, readPr, requiredCheckNames, resolveGithubRemote, retryDelayMs, sanitizePublicText, verifyGithubRemoteDestination, } from "../git/github.js";
 import { mergePlan } from "./deliver-merge.js";
 export function githubFingerprintPart(pre) {
     if (!pre)
@@ -203,7 +203,7 @@ export class GithubManager {
             return { ok: false, reason: "The pull request head is unknown." };
         return { ok: true };
     }
-    mergeGateForCommit(order, commit) {
+    mergeGateForCommit(order, commit, skipGithubCi = false) {
         const state = this.state(order);
         if (!state)
             return { ok: true };
@@ -214,7 +214,7 @@ export class GithubManager {
             return { ok: true };
         if (state.pr.head !== commit)
             return { ok: false, reason: `PR #${state.pr.number} head is ${state.pr.head.slice(0, 12)}, not the approved ${commit.slice(0, 12)}.` };
-        if (!state.ci || state.ci.commit !== commit || state.ci.status !== "passed")
+        if (!skipGithubCi && (!state.ci || state.ci.commit !== commit || state.ci.status !== "passed"))
             return { ok: false, reason: `GitHub checks have not passed on ${commit.slice(0, 12)}.` };
         return { ok: true };
     }
@@ -591,6 +591,8 @@ export class GithubManager {
             "",
             "Created by Pi Projects. The brief stays in the project; public text carries no local paths, logs, thread chat or environment values.",
         ].join("\n");
+        if (hasLikelySecret(title) || hasLikelySecret(body))
+            throw new GithubError("The PR title or body looks like it contains a credential or private key, so Projects refused to create the PR publicly. Remove the secret and start again.", "secret");
         return { title, body };
     }
     // Publish --------------------------------------------------------------------------------------------------------------------
@@ -611,9 +613,14 @@ export class GithubManager {
         try {
             if (!branch)
                 throw new GithubError("The delivery branch was not created, so there is nothing to push.", "other");
-            const remoteUrl = await currentRemoteUrl(repoPath, state.remote);
-            if (remoteUrl !== state.remoteUrl)
-                return this.stopActing(orderId, `The Git remote ${state.remote} changed from ${state.remoteUrl} to ${remoteUrl ?? "(none)"}. The repository is fixed at the start, so Projects stopped acting.`, { state: "hand-changed" }, briefVersion);
+            try {
+                await verifyGithubRemoteDestination(repoPath, { remote: state.remote, remoteUrl: state.remoteUrl, repo: state.repo });
+            }
+            catch (error) {
+                if (error instanceof GithubError)
+                    return this.stopActing(orderId, error.message, { state: "hand-changed" }, briefVersion);
+                throw error;
+            }
             // Saved PR truth first.
             if (state.pr) {
                 const fresh = await readPr(repoPath, state.repo, state.pr.number);
@@ -1001,7 +1008,7 @@ export class GithubManager {
         const repoPath = this.repoCwd(order);
         const prNum = state.pr?.number;
         try {
-            const readiness = this.host.mergeReadiness(orderId);
+            const readiness = this.host.mergeReadiness(orderId, true);
             if (!readiness.ok) {
                 const message = readiness.reason ?? "Merge gates did not pass.";
                 this.host.saveMerge(orderId, { ...info, state: "blocked", message });
@@ -1010,14 +1017,37 @@ export class GithubManager {
             }
             if (!prNum)
                 throw new GithubError("No pull request is recorded for this merge.", "other");
+            const commit = info.commit ?? state.pr?.head ?? "";
             const pr = await readPr(repoPath, state.repo, prNum);
             if (pr.state === "MERGED") {
+                // Recovery must verify the approved head and gates before calling this a Projects merge.
+                let why = "";
+                if (!commit)
+                    why = "no approved commit is recorded";
+                else if (pr.head !== commit)
+                    why = `PR #${prNum} head is ${pr.head.slice(0, 12)}, not the approved ${commit.slice(0, 12)}`;
+                else if (state.base && pr.base !== state.base)
+                    why = `PR #${prNum} base is ${pr.base}, not ${state.base}`;
+                else {
+                    const check = await this.checkState(order, state, prNum);
+                    if (check.status !== "passed")
+                        why = `checks are ${check.status} (${check.detail})`;
+                    else {
+                        const ready = this.host.mergeReadiness(orderId, true);
+                        if (!ready.ok)
+                            why = ready.reason ?? "merge gates changed";
+                    }
+                }
+                if (why) {
+                    this.stopActing(orderId, `PR #${prNum} is merged on GitHub, but Projects could not confirm the approved commit and gates (${why}). Recorded as hand-changed, not a Projects merge.`, { state: "hand-changed", pr: this.toPr(pr) }, briefVersion);
+                    return;
+                }
                 if (info.state === "pending") {
                     this.stopActing(orderId, `PR #${prNum} was merged on GitHub by hand before Projects merged it (merge commit ${(pr.mergeCommit ?? pr.head).slice(0, 12)}). Projects stopped acting and recorded the truth.`, { state: "merged", pr: this.toPr(pr) }, briefVersion);
                     return;
                 }
                 const message = `PR #${prNum} is already merged on GitHub (merge commit ${(pr.mergeCommit ?? pr.head).slice(0, 12)}). Projects did not merge it again.`;
-                const saved = this.txSave(orderId, { briefVersion, status: "done", attempt }, (cur) => ({ ...cur, state: "merged", pr: this.toPr(pr), retry: undefined, message }));
+                const saved = this.txSave(orderId, { briefVersion, status: "done", attempt }, (cur) => ({ ...cur, state: "merged", pr: this.toPr(pr), ci: cur.ci ? { ...cur.ci, commit, status: "passed" } : cur.ci, retry: undefined, message }));
                 this.host.saveMerge(orderId, { ...info, state: "merged", commit: pr.mergeCommit ?? info.commit, target: state.base, briefVersion, mergedAt: Date.now(), message });
                 if (saved.saved)
                     this.host.finishMergeOutcome(orderId, { kind: "merged", target: state.base ?? pr.base, commit: pr.mergeCommit ?? info.commit ?? pr.head, already: true, message });
@@ -1029,12 +1059,11 @@ export class GithubManager {
             }
             if (pr.state !== "OPEN")
                 return this.stopActing(orderId, `PR #${prNum} is ${pr.state || "not open"}; Projects stopped acting.`, { state: "hand-changed", pr: this.toPr(pr) }, briefVersion);
-            const commit = info.commit ?? "";
             if (pr.head !== commit)
                 return this.stopActing(orderId, `PR #${prNum} head is ${pr.head.slice(0, 12)}; someone pushed to it after the approved commit ${commit.slice(0, 12)}. Projects stopped acting.`, { state: "hand-changed", pr: this.toPr(pr) }, briefVersion);
             if (state.base && pr.base !== state.base)
                 return this.stopActing(orderId, `PR #${prNum} base changed to ${pr.base}, not ${state.base}. Projects stopped acting.`, { state: "hand-changed", pr: this.toPr(pr) }, briefVersion);
-            // Fresh CI truth before merging.
+            // Fresh CI truth before merging; a pending result keeps the consented merge pending, never blocked.
             const check = await this.checkState(order, state, prNum);
             if (check.status === "failed") {
                 const saved = this.txSave(orderId, { briefVersion, status: "done", attempt }, (cur) => ({ ...cur, ci: { ...(cur.ci ?? { commit, status: "failed" }), commit, status: "failed", detail: check.detail }, retry: undefined }));
@@ -1046,7 +1075,7 @@ export class GithubManager {
             if (check.status !== "passed") {
                 const polls = Number(state.ci?.polls ?? 0) + 1;
                 const wait = retryDelayMs(polls, this.timings.githubPollMs, this.timings.githubPollMaxMs);
-                this.txSave(orderId, { briefVersion, status: "done", attempt }, (cur) => ({ ...cur, ci: { commit, status: "waiting", detail: check.detail, polls, nextAt: Date.now() + wait } }));
+                this.txSave(orderId, { briefVersion, status: "done", attempt }, (cur) => ({ ...cur, pr: this.toPr(pr), ci: { commit, status: "waiting", detail: check.detail, polls, nextAt: Date.now() + wait }, retry: undefined }));
                 this.schedule(orderId, wait);
                 return;
             }
@@ -1078,6 +1107,8 @@ export class GithubManager {
                     return;
                 if (!curState || Number(curState.attempt ?? 0) !== attempt)
                     return;
+                const nextState = { ...curState, pr: this.toPr(pr), ci: { commit, status: "passed", detail: check.detail }, retry: undefined };
+                this.store.run("UPDATE work_orders SET github_json=?, updated_at=? WHERE id=?", JSON.stringify(nextState), Date.now(), orderId);
                 this.host.saveMerge(orderId, { ...curInfo, state: "merging", commit, target: state.base, briefVersion, consent: true });
                 proceeded = true;
             });
@@ -1088,9 +1119,11 @@ export class GithubManager {
             // Look at what is true now, whatever gh said.
             const after = await readPr(repoPath, state.repo, prNum);
             if (after.state === "MERGED") {
+                if (after.head !== commit)
+                    return this.stopActing(orderId, `PR #${prNum} merged with head ${after.head.slice(0, 12)}, not the approved ${commit.slice(0, 12)}. Projects did not record a Projects merge.`, { state: "hand-changed", pr: this.toPr(after) }, briefVersion);
                 const mergedCommit = after.mergeCommit ?? commit;
                 const message = `Merged PR #${prNum} through GitHub (${method}) into ${state.base} at ${mergedCommit.slice(0, 12)}. Your local ${state.base} branch was not changed; update it with: git fetch ${state.remote} && git checkout ${state.base} && git merge --ff-only ${state.remote}/${state.base}`;
-                const saved = this.txSave(orderId, { briefVersion, status: "done", attempt }, (cur) => ({ ...cur, state: "merged", pr: this.toPr(after), retry: undefined, message }));
+                const saved = this.txSave(orderId, { briefVersion, status: "done", attempt }, (cur) => ({ ...cur, state: "merged", pr: this.toPr(after), ci: cur.ci ? { ...cur.ci, commit, status: "passed" } : cur.ci, retry: undefined, message }));
                 const latestInfo = this.host.mergeInfo(this.host.readOrder(orderId)) ?? { ...info, state: "merging" };
                 this.host.saveMerge(orderId, { ...latestInfo, state: "merged", commit: mergedCommit, target: state.base, briefVersion, consent: true, mergedAt: Date.now(), message });
                 if (saved.saved)
@@ -1164,11 +1197,30 @@ export class GithubManager {
             this.host.attention(latest, `${orderId}: ${message}`, "github");
     }
     // Network retry and ask ------------------------------------------------------------------------------------------------------
+    blockForSecret(orderId, briefVersion, message, status) {
+        const order = this.host.readOrder(orderId);
+        const state = this.state(order);
+        if (!state || Number(order.brief_version) !== briefVersion)
+            return;
+        const saved = this.txSave(orderId, { briefVersion, status, attempt: Number(state.attempt ?? 0) }, (cur) => ({
+            ...cur, state: "blocked", message, retry: undefined, ci: undefined, publish: undefined,
+        }));
+        if (!saved.saved)
+            return;
+        const latest = this.host.readOrder(orderId);
+        this.host.stopForGithub(orderId, message);
+        this.host.say(latest, message);
+        this.host.attention(latest, `${orderId}: ${message}`, "github");
+    }
     async failAction(orderId, action, error, attempt, briefVersion, status) {
         const order = this.host.readOrder(orderId);
         const state = this.state(order);
         if (!state || Number(order.brief_version) !== briefVersion)
             return;
+        if (error instanceof GithubError && error.kind === "secret") {
+            this.blockForSecret(orderId, briefVersion, error.message, status);
+            return;
+        }
         const lastError = (error?.message ?? String(error)).slice(0, 600);
         const attempts = Number(state.retry?.attempts ?? 0) + 1;
         const maxAttempts = Math.max(1, Math.round(this.timings.githubRetryAttempts));

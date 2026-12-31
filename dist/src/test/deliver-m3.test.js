@@ -5,10 +5,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { coordinator, register, sleep, until, updatePlugin, world } from "./helpers.js";
-import { gh as runGh, matchPostedComment, publicReviewComment, pushBranch, retryDelayMs, sanitizePublicText } from "../git/github.js";
+import { gh as runGh, matchPostedComment, publicReviewComment, pushBranch, readIssue, retryDelayMs, sanitizePublicText } from "../git/github.js";
 const done = { text: "ok" };
 const call = (name, args) => ({ tools: [{ name, args }] });
 const q = (value) => `'${value.replace(/'/g, `'\\''`)}'`;
+const bareRemote = (o) => path.join(path.dirname(o.agentDir), "remote.git");
 const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 function repo(dir) {
     git(dir, "init", "-q", "-b", "main");
@@ -75,7 +76,7 @@ function scripted(options = {}) {
             const round = Number(/round="(\d+)"/.exec(ask.last)?.[1] ?? "1");
             const version = /version="([^"]+)"/.exec(ask.last)[1];
             const verdict = options.verdict?.(ask, round, phase) ?? "approved";
-            const findings = verdict === "changes_needed" ? [{ blocking: true, title: "Wrong value", what: "The result has the wrong value", steps: "read it", expected: "fixed", where: "a.txt", criterion: "1" }] : [];
+            const findings = verdict === "changes_needed" ? [{ blocking: true, title: "Wrong value", what: "The result has the wrong value", steps: "read it", expected: "fixed", where: "a.txt", criterion: "1" }] : (options.findings ?? []);
             return call("submit_review", { version, verdict, findings });
         }
         return done;
@@ -167,6 +168,13 @@ if (fail && Number(fail.remaining || 0) > 0) {
   } finally { release(); }
   die(fail.message || (fail.kind === "auth" ? "HTTP 401 Bad credentials" : "dial tcp: lookup api.github.com: no such host"), 1);
 }
+const crashBefore = st.crashBefore && st.crashBefore[action];
+if (crashBefore && Number(crashBefore.remaining || 0) > 0) {
+  crashBefore.remaining -= 1;
+  save();
+  process.kill(process.ppid, "SIGKILL");
+  process.exit(0);
+}
 let crashed = false;
 const maybeCrash = () => { const c = st.crashAfter && st.crashAfter[action]; if (c && Number(c.remaining || 0) > 0) { c.remaining -= 1; crashed = true; } };
 try {
@@ -250,6 +258,10 @@ function fakeGh(dir, initial = {}) {
     const bin = path.join(fakeDir, "gh"), stateFile = path.join(fakeDir, "gh-state.json");
     writeFileSync(bin, FAKE_GH);
     chmodSync(bin, 0o755);
+    const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    const gitWrapper = `#!${process.execPath}\nconst cp = require("node:child_process"), path = require("node:path");\nconst real = ${JSON.stringify(realGit)}, bare = path.resolve(__dirname, "..", "remote.git");\nlet a = process.argv.slice(2);\nif (["push", "fetch", "ls-remote"].includes(a[0])) a = a.map((x) => (x === "origin" || x === "https://github.com/owner/repo.git") ? bare : x);\nconst r = cp.spawnSync(real, a, { stdio: "inherit" });\nprocess.exit(r.status === null ? 1 : r.status);\n`;
+    writeFileSync(path.join(fakeDir, "git"), gitWrapper);
+    chmodSync(path.join(fakeDir, "git"), 0o755);
     writeFileSync(stateFile, JSON.stringify({ repo: "owner/repo", signedIn: true, issues: {}, prs: {}, comments: {}, checks: {}, calls: [], ...initial }, null, 2));
     return { bin, stateFile, dir: fakeDir, env: { PATH: `${fakeDir}:${process.env.PATH}` } };
 }
@@ -286,8 +298,7 @@ function initWithRemote(x) {
     writeFileSync(hook, `#!/bin/sh\ncat > /dev/null\necho push >> ${JSON.stringify(pushes)}\n`);
     chmodSync(hook, 0o755);
     git(x.workspace, "remote", "add", "origin", "https://github.com/owner/repo.git");
-    git(x.workspace, "config", `url.${bare}.insteadOf`, "https://github.com/owner/repo.git");
-    git(x.workspace, "push", "-q", "origin", "main");
+    git(x.workspace, "push", "-q", bare, "main");
     writeFileSync(pushes, "");
     return { bare, pushes, log: hook };
 }
@@ -425,7 +436,7 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
                 git(x.workspace, "add", "a.txt");
                 git(x.workspace, "commit", "-qm", "fork change");
                 head = git(x.workspace, "rev-parse", "HEAD");
-                git(x.workspace, "push", "-q", "origin", "HEAD:refs/pull/40/head");
+                git(x.workspace, "push", "-q", bareRemote(x), "HEAD:refs/pull/40/head");
                 git(x.workspace, "checkout", "-q", "main");
                 writeFileSync(pushes, "");
                 writeFileSync(path.join(x.workspace, "unpushed.txt"), "local only\n");
@@ -724,7 +735,7 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
             git(w.workspace, "add", "moved.txt");
             git(w.workspace, "commit", "-qm", "target moved");
             const movedHead = git(w.workspace, "rev-parse", "HEAD");
-            git(w.workspace, "push", "-q", "origin", "main");
+            git(w.workspace, "push", "-q", bareRemote(w), "main");
             ghUpdate(gh, (s) => { s.prs["101"].mergeable = "CONFLICTING"; s.prs["101"].mergeStateStatus = "DIRTY"; });
             await answerDecision(w, q.id, "merge it", "approved");
             const merged = await until("merged after rework", async () => {
@@ -851,7 +862,7 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
             git(w.workspace, "add", "moved.txt");
             git(w.workspace, "commit", "-qm", "target moved");
             const movedHead = git(w.workspace, "rev-parse", "HEAD");
-            git(w.workspace, "push", "-q", "origin", "main");
+            git(w.workspace, "push", "-q", bareRemote(w), "main");
             ghUpdate(gh, (s) => { s.prs["101"].mergeStateStatus = "BEHIND"; });
             await answerDecision(w, q.id, "merge it", "approved");
             const merged = await until("merged after up-to-date rework", async () => {
@@ -1156,7 +1167,7 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
                 git(x.workspace, "add", "a.txt");
                 git(x.workspace, "commit", "-qm", "fork");
                 head = git(x.workspace, "rev-parse", "HEAD");
-                git(x.workspace, "push", "-q", "origin", "HEAD:refs/pull/40/head");
+                git(x.workspace, "push", "-q", bareRemote(x), "HEAD:refs/pull/40/head");
                 git(x.workspace, "checkout", "-q", "main");
                 gh = fakeGh(path.dirname(x.agentDir), {
                     workRepo: x.workspace, nextPrNumber: 101,
@@ -1383,7 +1394,7 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
                 git(x.workspace, "add", "a.txt");
                 git(x.workspace, "commit", "-qm", "head A");
                 head = git(x.workspace, "rev-parse", "HEAD");
-                git(x.workspace, "push", "-q", "origin", "HEAD:refs/pull/40/head");
+                git(x.workspace, "push", "-q", bareRemote(x), "HEAD:refs/pull/40/head");
                 git(x.workspace, "checkout", "-q", "main");
                 gh = fakeGh(path.dirname(x.agentDir), {
                     workRepo: x.workspace,
@@ -1402,7 +1413,7 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
             git(w.workspace, "add", "a.txt");
             git(w.workspace, "commit", "-qm", "head B");
             const moved = git(w.workspace, "rev-parse", "HEAD");
-            git(w.workspace, "push", "-q", "origin", "HEAD:refs/pull/40/head");
+            git(w.workspace, "push", "-q", bareRemote(w), "HEAD:refs/pull/40/head");
             git(w.workspace, "checkout", "-q", "main");
             ghUpdate(gh, (x) => { x.prs["40"].headRefOid = moved; });
             await assert.rejects(w.client.request("deliver", { pr: "40", citedMessageIds: [cited], previewFingerprint: preview.fingerprint }), /changed after the start card|changed while/i);
@@ -1441,7 +1452,14 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
             writeFileSync(path.join(w.workspace, "pin.txt"), "pin\n");
             git(w.workspace, "add", "pin.txt");
             git(w.workspace, "commit", "-qm", "pin");
-            await pushBranch(w.workspace, "https://github.com/owner/repo.git", "pinned-push");
+            const oldPath = process.env.PATH;
+            process.env.PATH = `${gh.dir}:${oldPath ?? ""}`;
+            try {
+                await pushBranch(w.workspace, "https://github.com/owner/repo.git", "pinned-push");
+            }
+            finally {
+                process.env.PATH = oldPath;
+            }
             assert.ok(git(root, "--git-dir", other1, "for-each-ref").trim() === "", "unapproved pushurl 1 received nothing");
             assert.ok(git(root, "--git-dir", other2, "for-each-ref").trim() === "", "unapproved pushurl 2 received nothing");
             assert.equal(git(w.workspace, "rev-parse", "refs/heads/pinned-push").length, 40);
@@ -1461,7 +1479,7 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
                 git(x.workspace, "add", "a.txt");
                 git(x.workspace, "commit", "-qm", "fork");
                 head = git(x.workspace, "rev-parse", "HEAD");
-                git(x.workspace, "push", "-q", "origin", "HEAD:refs/pull/40/head");
+                git(x.workspace, "push", "-q", bareRemote(x), "HEAD:refs/pull/40/head");
                 git(x.workspace, "checkout", "-q", "main");
                 const marker = `<!-- pi-deliver:D01:b1:p0:r1:T01:${head} -->`;
                 gh = fakeGh(path.dirname(x.agentDir), {
@@ -1500,7 +1518,7 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
                 git(x.workspace, "add", "a.txt");
                 git(x.workspace, "commit", "-qm", "fork");
                 head = git(x.workspace, "rev-parse", "HEAD");
-                git(x.workspace, "push", "-q", "origin", "HEAD:refs/pull/40/head");
+                git(x.workspace, "push", "-q", bareRemote(x), "HEAD:refs/pull/40/head");
                 git(x.workspace, "checkout", "-q", "main");
                 gh = fakeGh(path.dirname(x.agentDir), {
                     workRepo: x.workspace,
@@ -1576,7 +1594,7 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
                 git(x.workspace, "add", "a.txt");
                 git(x.workspace, "commit", "-qm", "fork");
                 head = git(x.workspace, "rev-parse", "HEAD");
-                git(x.workspace, "push", "-q", "origin", "HEAD:refs/pull/40/head");
+                git(x.workspace, "push", "-q", bareRemote(x), "HEAD:refs/pull/40/head");
                 git(x.workspace, "checkout", "-q", "main");
                 gh = fakeGh(path.dirname(x.agentDir), {
                     workRepo: x.workspace,
@@ -1599,6 +1617,230 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
             assert.equal(stopped.githubState, "hand-changed");
             assert.match(stopped.statusReason ?? "", /head changed/i);
             assert.equal(ghState(gh).commentCalls || 0, 0, "no comment posted after the PR head moved");
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("git insteadOf redirects to another repository are refused before starting", async () => {
+        let gh;
+        const env = {};
+        const w = await world(scripted(), { supervisorEnv: env, setup: (x) => {
+                initWithRemote(x);
+                workflow(x.projectDir, "ghbuild", { description: "build on GitHub", github: true, phases: [
+                        { name: "Build", type: "work", description: "build", output: "commit" },
+                        { name: "Review", type: "review", description: "review" },
+                    ] });
+                const rogue = path.join(path.dirname(x.agentDir), "rogue.git");
+                git(path.dirname(x.agentDir), "init", "-q", "--bare", rogue);
+                git(x.workspace, "config", `url.${rogue}.insteadOf`, "https://github.com/owner/repo.git");
+                gh = fakeGh(path.dirname(x.agentDir), { workRepo: x.workspace, nextPrNumber: 101, checks: { "101": [{ name: "ci", state: "SUCCESS", bucket: "pass" }] } });
+                env.PATH = gh.env.PATH;
+            } });
+        try {
+            const cited = await w.ask("build it");
+            await assert.rejects(w.client.request("preview_delivery", { workflow: "ghbuild", title: "InsteadOf", brief: "Do it", citedMessageIds: [cited] }), /URL rewriting|insteadOf|not the approved GitHub repository/i);
+            assert.equal((await w.snapshot()).workOrders?.length ?? 0, 0);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("an inherited GH_HOST cannot move gh operations away from github.com", async () => {
+        const tmp = mkdtempSync(path.join(tmpdir(), "pi-gh-host-"));
+        const bin = path.join(tmp, "bin");
+        mkdirSync(bin, { recursive: true });
+        const wrapper = path.join(bin, "gh");
+        writeFileSync(wrapper, `#!${process.execPath}\nprocess.stdout.write(JSON.stringify({ number: 1, url: "https://github.com/owner/repo/issues/1", title: process.env.GH_HOST || "unset", body: JSON.stringify(process.argv.slice(2)), state: "OPEN" }));\n`);
+        chmodSync(wrapper, 0o755);
+        const oldPath = process.env.PATH, oldHost = process.env.GH_HOST;
+        process.env.PATH = `${bin}:${oldPath ?? ""}`;
+        process.env.GH_HOST = "enterprise.invalid";
+        try {
+            const issue = await readIssue(tmp, "owner/repo", 1);
+            assert.equal(issue.title, "github.com", "GH_HOST is pinned to github.com");
+            assert.ok(!issue.body.includes("enterprise.invalid"));
+            assert.ok(issue.body.includes("owner/repo"));
+        }
+        finally {
+            process.env.PATH = oldPath;
+            if (oldHost === undefined)
+                delete process.env.GH_HOST;
+            else
+                process.env.GH_HOST = oldHost;
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+    test("hardcoded credentials and private keys in review findings are refused before posting", async () => {
+        const pat = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        const key = "-----BEGIN RSA PRIVATE KEY-----";
+        const base = { orderId: "D01", briefVersion: 1, phaseIndex: 1, round: 1, threadId: "T02", verdict: "approved", version: "a".repeat(40) };
+        assert.throws(() => publicReviewComment({ ...base, findings: [{ id: "P2R1-A1", blocking: false, what: `token ${pat}` }] }), /credential|private key/i);
+        assert.throws(() => publicReviewComment({ ...base, findings: [{ id: "P2R1-A1", blocking: false, what: `key\n${key}\nMIIE...` }] }), /credential|private key/i);
+        // Integration: a reviewer finding with a secret stops action and never calls gh pr comment.
+        let gh;
+        const env = {};
+        const w = await world(scripted({ findings: [{ blocking: false, title: "Leaked token", what: `Found ${pat}` }] }), { supervisorEnv: env, setup: (x) => {
+                initWithRemote(x);
+                workflow(x.projectDir, "ghbuild", { description: "build on GitHub", github: true, phases: [
+                        { name: "Build", type: "work", description: "build", output: "commit" },
+                        { name: "Review", type: "review", description: "review" },
+                    ] });
+                gh = fakeGh(path.dirname(x.agentDir), { workRepo: x.workspace, nextPrNumber: 101, checks: { "101": [{ name: "ci", state: "SUCCESS", bucket: "pass" }] } });
+                env.PATH = gh.env.PATH;
+            } });
+        try {
+            const cited = await w.ask("build it");
+            const preview = await w.client.request("preview_delivery", { workflow: "ghbuild", title: "Secret review", brief: "Do it", citedMessageIds: [cited] });
+            await w.client.request("confirm_start_card", { fingerprint: preview.fingerprint });
+            await w.client.request("deliver", { workflow: "ghbuild", title: "Secret review", brief: "Do it", citedMessageIds: [cited], previewFingerprint: preview.fingerprint });
+            const stopped = await until("stopped for secret comment", async () => {
+                const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
+                return o?.status === "stopped" ? o : undefined;
+            }, 30_000);
+            assert.equal(stopped.githubState, "blocked");
+            assert.match(stopped.statusReason ?? "", /credential|private key/i);
+            assert.equal(ghState(gh).commentCalls || 0, 0, "the secret was never posted publicly");
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("crash after saving merging but before gh merge does not record a changed hand merge as Projects' merge", async () => {
+        let gh;
+        const env = {};
+        const w = await world(scripted(), { supervisorEnv: env, setup: (x) => {
+                initWithRemote(x);
+                workflow(x.projectDir, "ghbuild", { description: "build on GitHub", github: true, phases: [
+                        { name: "Build", type: "work", description: "build", output: "commit" },
+                        { name: "Review", type: "review", description: "review" },
+                    ] });
+                gh = fakeGh(path.dirname(x.agentDir), {
+                    workRepo: x.workspace, nextPrNumber: 101, checks: { "101": [{ name: "ci", state: "SUCCESS", bucket: "pass" }] },
+                    crashBefore: { "merge": { remaining: 1 } },
+                });
+                env.PATH = gh.env.PATH;
+            } });
+        try {
+            const cited = await w.ask("build it");
+            const preview = await w.client.request("preview_delivery", { workflow: "ghbuild", title: "Merge crash", brief: "Do it", citedMessageIds: [cited] });
+            await w.client.request("confirm_start_card", { fingerprint: preview.fingerprint });
+            await w.client.request("deliver", { workflow: "ghbuild", title: "Merge crash", brief: "Do it", citedMessageIds: [cited], previewFingerprint: preview.fingerprint });
+            const q = await until("merge question", async () => {
+                const snap = await w.snapshot();
+                return snap.decisions.find((d) => d.workOrderId === "D01" && d.options?.some((o) => o.id === "merge"));
+            }, 30_000);
+            const order = (await w.snapshot()).workOrders.find((o) => o.id === "D01");
+            await answerDecision(w, q.id, "merge it", "approved");
+            await until("supervisor crashed before merge changed PR", () => { try {
+                process.kill(w.supervisorPid(), 0);
+                return false;
+            }
+            catch {
+                return true;
+            } }, 20_000);
+            const raw = w.store((s) => s.get("SELECT merge_json, github_json FROM work_orders WHERE id='D01'"));
+            assert.equal(JSON.parse(raw.merge_json).state, "merging");
+            assert.equal(ghState(gh).mergeCalls || 0, 0);
+            // Someone changes the PR head and merges it by hand while Projects is down.
+            ghUpdate(gh, (s) => {
+                const p = s.prs["101"];
+                p.derived = false;
+                p.headRefOid = "4444444444444444444444444444444444444444";
+                p.state = "MERGED";
+                p.mergedAt = new Date().toISOString();
+                p.mergeCommit = "ffffffffffffffffffffffffffffffffffffffff";
+            });
+            await w.reconnect();
+            const stopped = await until("changed hand merge recorded as hand-changed", async () => {
+                const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
+                return o?.mergeState === "hand-changed" ? o : undefined;
+            }, 25_000);
+            assert.equal(stopped.githubState, "hand-changed");
+            assert.match(stopped.mergeMessage ?? "", /could not confirm the approved commit/i);
+            assert.ok(!/did not merge it again/i.test(stopped.mergeMessage ?? ""), "not recorded as a Projects merge");
+            assert.equal(ghState(gh).mergeCalls || 0, 0);
+            assert.equal(order.mergeState, "asked");
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("a pending check during an approved merge keeps the merge pending and completes when checks pass", async () => {
+        let gh;
+        const env = {};
+        const w = await world(scripted(), { supervisorEnv: env, timings: { githubPollMs: 60, githubPollMaxMs: 120 }, setup: (x) => {
+                initWithRemote(x);
+                workflow(x.projectDir, "ghbuild", { description: "build on GitHub", github: true, phases: [
+                        { name: "Build", type: "work", description: "build", output: "commit" },
+                        { name: "Review", type: "review", description: "review" },
+                    ] });
+                gh = fakeGh(path.dirname(x.agentDir), { workRepo: x.workspace, nextPrNumber: 101, checks: { "101": [{ name: "ci", state: "SUCCESS", bucket: "pass" }] } });
+                env.PATH = gh.env.PATH;
+            } });
+        try {
+            const cited = await w.ask("build it");
+            const preview = await w.client.request("preview_delivery", { workflow: "ghbuild", title: "Pending merge", brief: "Do it", citedMessageIds: [cited] });
+            await w.client.request("confirm_start_card", { fingerprint: preview.fingerprint });
+            await w.client.request("deliver", { workflow: "ghbuild", title: "Pending merge", brief: "Do it", citedMessageIds: [cited], previewFingerprint: preview.fingerprint });
+            const q = await until("merge question", async () => {
+                const snap = await w.snapshot();
+                return snap.decisions.find((d) => d.workOrderId === "D01" && d.options?.some((o) => o.id === "merge"));
+            }, 30_000);
+            ghUpdate(gh, (s) => { s.checks["101"] = [{ name: "ci", state: "PENDING", bucket: "pending" }]; });
+            await answerDecision(w, q.id, "merge it", "approved");
+            await until("merge saved waiting while checks pending", async () => {
+                const st = await w.client.request("delivery_status", { workOrderId: "D01" });
+                return st.order.mergeState === "pending" && String(st.order.githubCi ?? "").startsWith("waiting");
+            }, 20_000);
+            let status = await w.client.request("delivery_status", { workOrderId: "D01" });
+            assert.equal(status.order.mergeState, "pending", "pending CI keeps the merge pending, not blocked");
+            assert.equal(ghState(gh).mergeCalls || 0, 0);
+            ghUpdate(gh, (s) => { s.checks["101"] = [{ name: "ci", state: "SUCCESS", bucket: "pass" }]; });
+            const merged = await until("merged after checks pass", async () => {
+                const o = (await w.snapshot()).workOrders?.find((x) => x.id === "D01");
+                return o?.mergeState === "merged" ? o : undefined;
+            }, 25_000);
+            status = await w.client.request("delivery_status", { workOrderId: "D01" });
+            assert.equal(status.order.mergeState, "merged");
+            assert.equal(merged.githubState, "merged");
+            assert.equal(ghState(gh).mergeCalls, 1);
+        }
+        finally {
+            await w.close();
+        }
+    });
+    test("a check that fails during an approved merge goes back to work instead of merging", async () => {
+        let gh;
+        const env = {};
+        const w = await world(scripted(), { supervisorEnv: env, setup: (x) => {
+                initWithRemote(x);
+                workflow(x.projectDir, "ghbuild", { description: "build on GitHub", github: true, phases: [
+                        { name: "Build", type: "work", description: "build", output: "commit" },
+                        { name: "Review", type: "review", description: "review" },
+                    ] });
+                gh = fakeGh(path.dirname(x.agentDir), { workRepo: x.workspace, nextPrNumber: 101, checks: { "101": [{ name: "ci", state: "SUCCESS", bucket: "pass" }] } });
+                env.PATH = gh.env.PATH;
+            } });
+        try {
+            const cited = await w.ask("build it");
+            const preview = await w.client.request("preview_delivery", { workflow: "ghbuild", title: "Fail merge", brief: "Do it", citedMessageIds: [cited] });
+            await w.client.request("confirm_start_card", { fingerprint: preview.fingerprint });
+            await w.client.request("deliver", { workflow: "ghbuild", title: "Fail merge", brief: "Do it", citedMessageIds: [cited], previewFingerprint: preview.fingerprint });
+            const q = await until("merge question", async () => {
+                const snap = await w.snapshot();
+                return snap.decisions.find((d) => d.workOrderId === "D01" && d.options?.some((o) => o.id === "merge"));
+            }, 30_000);
+            ghUpdate(gh, (s) => { s.checks["101"] = [{ name: "ci", state: "FAILURE", bucket: "fail" }]; });
+            await answerDecision(w, q.id, "merge it", "approved");
+            const rework = await until("check failure during merge went back to work", async () => {
+                const snap = await w.snapshot();
+                const o = snap.workOrders?.find((x) => x.id === "D01");
+                return o?.mergeState === "reconfirm" ? o : undefined;
+            }, 20_000);
+            assert.equal(rework.status, "working");
+            assert.equal(ghState(gh).mergeCalls || 0, 0, "nothing merged when fresh checks failed");
+            await until("work thread got the CI failure", () => w.asks.some((a) => role(a) === "implementer" && a.last.includes("kind=\"github-ci\"")), 10_000);
         }
         finally {
             await w.close();
