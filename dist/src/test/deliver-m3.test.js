@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
@@ -112,7 +112,8 @@ let input = "";
 try { input = fs.readFileSync(0, "utf8"); } catch {}
 acquire();
 let st; try { st = JSON.parse(fs.readFileSync(stateFile, "utf8")); } finally { release(); }
-const save = () => { acquire(); try { try { const cur = JSON.parse(fs.readFileSync(stateFile, "utf8")); if (cur && Array.isArray(cur.calls) && (!st.calls || cur.calls.length > st.calls.length)) st.calls = cur.calls; } catch {} fs.writeFileSync(stateFile, JSON.stringify(st)); } finally { release(); } };
+const writeState = (obj) => { const tmp = stateFile + "." + process.pid + ".tmp"; fs.writeFileSync(tmp, JSON.stringify(obj)); fs.renameSync(tmp, stateFile); };
+const save = () => { acquire(); try { try { const cur = JSON.parse(fs.readFileSync(stateFile, "utf8")); if (cur && Array.isArray(cur.calls) && (!st.calls || cur.calls.length > st.calls.length)) st.calls = cur.calls; } catch {} writeState(st); } finally { release(); } };
 const out = (value) => process.stdout.write(typeof value === "string" ? value : JSON.stringify(value));
 const die = (message, code = 1) => { process.stderr.write(message + "\\n"); process.exit(code); };
 function gitHead(ref) {
@@ -154,7 +155,7 @@ function logCall() {
     const cur = JSON.parse(fs.readFileSync(stateFile, "utf8"));
     cur.calls = cur.calls || [];
     cur.calls.push(callEntry);
-    fs.writeFileSync(stateFile, JSON.stringify(cur));
+    writeState(cur);
   } finally { release(); }
 }
 logCall();
@@ -164,7 +165,7 @@ if (fail && Number(fail.remaining || 0) > 0) {
   try {
     const cur = JSON.parse(fs.readFileSync(stateFile, "utf8"));
     if (cur.fail && cur.fail[action]) cur.fail[action].remaining = Number(cur.fail[action].remaining || 0) - 1;
-    fs.writeFileSync(stateFile, JSON.stringify(cur));
+    writeState(cur);
   } finally { release(); }
   die(fail.message || (fail.kind === "auth" ? "HTTP 401 Bad credentials" : "dial tcp: lookup api.github.com: no such host"), 1);
 }
@@ -276,7 +277,19 @@ function fakeGh(dir, initial = {}) {
     writeFileSync(stateFile, JSON.stringify({ repo: "owner/repo", signedIn: true, issues: {}, prs: {}, comments: {}, checks: {}, calls: [], ...initial }, null, 2));
     return { bin, stateFile, dir: fakeDir, env: { PATH: `${fakeDir}:${process.env.PATH}` } };
 }
-function ghState(t) { return JSON.parse(readFileSync(t.stateFile, "utf8")); }
+function ghState(t) {
+    let last;
+    for (let i = 0; i < 50; i++) {
+        try {
+            return JSON.parse(readFileSync(t.stateFile, "utf8"));
+        }
+        catch (error) {
+            last = error;
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+        }
+    }
+    throw last;
+}
 function ghUpdate(t, fn) {
     const lock = path.join(path.dirname(t.stateFile), "gh.lock");
     for (;;) {
@@ -291,7 +304,9 @@ function ghUpdate(t, fn) {
     try {
         const s = ghState(t);
         fn(s);
-        writeFileSync(t.stateFile, JSON.stringify(s, null, 2));
+        const tmp = t.stateFile + ".test.tmp";
+        writeFileSync(tmp, JSON.stringify(s, null, 2));
+        renameSync(tmp, t.stateFile);
     }
     finally {
         try {
