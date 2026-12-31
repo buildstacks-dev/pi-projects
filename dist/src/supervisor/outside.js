@@ -7,10 +7,44 @@ export function isOutsideApi(api) {
 export function outsideNotice(provider) {
     return `${provider} can't use project tools: no progress updates, no messages to other threads, and it may change files without asking. Best for one-off tasks. Continue?`;
 }
+/** Prices are per million tokens, as Pi's model registry states them; only finite numbers are kept. */
+export function parseModelCost(raw) {
+    if (!raw || typeof raw !== "object")
+        return undefined;
+    const num = (v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined);
+    const cost = {};
+    for (const key of ["input", "output", "cacheRead", "cacheWrite"]) {
+        const value = num(raw[key]);
+        if (value !== undefined)
+            cost[key] = value;
+    }
+    const tiers = raw.tiers;
+    if (Array.isArray(tiers)) {
+        cost.tiers = tiers.flatMap((t) => {
+            if (!t || typeof t !== "object")
+                return [];
+            const above = num(t.inputTokensAbove);
+            if (above === undefined)
+                return [];
+            const tier = { inputTokensAbove: above };
+            for (const key of ["input", "output", "cacheRead", "cacheWrite"]) {
+                const value = num(t[key]);
+                if (value !== undefined)
+                    tier[key] = value;
+            }
+            return [tier];
+        }).slice(0, 8);
+    }
+    return Object.keys(cost).length ? cost : undefined;
+}
 export function parseModelCatalog(json) {
     try {
         const parsed = JSON.parse(json ?? "[]");
-        return Array.isArray(parsed) ? parsed.filter((m) => m && typeof m.model === "string" && typeof m.api === "string" && typeof m.provider === "string") : [];
+        return Array.isArray(parsed) ? parsed.filter((m) => m && typeof m.model === "string" && typeof m.api === "string" && typeof m.provider === "string")
+            .map((m) => {
+            const cost = parseModelCost(m.cost);
+            return { model: m.model, api: m.api, provider: m.provider, ...(cost ? { cost } : {}) };
+        }) : [];
     }
     catch {
         return [];

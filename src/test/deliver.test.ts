@@ -798,6 +798,7 @@ describe("deliver workflows", { concurrency: 4 }, () => {
       const old = new DatabaseSync(paths.db);
       for (const table of ["work_orders", "work_order_members", "work_order_rounds", "work_order_reviews", "work_order_answers"]) old.exec(`DROP TABLE ${table}`);
       old.exec("ALTER TABLE decisions DROP COLUMN work_order_id");
+      old.exec("ALTER TABLE runs DROP COLUMN model");
       old.exec("UPDATE schema_migrations SET version=3");
       old.prepare("INSERT INTO threads (id,project_id,title,brief,state,cwd,session_file,thinking_level,last_activity_at,created_at) VALUES ('T01',?,?,?,?,?,?,?,?,?)")
         .run("P-old00001", "Old thread", "old brief", "idle", paths.dir, path.join(paths.sessions, "T01.jsonl"), "low", 1, 1);
@@ -814,6 +815,7 @@ describe("deliver workflows", { concurrency: 4 }, () => {
         assert.ok(orderCols.some((c) => c.name === "merge_json"));
         assert.ok(orderCols.some((c) => c.name === "cost_ack" && c.notnull === 1 && c.dflt_value === "0"));
         assert.equal((reopened.all("PRAGMA table_info(work_order_members)") as any[]).some((c) => c.name === "model_pinned" && c.notnull === 1 && c.dflt_value === "0"), true);
+        assert.ok(reopened.all("PRAGMA table_info(runs)").some((c: any) => c.name === "model"), "the v6 runs.model column is back");
       } finally { reopened.close(); }
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
@@ -1212,6 +1214,7 @@ describe("deliver workflows", { concurrency: 4 }, () => {
       db.exec("ALTER TABLE work_order_members DROP COLUMN model_pinned");
       db.exec("ALTER TABLE work_orders DROP COLUMN cost_ack");
       db.exec("ALTER TABLE work_orders DROP COLUMN merge_json");
+      db.exec("ALTER TABLE runs DROP COLUMN model");
       db.exec("UPDATE schema_migrations SET version=4");
       db.prepare("INSERT INTO work_orders (id,project_id,title,workflow_name,workflow_json,source,brief,brief_version,cited_message_ids_json,overrides_json,phase_index,status,round,created_at,updated_at) VALUES ('D01',?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .run("P-m1db001", "Old delivery", "build", JSON.stringify({ name: "build", description: "b", source: "built-in", phases: [] }), "chat", "old brief", 1, "[]", "{}", 0, "done", 1, 10, 20);
@@ -1228,6 +1231,7 @@ describe("deliver workflows", { concurrency: 4 }, () => {
         assert.equal(member.model_pinned, 0);
         const orderCols = reopened.all("PRAGMA table_info(work_orders)") as any[];
         assert.equal(orderCols.find((c) => c.name === "cost_ack")!.dflt_value, "0");
+        assert.ok(reopened.all("PRAGMA table_info(runs)").some((c: any) => c.name === "model"), "the v6 runs.model column is back");
       } finally { reopened.close(); }
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });

@@ -174,7 +174,7 @@ export default function piProjectsExtension(pi) {
             return next.client.request(op, body, timeoutMs, id);
         });
     }
-    /** Every model Pi knows in this conversation, with its API and the provider's own name. */
+    /** Every model Pi knows in this conversation, with its API, the provider's own name and its prices per million tokens. */
     function modelCatalog(ctx) {
         const models = new Map();
         let all = [];
@@ -195,7 +195,11 @@ export default function piProjectsExtension(pi) {
                 provider = ctx.modelRegistry.getProviderDisplayName(m.provider) || m.provider;
             }
             catch { }
-            models.set(model, { model, api: String(m.api ?? ""), provider });
+            // Prices let the supervisor's /project report break cost down by token kind; only plain numbers cross the wire.
+            const cost = m.cost && typeof m.cost === "object" ? Object.fromEntries(["input", "output", "cacheRead", "cacheWrite"].flatMap((k) => typeof m.cost[k] === "number" ? [[k, m.cost[k]]] : []))
+                : undefined;
+            const tiers = Array.isArray(m.cost?.tiers) ? m.cost.tiers.slice(0, 8).map((t) => Object.fromEntries(["inputTokensAbove", "input", "output", "cacheRead", "cacheWrite"].flatMap((k) => typeof t?.[k] === "number" ? [[k, t[k]]] : []))) : undefined;
+            models.set(model, { model, api: String(m.api ?? ""), provider, ...(cost && Object.keys(cost).length ? { cost: tiers?.length ? { ...cost, tiers } : cost } : {}) });
         }
         return [...models.values()];
     }
@@ -1150,6 +1154,7 @@ export default function piProjectsExtension(pi) {
         threadId: Type.String(), userMessageId: Type.String({ description: "The user message that asks for the change" }),
         model: Type.Optional(Type.String({ description: 'provider/modelId, or "default" for the project default' })),
         thinkingLevel: Type.Optional(StringEnum(thinkingLevels)),
+        modelReason: Type.Optional(Type.String({ maxLength: 200, description: "One short line saying why, for example what the user asked for; shown in the thread header and the project report" })),
         retry: Type.Optional(Type.Boolean({ description: "Also run a failed, interrupted or stopped thread again" })),
     }), (r) => `${r.threadId} · ${r.title} uses ${r.model} (${r.thinkingLevel}) ${r.applies}.`, (params, ctx) => { if (params.model !== "default")
         checkModel(params.model, ctx); return params; });
@@ -1239,6 +1244,11 @@ export default function piProjectsExtension(pi) {
                 await refresh(need());
                 showText(ctx, statusText(need()));
                 return;
+            case "report": {
+                const result = await send("project_report");
+                showText(ctx, [`Project report · ${result.id} v${result.version}`, ...result.summary, "", `Full report: ${result.path}`].join("\n"));
+                return;
+            }
             case "overview": {
                 const b = need();
                 if (!b.rex.available)

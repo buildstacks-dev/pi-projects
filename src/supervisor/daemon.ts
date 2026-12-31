@@ -1,4 +1,4 @@
-import { closeSync, chmodSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
+import { closeSync, chmodSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { createServer, connect, type Server, type Socket } from "node:net";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -17,12 +17,13 @@ import { JobManager } from "./jobs.js";
 import { type DeliveryPrecheck, DeliveryManager } from "./deliver.js";
 import { listMemory, readMemoryIndex, retireMemory, updateMemory } from "./memory.js";
 import { LEVELS, modelName, Router, text } from "./router.js";
-import { type ModelEntry, outsideAgentFor, parseLearnedApis, parseModelCatalog, piDefaultFromSettings } from "./outside.js";
+import { type ModelEntry, outsideAgentFor, parseLearnedApis, parseModelCatalog, parseModelCost, piDefaultFromSettings } from "./outside.js";
 import { Scheduler } from "./scheduler.js";
 import { UpdateWatch } from "./update-watch.js";
 import { killGroup, killProcess, Logger, pidStartedAt, sameProcess } from "./util.js";
 import { WorkerRunner } from "./worker-runner.js";
 import { LogWriter } from "./log-writer.js";
+import { buildReport } from "./report.js";
 import { parseAction, WorktreeManager, worktreeOf } from "./worktree-manager.js";
 
 type Row = Record<string, any>;
@@ -39,7 +40,7 @@ interface Client {
 const COORDINATOR_OPS = new Set(["get_snapshot", "get_thread", "set_stream_detail", "record_chat_message", "start_task", "route_message", "reply_thread",
   "answer_decision", "decision_text", "stop_task", "retry_task", "set_thread_model", "resolve_task", "inspect_task", "list_tasks", "list_messages", "stop_job", "job_output",
   "attach_context", "pin_artifact", "update_memory", "retire_memory", "update_progress", "open_rex_view", "close_overview", "close_viewers", "ack_events", "ack_wakes", "set_palette", "set_project", "set_model_catalog", "shutdown", "restart_now", "check_worktree", "init_repo", "finish_worktree", "write_logs",
-  "preview_delivery", "confirm_start_card", "deliver", "update_delivery", "delivery_status", "deliver_pause", "deliver_resume", "deliver_stop", "deliver_merge"]);
+  "preview_delivery", "confirm_start_card", "deliver", "update_delivery", "delivery_status", "deliver_pause", "deliver_resume", "deliver_stop", "deliver_merge", "project_report"]);
 const WORKER_OPS = new Set(["worker_checklist", "worker_post", "worker_decision", "worker_react", "worker_list_peers", "worker_peer_send",
   "worker_publish_artifact", "worker_resolve", "worker_no_reply", "worker_close_decision", "worker_update_memory", "worker_retire_memory", "worker_start_job", "worker_list_jobs",
   "worker_job_output", "worker_stop_job", "worker_dialog", "worker_unshowable", "worker_screen", "get_worker_context", "worker_submit_work", "worker_submit_review"]);
@@ -560,10 +561,11 @@ export class Daemon {
         if (outside && !this.acked(thread.id) && b.outsideConfirmed !== true) throw new WireError("NEEDS_CONFIRM", outside.notice, { outside });
         if (outside && b.outsideConfirmed === true) this.markAcked(thread.id);
         const busy = this.runner.isBusy(thread.id);
-        store.run("UPDATE threads SET model=?, thinking_level=?, model_reason=NULL, rev=rev+1 WHERE id=?", model, level, thread.id);
+        const reason = typeof b.modelReason === "string" && b.modelReason.trim() ? b.modelReason.trim().slice(0, 200) : null;
+        store.run("UPDATE threads SET model=?, thinking_level=?, model_reason=?, rev=rev+1 WHERE id=?", model, level, reason, thread.id);
         const again = !busy && b.retry === true && ["failed", "interrupted", "stopped"].includes(thread.state);
         if (again) this.retry(thread);
-        store.emit("thread_model_changed", thread.id, { model, thinkingLevel: level });
+        store.emit("thread_model_changed", thread.id, { model, thinkingLevel: level, reason });
         store.after(() => this.runner.reconfigure(thread.id));
         return {
           threadId: thread.id, title: thread.title, model: model ?? store.projectRow().default_model ?? "Pi's default", thinkingLevel: level,
@@ -611,7 +613,8 @@ export class Daemon {
           if (!model || seen.has(model)) continue;
           seen.add(model);
           const provider = typeof raw.provider === "string" && raw.provider.trim() ? raw.provider.trim().slice(0, 80) : model.slice(0, model.indexOf("/"));
-          models.push({ model, api, provider });
+          const cost = parseModelCost(raw.cost);
+          models.push({ model, api, provider, ...(cost ? { cost } : {}) });
         }
         const json = JSON.stringify(models);
         if (store.state("model_catalog") !== json) {
@@ -647,6 +650,17 @@ export class Daemon {
         return this.rex.visit(thread.id, `${thread.id} · ${thread.title}`, client.rexBlock).then((problem) => ({ problem }));
       }
       case "write_logs": return (b.threadId ? this.logs.thread(store.requireThread(b.threadId).id) : this.logs.all()).then((file) => ({ path: file }));
+      case "project_report": {
+        if (role !== "coordinator") throw new WireError("BAD_REQUEST", "Only the coordinator can write a project report");
+        const report = buildReport(store);
+        const dir = path.join(this.paths.dir, "reports");
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const file = path.join(dir, "project-report.md");
+        writeFileSync(file, `${report.markdown}\n`, { mode: 0o600 });
+        // One fixed path, so each run versions the same artifact instead of littering new ones.
+        const artifact = stageArtifact(store, this.paths.objects, { file, title: "Project report", producer: "user", threadId: null, pinned: false });
+        return { ...artifact, path: file, summary: report.summary };
+      }
       case "close_overview": this.closeViewers((c) => c.scope === "overview"); return {};
       case "close_viewers": {
         if (role !== "coordinator") throw new WireError("BAD_REQUEST", "close_viewers is only available to the coordinator");

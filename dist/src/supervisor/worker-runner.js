@@ -351,7 +351,9 @@ export class WorkerRunner {
         w.lastText = "";
         w.lastError = null;
         w.toldUnshowable = false;
-        this.store.run("INSERT INTO runs (id,thread_id,generation,pid,pid_started_at,status,started_at) VALUES (?,?,?,?,?,?,?)", w.runId, w.threadId, generation, w.proc?.pid ?? null, w.proc?.startedAt ?? null, status, Date.now());
+        // The model that will serve this run: the applied one when known, else the thread's, else the project default.
+        const model = w.model ?? this.store.threadRow(w.threadId)?.model ?? this.store.projectRow().default_model ?? null;
+        this.store.run("INSERT INTO runs (id,thread_id,generation,pid,pid_started_at,status,started_at,model) VALUES (?,?,?,?,?,?,?,?)", w.runId, w.threadId, generation, w.proc?.pid ?? null, w.proc?.startedAt ?? null, status, Date.now(), model);
     }
     endRun(w, status, reason, stats) {
         this.store.after(() => this.screen.release(w.threadId));
@@ -361,8 +363,9 @@ export class WorkerRunner {
       COALESCE(SUM(cache_write),0) w, COALESCE(SUM(cost_usd),0) c FROM runs WHERE thread_id=? AND id<>?`, w.threadId, w.runId);
         const t = stats?.tokens ?? {};
         const delta = (value, previous) => Math.max(0, (value ?? previous) - previous);
-        // Pi reports totals for the whole session; a run's share is the difference.
-        this.store.run("UPDATE runs SET status=?, ended_at=?, stop_reason=?, tokens_in=?, tokens_out=?, cache_read=?, cache_write=?, cost_usd=? WHERE id=?", status, Date.now(), reason, delta(t.input, before.i), delta(t.output, before.o), delta(t.cacheRead, before.r), delta(t.cacheWrite, before.w), delta(stats?.cost, before.c), w.runId);
+        // Pi reports totals for the whole session; a run's share is the difference. A run that began before the
+        // model was known takes the applied one now, but a recorded model is never overwritten mid-run.
+        this.store.run("UPDATE runs SET status=?, ended_at=?, stop_reason=?, tokens_in=?, tokens_out=?, cache_read=?, cache_write=?, cost_usd=?, model=COALESCE(model, ?) WHERE id=?", status, Date.now(), reason, delta(t.input, before.i), delta(t.output, before.o), delta(t.cacheRead, before.r), delta(t.cacheWrite, before.w), delta(stats?.cost, before.c), w.model, w.runId);
         this.store.emit("run_settled", w.threadId, { status, reason }, w.runId);
         w.runId = null;
     }
