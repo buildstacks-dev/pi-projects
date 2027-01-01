@@ -8,6 +8,10 @@ import { type Ask, coordinator, register, sleep, until, updatePlugin, type World
 import { gh as runGh, matchPostedComment, publicReviewComment, pushBranch, readIssue, retryDelayMs, sanitizePublicText } from "../git/github.js";
 
 const done = { text: "ok" } as const;
+// Resolved once at load: tests briefly prepend their own bin folders to process.env.PATH, and a git resolved
+// in that window would be another test's wrapper, which that test's world deletes when it closes.
+const REAL_GIT = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+const BASE_PATH = process.env.PATH ?? "";
 const call = (name: string, args: unknown) => ({ tools: [{ name, args }] });
 const q = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
 const bareRemote = (o: { agentDir: string }) => path.join(path.dirname(o.agentDir), "remote.git");
@@ -264,11 +268,10 @@ function fakeGh(dir: string, initial: Record<string, unknown> = {}): { bin: stri
   mkdirSync(fakeDir, { recursive: true });
   const bin = path.join(fakeDir, "gh"), stateFile = path.join(fakeDir, "gh-state.json");
   writeFileSync(bin, FAKE_GH); chmodSync(bin, 0o755);
-  const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
-  const gitWrapper = `#!${process.execPath}\nconst cp = require("node:child_process"), path = require("node:path");\nconst real = ${JSON.stringify(realGit)}, bare = path.resolve(__dirname, "..", "remote.git");\nlet a = process.argv.slice(2);\nif (["push", "fetch", "ls-remote"].includes(a[0])) a = a.map((x) => (x === "origin" || x === "https://github.com/owner/repo.git") ? bare : x);\nconst r = cp.spawnSync(real, a, { stdio: "inherit" });\nprocess.exit(r.status === null ? 1 : r.status);\n`;
+  const gitWrapper = `#!${process.execPath}\nconst cp = require("node:child_process"), path = require("node:path");\nconst real = ${JSON.stringify(REAL_GIT)}, bare = path.resolve(__dirname, "..", "remote.git");\nlet a = process.argv.slice(2);\nif (["push", "fetch", "ls-remote"].includes(a[0])) a = a.map((x) => (x === "origin" || x === "https://github.com/owner/repo.git") ? bare : x);\nconst r = cp.spawnSync(real, a, { stdio: "inherit" });\nprocess.exit(r.status === null ? 1 : r.status);\n`;
   writeFileSync(path.join(fakeDir, "git"), gitWrapper); chmodSync(path.join(fakeDir, "git"), 0o755);
   writeFileSync(stateFile, JSON.stringify({ repo: "owner/repo", signedIn: true, issues: {}, prs: {}, comments: {}, checks: {}, calls: [], ...initial }, null, 2));
-  return { bin, stateFile, dir: fakeDir, env: { PATH: `${fakeDir}:${process.env.PATH}` } };
+  return { bin, stateFile, dir: fakeDir, env: { PATH: `${fakeDir}:${BASE_PATH}` } };
 }
 function ghState(t: { stateFile: string }): any {
   let last: unknown;
@@ -565,12 +568,13 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
     let gh!: ReturnType<typeof fakeGh>;
     let pushes = "";
     const env: Record<string, string> = {};
+    // Fast check polls: the default 2s base would spend most of the wait budget on polling, not on the flow under test.
     const w = await world(async (ask) => {
       if (role(ask) === "implementer" && ask.last.includes("kind=\"github-ci\"")) {
         ghUpdate(gh, (s) => { s.checks = { "101": [{ name: "ci", state: "SUCCESS", bucket: "pass" }] }; });
       }
       return scripted()(ask);
-    }, { supervisorEnv: env, setup: (x) => {
+    }, { supervisorEnv: env, timings: { githubPollMs: 200, githubPollMaxMs: 500 }, setup: (x) => {
       const r = initWithRemote(x); pushes = r.pushes;
       workflow(x.projectDir, "ghauto", { description: "auto GitHub build", github: true, autoMerge: true, phases: [
         { name: "Build", type: "work", description: "build", output: "commit" },
@@ -861,9 +865,8 @@ describe("deliver M3 GitHub", { concurrency: 4 }, () => {
 
   test("gh missing stops before starting with a clear message", async () => {
     const noGh = mkdtempSync(path.join(tmpdir(), "pi-no-gh-"));
-    const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
     const realPs = execFileSync("sh", ["-c", "command -v ps"], { encoding: "utf8" }).trim();
-    symlinkSync(realGit, path.join(noGh, "git")); symlinkSync(realPs, path.join(noGh, "ps"));
+    symlinkSync(REAL_GIT, path.join(noGh, "git")); symlinkSync(realPs, path.join(noGh, "ps"));
     const w = await world(scripted(), { supervisorEnv: { PATH: noGh }, setup: (x) => {
       initWithRemote(x);
       workflow(x.projectDir, "ghbuild", { description: "GitHub build", github: true, phases: [

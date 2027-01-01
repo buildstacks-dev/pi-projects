@@ -65,8 +65,10 @@ function installSignalCleanup() {
     process.on("exit", () => killGroups("SIGKILL"));
 }
 installSignalCleanup();
+/** CI runners are several times slower than a developer Mac, so poll budgets scale there (CI=true, or PI_TEST_TIMEOUT_SCALE); the conditions never do. */
+const TIMEOUT_SCALE = Number(process.env.PI_TEST_TIMEOUT_SCALE ?? (process.env.CI ? 3 : 1)) || 1;
 export async function until(what, check, timeoutMs = 20_000) {
-    const deadline = Date.now() + timeoutMs;
+    const deadline = Date.now() + timeoutMs * TIMEOUT_SCALE;
     for (;;) {
         const value = await check();
         if (value)
