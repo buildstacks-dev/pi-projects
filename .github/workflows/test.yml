@@ -12,20 +12,50 @@ on:
       - "**.md"
       - "docs/**"
       - "LICENSE"
+  schedule:
+    - cron: "17 3 * * *"
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event.action != 'labeled' || github.event.label.name == 'test-all-os' }}
 jobs:
+  decide:
+    # Scheduled runs are skipped when main has not moved since the last
+    # successful scheduled run, so an idle repo costs nothing.
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          last=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/test.yml/runs?event=schedule&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty')
+          if [ -z "$last" ] || [ "$last" != "$GITHUB_SHA" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
   test:
-    if: github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'test-all-os'
+    needs: decide
+    if: >-
+      needs.decide.outputs.run == 'true' &&
+      (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'test-all-os')
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'test-all-os')) && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
-        pi: ["1.11.0", "1.12.0"]
+        # Every push and PR runs the latest Pi on Ubuntu only. The full matrix
+        # (both OSes, both Pi versions) runs nightly, on manual dispatch, and
+        # on PRs labeled test-all-os.
+        os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'test-all-os')) && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+        pi: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'test-all-os')) && '["1.11.0", "1.12.0"]' || '["1.12.0"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -35,6 +65,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22.19.0"
+          cache: npm
       - run: npm install -g --ignore-scripts @earendil-works/pi-coding-agent@${{ matrix.pi }}
       - run: npm ci --ignore-scripts
       - run: npm run build
