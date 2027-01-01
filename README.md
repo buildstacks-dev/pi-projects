@@ -52,7 +52,7 @@ Install from Git:
 pi install git:github.com/buildstacks-dev/pi-projects
 ```
 
-For the npm release, use `pi install npm:@buildstacks-dev/pi-projects@0.1.0-beta` instead once that version is available. Choose one source, not both.
+For the npm release, use `pi install npm:@buildstacks-dev/pi-projects@0.1.1-beta` instead once that version is available. Choose one source, not both.
 
 <details>
 <summary>Try it once without changing Pi's settings</summary>
