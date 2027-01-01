@@ -20,11 +20,14 @@ permissions:
   actions: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event.action != 'labeled' || github.event.label.name == 'test-all-os' }}
+  # A new push cancels the previous run; labeling test-all-os or ci-skip also
+  # cancels, so the label takes effect immediately instead of queueing behind.
+  cancel-in-progress: ${{ github.event.action != 'labeled' || github.event.label.name == 'test-all-os' || github.event.label.name == 'ci-skip' }}
 jobs:
   decide:
-    # Scheduled runs are skipped when main has not moved since the last
-    # successful scheduled run, so an idle repo costs nothing.
+    # Only scheduled runs need the skip check; every other event goes straight
+    # to the test job, so no runner is allocated just to echo a decision.
+    if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.decide.outputs.run }}
@@ -33,10 +36,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "${{ github.event_name }}" != "schedule" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          # Skip when main has not moved since the last successful scheduled
+          # run, so an idle repo costs nothing.
           last=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/test.yml/runs?event=schedule&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty')
           if [ -z "$last" ] || [ "$last" != "$GITHUB_SHA" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
@@ -45,8 +46,15 @@ jobs:
           fi
   test:
     needs: decide
+    # decide is skipped outside schedule events. !cancelled() matters: without
+    # a status check function GitHub wraps the condition in success(), which is
+    # false when a needed job was skipped. run != 'false' fails open if the
+    # skip check itself errors. ci-skip skips the run (proof comment convention
+    # is in AGENTS.md; a human accepts the skip at merge time).
     if: >-
-      needs.decide.outputs.run == 'true' &&
+      !cancelled() &&
+      (github.event_name != 'schedule' || needs.decide.outputs.run != 'false') &&
+      !contains(github.event.pull_request.labels.*.name, 'ci-skip') &&
       (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'test-all-os')
     strategy:
       fail-fast: false
