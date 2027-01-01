@@ -20,9 +20,9 @@ permissions:
   actions: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  # A new push cancels the previous run; labeling test-all-os or ci-skip also
-  # cancels, so the label takes effect immediately instead of queueing behind.
-  cancel-in-progress: ${{ github.event.action != 'labeled' || github.event.label.name == 'test-all-os' || github.event.label.name == 'ci-skip' }}
+  # A new push cancels the previous run; labeling test-all-os, full-ci or
+  # ci-skip also cancels, so the label takes effect immediately.
+  cancel-in-progress: ${{ github.event.action != 'labeled' || github.event.label.name == 'test-all-os' || github.event.label.name == 'full-ci' || github.event.label.name == 'ci-skip' }}
 jobs:
   decide:
     # Only scheduled runs need the skip check; every other event goes straight
@@ -55,13 +55,14 @@ jobs:
       !cancelled() &&
       (github.event_name != 'schedule' || needs.decide.outputs.run != 'false') &&
       !contains(github.event.pull_request.labels.*.name, 'ci-skip') &&
-      (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'test-all-os')
+      (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'test-all-os' || github.event.label.name == 'full-ci')
     strategy:
       fail-fast: false
       matrix:
-        # Every push and PR runs the latest Pi on Ubuntu only. The full matrix
-        # (both OSes, both Pi versions) runs nightly, on manual dispatch, and
-        # on PRs labeled test-all-os.
+        # Pull requests run the tests their changed files map to, on the latest
+        # Pi and Ubuntu only. The full suite runs on pushes to main, on PRs
+        # labeled full-ci, and the full matrix (both OSes, both Pi versions)
+        # runs nightly, on manual dispatch, and on PRs labeled test-all-os.
         os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'test-all-os')) && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
         pi: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'test-all-os')) && '["1.11.0", "1.12.0"]' || '["1.12.0"]') }}
     runs-on: ${{ matrix.os }}
@@ -70,6 +71,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Selective runs (pull requests without full-ci/test-all-os) diff
+          # against the PR base, so they need the history. Strings, not
+          # numbers: 0 is falsy in GitHub expressions.
+          fetch-depth: ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !contains(github.event.pull_request.labels.*.name, 'test-all-os')) && '0' || '1' }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22.19.0"
@@ -77,4 +82,17 @@ jobs:
       - run: npm install -g --ignore-scripts @earendil-works/pi-coding-agent@${{ matrix.pi }}
       - run: npm ci --ignore-scripts
       - run: npm run build
-      - run: npm test
+      - id: select
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !contains(github.event.pull_request.labels.*.name, 'test-all-os')
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          OUT: ${{ runner.temp }}/selected-tests
+        run: |
+          node scripts/select-tests.mjs --self-test
+          node scripts/select-tests.mjs --base "$BASE" --head "$HEAD" --explain > "$OUT" || echo "dist/src/test/**/*.test.js" > "$OUT"
+      - env:
+          OUT: ${{ runner.temp }}/selected-tests
+        run: |
+          # xargs, not shell word-splitting: the file list must survive any shell.
+          if [ -s "$OUT" ]; then xargs npm test -- < "$OUT"; else npm test; fi
