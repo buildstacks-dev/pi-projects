@@ -12,20 +12,58 @@ on:
       - "**.md"
       - "docs/**"
       - "LICENSE"
+  schedule:
+    - cron: "17 3 * * *"
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event.action != 'labeled' || github.event.label.name == 'test-all-os' }}
+  # A new push cancels the previous run; labeling test-all-os or ci-skip also
+  # cancels, so the label takes effect immediately instead of queueing behind.
+  cancel-in-progress: ${{ github.event.action != 'labeled' || github.event.label.name == 'test-all-os' || github.event.label.name == 'ci-skip' }}
 jobs:
+  decide:
+    # Only scheduled runs need the skip check; every other event goes straight
+    # to the test job, so no runner is allocated just to echo a decision.
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Skip when main has not moved since the last successful scheduled
+          # run, so an idle repo costs nothing.
+          last=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/test.yml/runs?event=schedule&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty')
+          if [ -z "$last" ] || [ "$last" != "$GITHUB_SHA" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
   test:
-    if: github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'test-all-os'
+    needs: decide
+    # decide is skipped outside schedule events. !cancelled() matters: without
+    # a status check function GitHub wraps the condition in success(), which is
+    # false when a needed job was skipped. run != 'false' fails open if the
+    # skip check itself errors. ci-skip skips the run (proof comment convention
+    # is in AGENTS.md; a human accepts the skip at merge time).
+    if: >-
+      !cancelled() &&
+      (github.event_name != 'schedule' || needs.decide.outputs.run != 'false') &&
+      !contains(github.event.pull_request.labels.*.name, 'ci-skip') &&
+      (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'test-all-os')
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'test-all-os')) && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
-        pi: ["1.11.0", "1.12.0"]
+        # Every push and PR runs the latest Pi on Ubuntu only. The full matrix
+        # (both OSes, both Pi versions) runs nightly, on manual dispatch, and
+        # on PRs labeled test-all-os.
+        os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'test-all-os')) && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+        pi: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'test-all-os')) && '["1.11.0", "1.12.0"]' || '["1.12.0"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -35,6 +73,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22.19.0"
+          cache: npm
       - run: npm install -g --ignore-scripts @earendil-works/pi-coding-agent@${{ matrix.pi }}
       - run: npm ci --ignore-scripts
       - run: npm run build

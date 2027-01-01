@@ -42,7 +42,7 @@
     "link-host": "node ./scripts/link-host.mjs",
     "build": "node ./scripts/link-host.mjs && node ./scripts/clean.mjs && tsc -p tsconfig.json",
     "prepublishOnly": "npm run build && npm test",
-    "test": "node --test --test-concurrency=4 \"dist/src/test/**/*.test.js\""
+    "test": "node ./scripts/run-tests.mjs"
   },
   "bin": {
     "pi-project-supervisor": "./dist/bin/pi-project-supervisor.js",

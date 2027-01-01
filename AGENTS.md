@@ -18,12 +18,14 @@ Read this first. Then open only what your task needs: [DEVELOPMENT.md](DEVELOPME
 npm ci --ignore-scripts      # once in a new worktree
 npm run build                # type-check and write dist/; required before tests
 npm test                     # everything, against real Pi with a scripted model
-npm run build && node --test --test-name-pattern="part of the name" dist/src/test/viewer.test.js
+npm run build && npm test -- --test-name-pattern="part of the name" dist/src/test/viewer.test.js
 ```
 
 - Tests run the **built** files. If you did not build, you tested the old code.
 - `dist/` is committed, because Pi installs from Git without build tools. Commit it with the source. Never edit or hand-merge it: resolve conflicts in the source, then build.
 - There is no linter. `tsc` in strict mode is the check.
+
+**In a hurry?** A PR may skip its CI run with the `ci-skip` label, but only with a proof comment on the PR: the exact local command, the commit SHA it ran on, and the pass/fail summary. A human accepts the skip at merge time, and the nightly full suite still runs on `main`, so a bad skip is caught within a day.
 
 ## Where things are
 

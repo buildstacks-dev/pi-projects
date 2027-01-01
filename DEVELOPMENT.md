@@ -57,9 +57,9 @@ How a message travels: `extensions/projects.ts` records what the user typed and 
 Most tests start a real supervisor and real Pi workers in a temporary folder. The model is a small local server whose answers the test scripts, so tests cost nothing and give the same answers each time.
 
 ```bash
-npm test                                                   # everything
-node --test dist/src/test/viewer.test.js                   # one file
-node --test --test-name-pattern="part of the name" dist/src/test/viewer.test.js
+npm test                                                          # everything
+npm test -- dist/src/test/viewer.test.js                          # one file
+npm test -- --test-name-pattern="part of the name" dist/src/test/viewer.test.js
 ```
 
 Build before each run: tests use `dist/`. If you run them from inside a project thread and something behaves oddly, clear the thread's own variables first:
