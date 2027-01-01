@@ -317,7 +317,13 @@ describe("worktrees", { concurrency: 5 }, () => {
             put(path.join(w.workspace, "a.txt"), "ours\n");
             git(w.workspace, "commit", "-qam", "ours");
             await choose(w, id, "merge");
-            await until("repair", async () => read((await view(w, id)).path, "a.txt") === "both\n");
+            // Git rewrites a.txt while it merges and aborts inside the worktree, so a read can land between unlink and rewrite.
+            await until("repair", async () => { try {
+                return read((await view(w, id)).path, "a.txt") === "both\n";
+            }
+            catch {
+                return false;
+            } });
             await w.state(id, "idle");
             await w.client.request("shutdown", {});
             await until("shutdown", () => !w.supervisorPid());
