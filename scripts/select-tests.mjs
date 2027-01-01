@@ -7,9 +7,11 @@
 // to stderr. Safety rule: anything unmapped, unreadable or empty fails open to
 // the full suite, so a stale map costs time, never coverage.
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 const ALL = "dist/src/test/**/*.test.js";
+const root = fileURLToPath(new URL("..", import.meta.url));
 const map = JSON.parse(readFileSync(new URL("./test-map.json", import.meta.url), "utf8"));
 
 const normalize = (p) => p.replace(/^dist\//, "").replace(/\.(ts|js|mjs)$/, "").replace(/\/+$/, "");
@@ -26,9 +28,14 @@ function select(files) {
       continue;
     }
     if (p.startsWith("src/test/")) {
-      const name = p.slice("src/test/".length).replace(/\.test$/, "");
-      if (name === "helpers") { full = true; reasons.push(`${raw}: shared test helpers changed, full suite`); continue; }
-      tests.add(name);
+      const name = p.slice("src/test/".length);
+      // Only real test files run themselves; any other file under src/test/
+      // (helpers, fixtures) can affect every test, so fail open.
+      if (!name.endsWith(".test")) { full = true; reasons.push(`${raw}: shared test helper changed, full suite`); continue; }
+      // A deleted or renamed test file stays in the diff; skip it rather than
+      // passing a non-existent path to node --test.
+      if (!existsSync(root + testPath(name.slice(0, -".test".length)))) { reasons.push(`${raw}: test file deleted, skipped`); continue; }
+      tests.add(name.slice(0, -".test".length));
       reasons.push(`${raw}: test file changed, runs itself`);
       continue;
     }
@@ -46,16 +53,20 @@ function changedFiles(base, head) {
 }
 
 function selfTest() {
-  const core = map.core.map(testPath).sort();
   const cases = [
     { files: ["src/supervisor/router.ts"], want: ["supervisor", "worker", "permissions", "deliver"], name: "router maps to its area" },
     { files: ["dist/src/supervisor/router.js"], want: ["supervisor", "worker", "permissions", "deliver"], name: "dist paths normalize to src twins" },
     { files: ["src/viewer/thread-app.ts"], want: ["viewer", "viewer-theme"], name: "viewer area" },
     { files: ["src/test/worker.test.ts"], want: ["worker"], name: "a changed test runs itself" },
     { files: ["src/test/helpers.ts"], full: true, name: "helpers change fails open" },
+    { files: ["src/test/fixtures.ts"], full: true, name: "non-test file under src/test fails open" },
+    { files: ["src/test/no-such.test.ts"], want: [], name: "deleted test file is skipped" },
+    { files: ["src/protocol/wire.ts"], full: true, name: "spine module fails open to the full suite" },
+    { files: ["src/supervisor/daemon.ts"], full: true, name: "daemon fails open to the full suite" },
     { files: ["src/brand/new-thing.ts"], full: true, name: "unmapped file fails open" },
     { files: [], full: true, name: "empty diff fails open" },
     { files: ["README.md"], want: [], name: "docs are ignored" },
+    { files: ["AGENTS.md"], want: [], name: "agent docs are ignored" },
     { files: ["extensions/policy.ts"], want: ["coordinator", "commands", "model-choice", "progress", "report", "worker", "context"], name: "policy reaches every behavior test" },
     { files: ["src/supervisor/log-writer.ts", "src/viewer/style.ts"], want: ["logs", "viewer-theme"], name: "unions multiple areas" },
   ];
@@ -68,7 +79,7 @@ function selfTest() {
     if (!ok) { failed++; console.error(`self-test FAILED: ${c.name}\n  files: ${c.files.join(", ")}\n  got:  ${JSON.stringify(got)}\n  want: ${JSON.stringify(want)}`); }
   }
   // every rule must name real test files, and core must too
-  const existing = new Set(execFileSync("ls", ["dist/src/test"], { encoding: "utf8" }).split("\n").filter((f) => f.endsWith(".test.js")).map((f) => f.replace(".test.js", "")));
+  const existing = new Set(readdirSync(root + "dist/src/test").filter((f) => f.endsWith(".test.js")).map((f) => f.replace(".test.js", "")));
   for (const t of [...map.core, ...map.rules.flatMap((r) => r.tests)]) {
     if (!existing.has(t)) { failed++; console.error(`self-test FAILED: map names unknown test "${t}"`); }
   }
@@ -83,8 +94,10 @@ let files = [];
 const filesIdx = args.indexOf("--files");
 if (filesIdx !== -1) files = args.slice(filesIdx + 1).filter((a) => !a.startsWith("--"));
 else {
-  const base = args[args.indexOf("--base") + 1];
-  const head = args[args.indexOf("--head") + 1];
+  const baseIdx = args.indexOf("--base");
+  const headIdx = args.indexOf("--head");
+  const base = baseIdx === -1 ? undefined : args[baseIdx + 1];
+  const head = headIdx === -1 ? undefined : args[headIdx + 1];
   if (!base || !head || base.startsWith("--") || head.startsWith("--")) {
     console.error("usage: select-tests.mjs --base <sha> --head <sha> | --files <path>... | --self-test");
     process.exit(2);

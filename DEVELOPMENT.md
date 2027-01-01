@@ -70,7 +70,7 @@ env -u PI_THREAD_ID -u PI_PROJECT_ID -u PI_PROJECT_ROLE -u PI_SUPERVISOR_SOCK -u
 
 ### Which tests CI runs
 
-Pull requests run only the tests their changed files map to in `scripts/test-map.json`, plus a fast core set. Anything unmapped — a new source file, `package.json`, the workflow itself — fails open to the full suite, so a stale map costs time, never coverage: when you add a source file, add a rule for it. `node scripts/select-tests.mjs --self-test` checks the map against the real test files. Pushes to `main` and PRs labeled `full-ci` run the full suite on the latest Pi; the nightly run and PRs labeled `test-all-os` run the full matrix (both OSes, both Pi versions), and the nightly skips when `main` has not moved.
+Pull requests run only the tests their changed files map to in `scripts/test-map.json`, plus a fast core set. Anything unmapped — a new source file, `package.json`, the workflow itself — fails open to the full suite, so a stale map costs time, never coverage: when you add a source file, add a rule for it. Shared spine modules (`src/protocol/wire.ts`, `src/db/schema.ts`, `src/db/store.ts`, `src/supervisor/daemon.ts`, `src/supervisor/core.ts`) are deliberately left unmapped so they always run the full suite. `node scripts/select-tests.mjs --self-test` checks the map against the real test files. Pushes to `main` and PRs labeled `full-ci` run the full suite on the latest Pi; the nightly run and PRs labeled `test-all-os` run the full matrix (both OSes, both Pi versions), and the nightly skips when `main` has not moved.
 
 See what a change would run locally:
 
